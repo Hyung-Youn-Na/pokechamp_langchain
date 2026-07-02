@@ -7,27 +7,29 @@
 스키마를 공유하므로 소비자 코드는 백엔드 무관하다.
 
 Backends:
-  - ``"showdown"``   (기본) — :class:`ShowdownOracle` (pokemon-showdown 엔진)
-  - ``"damagecalc"``  — :class:`DamageCalcOracle` (Smogon ``@smogon/calc``)
+  - ``"damagecalc"``  (기본, EXP-057 기준) — :class:`DamageCalcOracle` (Smogon ``@smogon/calc``)
+  - ``"showdown"``    — :class:`ShowdownOracle` (pokemon-showdown 엔진; 재현/compare용)
   - ``"compare"``     — :class:`CompareOracle` (양쪽 동시 호출; 의사결정은 showdown)
 
 전역 백엔드 선택자 ``DEFAULT_BACKEND`` 는 CLI(``--oracle_backend``)에서
-``set_default_backend()`` 로 설정된다.
+``set_default_backend()`` 로 설정된다. calc 가 기본(EXP-057: 정확도·신뢰성·편리성
+3축 우위 — oracle 은 43.6% 0-데미지 반환). 050a(showdown) 재현은 ``--oracle_backend
+showdown`` 명시.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-DEFAULT_BACKEND = "showdown"
+DEFAULT_BACKEND = "damagecalc"
 
-VALID_BACKENDS = ("showdown", "damagecalc", "compare")
+VALID_BACKENDS = ("damagecalc", "showdown", "compare")
 
 
 def set_default_backend(backend: str) -> None:
     """Set the process-wide default oracle backend (called from CLI parsing)."""
     global DEFAULT_BACKEND
-    b = (backend or "showdown").lower()
+    b = (backend or DEFAULT_BACKEND).lower()
     if b not in VALID_BACKENDS:
         raise ValueError(
             f"Unknown oracle backend {backend!r}; expected one of {VALID_BACKENDS}"

@@ -1,5 +1,9 @@
 # Damage-Calc Worker — 재현 가이드 (`@smogon/calc` 백엔드)
 
+> **기본 데미지 백엔드(EXP-057, 2026-07-02 이후)** — `oracle_backend.DEFAULT_BACKEND="damagecalc"`.
+> calc가 정확도·신뢰성(oracle 43.6% 0-데미지 無)·편리성 3축 우위로 showdown 를 대체.
+> showdown 는 재현/compare 용(`--oracle_backend showdown`).
+>
 > ``damage-calc/`` 디렉토리는 gitignored(``.gitignore: damage-calc/``)이므로, 이
 > 문서가 새 환경에서 백엔드를 동일하게 재현하는 절차와 **전체 worker 소스**를 제공한다.
 > ``oracle-worker-reproduction.md``(Showdown oracle)과 대칭 구조.

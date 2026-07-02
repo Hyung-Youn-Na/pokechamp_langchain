@@ -134,11 +134,11 @@ parser.add_argument("--enable_dynamic_calcs", action="store_true", default=False
 parser.add_argument("--enable_showdown_oracle", action="store_true", default=False)
 parser.add_argument(
     "--oracle_backend",
-    choices=["showdown", "damagecalc", "compare"],
-    default="showdown",
+    choices=["damagecalc", "showdown", "compare"],
+    default="damagecalc",
     help=(
         "damage backend used when --enable_showdown_oracle is on: "
-        "showdown (default) | damagecalc (@smogon/calc) | compare (both, log diff)"
+        "damagecalc (default, @smogon/calc) | showdown (재현/compare용) | compare (both, log diff)"
     ),
 )
 parser.add_argument("--enable_llm_lead_selection", action="store_true", default=False)
