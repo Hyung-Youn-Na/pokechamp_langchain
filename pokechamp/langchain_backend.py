@@ -145,6 +145,11 @@ class OllamaChatModel(BaseChatModel):
     temperature: float = 0.7
     num_ctx: int = 8192
     num_predict: int = 8192
+    # EXP-060: ollama thinking mode. glm-5.1:cloud supports it (verified) —
+    # the model reasons over game rules (e.g. Drizzle-before-Swift-Swim) in
+    # the thinking phase, producing a better final answer without injecting
+    # rules into the prompt. Off by default; toggled on for teampreview only.
+    think: bool = False
 
     class Config:
         arbitrary_types_allowed = True
@@ -190,7 +195,7 @@ class OllamaChatModel(BaseChatModel):
             messages=ollama_messages,
             tools=ollama_tools,
             options=options,
-            think=False,
+            think=self.think,
             stream=False,
         )
 

@@ -142,6 +142,17 @@ parser.add_argument(
     ),
 )
 parser.add_argument("--enable_llm_lead_selection", action="store_true", default=False)
+parser.add_argument(
+    "--critic_backend",
+    type=str,
+    default="",
+    help=(
+        "EXP-059: second LLM that reviews the teampreview team_order / my_plan "
+        "for internal consistency (generic — no hardcoded rules). Empty "
+        "(default) reuses the player backend. A stronger reviewer "
+        "(e.g. gemini-2.5-pro) avoids sharing the lead model's blind spots."
+    ),
+)
 
 # Team composition mode. "fixed" isolates matchups across ablations so a metric
 # delta reflects the code change, not team composition noise (see
@@ -240,6 +251,7 @@ def _get_langchain_player(
     enable_dynamic_calcs: bool = False,
     enable_showdown_oracle: bool = False,
     enable_llm_lead_selection: bool = False,
+    critic_backend: str = "",
     max_tool_calls: int = 5,
 ):
     """Create a LangChainPlayer for LangGraph-based algorithms."""
@@ -283,6 +295,7 @@ def _get_langchain_player(
         enable_dynamic_calcs=enable_dynamic_calcs,
         enable_showdown_oracle=enable_showdown_oracle,
         enable_llm_lead_selection=enable_llm_lead_selection,
+        critic_backend=(critic_backend or None),
         max_tool_calls=max_tool_calls,
     )
     return player
@@ -317,6 +330,7 @@ async def main():
             enable_dynamic_calcs=args.enable_dynamic_calcs,
             enable_showdown_oracle=args.enable_showdown_oracle,
             enable_llm_lead_selection=args.enable_llm_lead_selection,
+            critic_backend=args.critic_backend,
             max_tool_calls=args.max_tool_calls,
         )
     else:
@@ -558,6 +572,7 @@ async def main():
             "enable_dynamic_calcs": args.enable_dynamic_calcs,
             "enable_showdown_oracle": args.enable_showdown_oracle,
             "enable_llm_lead_selection": args.enable_llm_lead_selection,
+            "critic_backend": args.critic_backend,
             "team_mode": args.team_mode,
             "team_manifest": args.team_manifest,
             "team_manifest_hash": (

@@ -74,6 +74,12 @@ class LangChainPlayer(LLMPlayer):
     def __init__(self, *args, **kwargs):
         self._max_tokens = kwargs.pop("max_tokens", 8192)
         self._max_tool_calls = kwargs.pop("max_tool_calls", 5)
+        # EXP-059: optional second LLM (critic) that reviews the teampreview
+        # team_order / my_plan for internal consistency. None → reuse
+        # self.backend (same model). A stronger backend (e.g. gemini-2.5-pro)
+        # avoids sharing the lead model's blind spots. Generic review — no
+        # hardcoded game rules (plan §6).
+        self._critic_backend = kwargs.pop("critic_backend", None)
         super().__init__(*args, **kwargs)
         self._agent_graphs = {}
         self._chat_model: Optional[BaseChatModel] = None
@@ -178,6 +184,41 @@ class LangChainPlayer(LLMPlayer):
         '"opp_win_condition": "<their long-term win path>"}'
     )
 
+    # EXP-059: second-pass critic. Generic consistency review — no hardcoded
+    # game rules, so it generalises across weather / Trick Room / screens /
+    # hazard / setup strategies alike (plan §6, user decision against rule
+    # injection). Catches lead-selection-feedback class bugs (team_order vs
+    # my_plan contradiction: e.g. an enabler placed after the mon that needs
+    # its condition, so the plan's premise is broken at battle start).
+    _PREVIEW_CRITIC_PROMPT = (
+        "You are a critical reviewer for a Pokemon gen9ou team-preview "
+        "decision. Another analyst produced a team_order (6-digit "
+        "permutation, FIRST digit = lead), a my_plan (how WE win the whole "
+        "battle), and an opp_win_condition (how the OPPONENT wins). Your "
+        "job: check whether these three are MUTUALLY CONSISTENT and "
+        "consistent with the team's actual capabilities — and FIX the "
+        "team_order if a contradiction breaks the plan at the start.\n\n"
+        "Do NOT re-plan from scratch and do NOT rewrite my_plan. Only flag "
+        "REAL contradictions — for example when the plan's premise, whatever "
+        "it is (a field condition like weather/terrain/Trick Room, a speed "
+        "tier, an entry-hazard rhythm, a setup-then-sweep sequence, screens), "
+        "requires a specific teammate or condition to be in place, but the "
+        "team_order puts that enabler AFTER (not before) the Pokemon that "
+        "needs it, so the premise is broken when the battle starts. Also "
+        "flag: the chosen lead cannot do what my_plan says the lead does; or "
+        "my_plan and opp_win_condition describe the same threat "
+        "contradictorily.\n\n"
+        "If the decision is already consistent, return consistent=true and "
+        "revised_team_order=null. If not, return a REVISED team_order (still "
+        "a permutation of 1..6, lead first) that makes the plan executable, "
+        "and name the single most important contradiction you fixed.\n\n"
+        "Respond with ONLY a JSON object, no prose, no code fences:\n"
+        '{"consistent": true|false, '
+        '"revised_team_order": "<6-digit permutation, lead first> or null", '
+        '"issues": ["<short contradiction>", ...], '
+        '"rationale": "<one sentence on the key fix>"}'
+    )
+
     def set_own_pack(self, sets):
         """Store the parsed own-team pack for info recovery (EXP-050d).
 
@@ -272,15 +313,47 @@ class LangChainPlayer(LLMPlayer):
                 '"opp_win_condition":"<their long-term win path>"}'
             )
 
-            response = self.get_LLM_action(
-                system_prompt=self._PREVIEW_SYSTEM_PROMPT,
-                user_prompt=user_prompt,
-                model=self.backend,
-                temperature=0.3,
-                max_tokens=min(self._max_tokens, 8192),
-            )
+            # EXP-060: thinking mode on teampreview only (this oneshot call).
+            # glm-5.1:cloud reasons over game rules (e.g. weather setter must
+            # precede its abuser) in the thinking phase → a better lead /
+            # team_order / my_plan without injecting rules into the prompt.
+            # tool_agent / strategy_synthesis share the same chat_model, so
+            # toggle just for this call (battles run serial → safe) and
+            # restore in finally.
+            _chat_model = getattr(self.llm, "chat_model", None)
+            _prev_think = getattr(_chat_model, "think", False)
+            if _chat_model is not None and hasattr(_chat_model, "think"):
+                _chat_model.think = True
+            try:
+                response = self.get_LLM_action(
+                    system_prompt=self._PREVIEW_SYSTEM_PROMPT,
+                    user_prompt=user_prompt,
+                    model=self.backend,
+                    temperature=0.3,
+                    max_tokens=min(self._max_tokens, 8192),
+                )
+            finally:
+                if _chat_model is not None and hasattr(_chat_model, "think"):
+                    _chat_model.think = _prev_think
 
             order, seed = self._parse_preview_response(response, len(own_team))
+
+            # EXP-059: second-pass critic reviews team_order vs my_plan for
+            # internal consistency (generic — no hardcoded rules). If it finds
+            # a contradiction and returns a valid revised order, adopt it.
+            # Catches lead-selection-feedback class bugs (e.g. a field enabler
+            # placed after the mon whose plan premise needs it).
+            critic_info = None
+            if order:
+                critic_info = self._run_preview_critic(
+                    battle, own_team, opp_team, order, seed
+                )
+                if critic_info and critic_info.get("revised_order"):
+                    order = critic_info["revised_order"]
+                    critic_info["applied"] = True
+                elif critic_info:
+                    critic_info["applied"] = False
+
             self._log_preview(
                 battle,
                 status="llm_ok" if order else "parse_fail_fallback",
@@ -288,6 +361,7 @@ class LangChainPlayer(LLMPlayer):
                 seed=seed,
                 response=response,
                 user_prompt=user_prompt,
+                extra={"critic": critic_info} if critic_info else None,
             )
             if order:
                 if seed.get("my_plan"):
@@ -295,9 +369,16 @@ class LangChainPlayer(LLMPlayer):
                 if seed.get("opp_win_condition"):
                     memory.opp_win_condition = seed["opp_win_condition"]
                 memory.preview_seed_turn = 0
+                crit_tag = ""
+                if critic_info:
+                    crit_tag = (
+                        " critic=REVISED"
+                        if critic_info.get("applied")
+                        else " critic=ok"
+                    )
                 print(
                     f"[teampreview 050a] order={order} "
-                    f"plan_seed={bool(seed.get('my_plan'))}"
+                    f"plan_seed={bool(seed.get('my_plan'))}{crit_tag}"
                 )
                 return f"/team {order}"
         except Exception as e:
@@ -307,6 +388,117 @@ class LangChainPlayer(LLMPlayer):
             self._log_preview(battle, status="exception_fallback", error=tb)
 
         return self.random_teampreview(battle)
+
+    # ------------------------------------------------------------------
+    # EXP-059: teampreview consistency critic (second-pass LLM, generic)
+    # ------------------------------------------------------------------
+
+    def _render_critic_brief(self, own_team, opp_team, order, seed) -> str:
+        """Compact team brief for the critic (EXP-059).
+
+        Own team: slot | species | ability (the ability is what surfaces field
+        enablers/abusers — Drizzle/Swift Swim/etc — without hardcoding which
+        abilities those are). Opp team: slot | species. Then the analyst's
+        decision (order, my_plan, opp_win_condition) to review.
+        """
+        lines = ["YOUR TEAM (slot: species | ability):"]
+        for i, mon in enumerate(own_team, start=1):
+            pack = getattr(mon, "_own_pack_set", None)
+            ability = (
+                getattr(pack, "ability", None) if pack else None
+            ) or getattr(mon, "ability", None) or "Unknown"
+            species = getattr(mon, "species", "") or "?"
+            lines.append(f"  {i}: {species} | {ability}")
+        lines.append("OPPONENT TEAM (slot: species):")
+        for i, mon in enumerate(opp_team, start=1):
+            species = getattr(mon, "species", "") or "?"
+            lines.append(f"  {i}: {species}")
+        lines.append("ANALYST'S DECISION:")
+        lines.append(f"  team_order: {order}  (FIRST digit = lead)")
+        lines.append(f"  my_plan: {seed.get('my_plan', '')}")
+        lines.append(
+            f"  opp_win_condition: {seed.get('opp_win_condition', '')}"
+        )
+        lines.append(
+            "Review for internal consistency. If the plan's premise needs a "
+            "teammate/condition the order does NOT put in place at the start, "
+            "revise the order (permutation of 1..6, lead first)."
+        )
+        return "\n".join(lines)
+
+    @staticmethod
+    def _parse_critic_response(text: str, team_size: int) -> dict:
+        """Parse the critic JSON into {consistent, revised_order, issues,
+        rationale}. revised_order is None when absent or not a valid
+        permutation, so a bad critic suggestion is silently ignored."""
+        out = {
+            "consistent": True,
+            "revised_order": None,
+            "issues": [],
+            "rationale": "",
+        }
+        if not text:
+            return out
+        raw = text.strip()
+        if raw.startswith("```"):
+            raw = raw.strip("`")
+            if raw[:4].lower() == "json":
+                raw = raw[4:]
+        try:
+            obj = json.loads(raw)
+        except (json.JSONDecodeError, ValueError):
+            # Fallback: scan for a permutation anywhere in the text.
+            m = re.search(r"\b(\d{%d})\b" % team_size, raw)
+            if m and LangChainPlayer._is_valid_team_order(
+                m.group(1), team_size
+            ):
+                out["consistent"] = False
+                out["revised_order"] = m.group(1)
+            return out
+        if not isinstance(obj, dict):
+            return out
+        out["consistent"] = bool(obj.get("consistent", True))
+        issues = obj.get("issues") or []
+        out["issues"] = [str(x) for x in issues][:6]
+        out["rationale"] = str(obj.get("rationale") or "")
+        rev = obj.get("revised_team_order")
+        if isinstance(rev, str):
+            digits = "".join(ch for ch in rev if ch.isdigit())
+            if LangChainPlayer._is_valid_team_order(digits, team_size):
+                out["revised_order"] = digits
+        return out
+
+    def _run_preview_critic(
+        self, battle, own_team, opp_team, order, seed
+    ) -> Optional[dict]:
+        """Call the critic LLM and return its verdict (EXP-059).
+
+        Returns None on any failure (no order change). Uses
+        self._critic_backend when set, else self.backend. The critic only
+        REVIEWS; a revised order is adopted only if it is a valid permutation.
+        """
+        # EXP-059 screen 기각(6/10) 회수: critic는 ``--critic_backend`` 명시
+        # 시만 동작. 기본(None) = 비활성 → EXP-058 본측정 등 깨끗한 베이스.
+        # (과교정 의심: N=10 에서 9/10 revised. 신중화는 별도 EXP.)
+        if not self._critic_backend:
+            return None
+        try:
+            brief = self._render_critic_brief(own_team, opp_team, order, seed)
+            critic_model = self._critic_backend or self.backend
+            resp = self.get_LLM_action(
+                system_prompt=self._PREVIEW_CRITIC_PROMPT,
+                user_prompt=brief,
+                model=critic_model,
+                temperature=0.2,
+                max_tokens=1024,
+            )
+            verdict = self._parse_critic_response(resp, len(own_team))
+            verdict["critic_response"] = resp or ""
+            verdict["critic_backend"] = critic_model
+            return verdict
+        except Exception as e:
+            print(f"[teampreview critic] Error: {e}")
+            return None
 
     def _render_lead_matrix(self, matrix: list) -> str:
         """Render the lead payoff matrix (EXP-050c) as compact prompt text.
@@ -356,6 +548,7 @@ class LangChainPlayer(LLMPlayer):
         response: Optional[str] = None,
         user_prompt: Optional[str] = None,
         error: Optional[str] = None,
+        extra: Optional[dict] = None,
     ) -> None:
         """Append a team-preview decision record to ``preview_llm_log.jsonl``.
 
@@ -388,6 +581,8 @@ class LangChainPlayer(LLMPlayer):
             entry["user_prompt"] = user_prompt or ""
         if error:
             entry["error"] = error or ""
+        if extra:
+            entry.update(extra)
         try:
             path = os.path.join(log_dir, "preview_llm_log.jsonl")
             with open(path, "a", encoding="utf-8") as f:
