@@ -91,6 +91,19 @@ def build_command(
             f"  --team_mode fixed \\\n"
             f"  --team_manifest {team_manifest} \\\n"
         )
+    # react 계열(local_1v1_langchain.py)은 teampreview(lead 분석) + calc oracle +
+    # max_tokens 65536 을 **기본**으로 포함한다. 이것이 dynamic-v2 시리즈(050a~055)
+    # 의 표준 설정이다. ``--enable_llm_lead_selection`` 누락 시 teampreview() 가
+    # ``langchain_player.py:218-219`` 게이트에서 random_teampreview 로 즉시 폴백해
+    # predict_opp_leads / gather_preview_strategy / BattleMemory seed 가 전부 skip
+    # 된다 (EXP-058 smoke 에서 발견). io/minimax(local_1v1.py)엔 미적용.
+    react_args = ""
+    if script == "local_1v1_langchain.py":
+        react_args = (
+            f"  --max_tokens 65536 \\\n"
+            f"  --enable_showdown_oracle \\\n"
+            f"  --enable_llm_lead_selection \\\n"
+        )
     return (
         f"uv run python scripts/battles/{script} \\\n"
         f"  --player_name pokechamp \\\n"
@@ -104,6 +117,7 @@ def build_command(
         f"  --temperature 0.3 \\\n"
         f"  --seed 42 \\\n"
         f"{team_args}"
+        f"{react_args}"
         f"  --log_dir {exp_dir_rel}/battle_log"
     )
 

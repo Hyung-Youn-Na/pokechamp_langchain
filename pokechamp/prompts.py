@@ -108,6 +108,73 @@ def _is_user_grounded(user):
     return True
 
 
+# ---------------------------------------------------------------------------
+# Field-state label (weather / terrain) for the turn context — EXP-058
+# ---------------------------------------------------------------------------
+# state_translate otherwise consumes weather/terrain only as a *damage-calc
+# input* (see ``_apply_dynamic_calcs_to_move``); the current field state never
+# appears as a readable fact in the prompt. So the model cannot connect a
+# mon's ability (e.g. Swift Swim) to "it is active right now" — which is the
+# root cause of weather-team mis-sequencing (Pelipper rain overwritten by
+# Tyranitar sand). These mappings distil ``rules/`` Gen9OU guide §8 (weather)
+# / §9 (terrain) into one-line strategic summaries, surfaced via
+# ``_format_field_state``. Only strategically-load-bearing facts (type
+# modifiers, speed-boost abilities that define weather-sweeper win-cons) are
+# kept, to guard against prompt bloat (EXP-002~004 lesson).
+
+# WeatherStatus enum name → (effect summary). See rules/ §8.
+_WEATHER_LABEL: Dict[str, str] = {
+    "RAINDANCE": "Rain (Water moves ×1.5, Fire ×0.5; Swift Swim / Hydration / Rain Dish abilities active; Thunder never misses)",
+    "SUNNYDAY": "Sun (Fire moves ×1.5, Water ×0.5; Chlorophyll / Solar Power / Harvest abilities active; Solar Blade/Beam fire instantly)",
+    "SANDSTORM": "Sandstorm (Rock types' Special Defense ×1.5; Sand Rush / Sand Force / Sand Veil abilities active; non-Rock/Ground/Steel lose 1/16 HP per turn)",
+    "SNOW": "Snow (Ice types' Defense ×1.5; Blizzard is 100% accurate; Snow Cloak / Ice Body abilities active; no chip damage in Gen 9)",
+    "SNOWSCAPE": "Snow (Ice types' Defense ×1.5; Blizzard is 100% accurate; Snow Cloak / Ice Body abilities active; no chip damage in Gen 9)",
+    "HAIL": "Hail (non-Ice types lose 1/16 HP per turn; Ice Body / Snow Cloak abilities active)",
+    "DESOLATELAND": "Harsh Sun (Water moves fail; Fire moves ×1.5) — Primal weather, only overwritten by other Primal weather",
+    "PRIMORDIALSEA": "Heavy Rain (Fire moves fail; Water moves ×1.5) — Primal weather, only overwritten by other Primal weather",
+    "DELTASTREAM": "Strong Winds (Flying types' weaknesses become ×1) — Primal weather",
+}
+
+# Field enum terrain names (from _normalize_terrain, e.g. ELECTRIC_TERRAIN)
+# → (effect summary). See rules/ §9; grounded-only effects are flagged.
+_TERRAIN_LABEL: Dict[str, str] = {
+    "ELECTRIC_TERRAIN": "Electric Terrain (grounded Pokémon: Electric moves ×1.3, immune to sleep)",
+    "GRASSY_TERRAIN": "Grassy Terrain (grounded Pokémon: Grass moves ×1.3, heal 1/16 HP per turn; Earthquake/Bulldoze ×0.5)",
+    "PSYCHIC_TERRAIN": "Psychic Terrain (grounded Pokémon: Psychic moves ×1.3, immune to opposing priority moves)",
+    "MISTY_TERRAIN": "Misty Terrain (grounded Pokémon: immune to non-volatile status; Dragon moves against them ×0.5)",
+}
+
+
+def _format_field_state(battle) -> str:
+    """Build a one-line field-state label (weather + terrain), or "" if neither
+    is active.
+
+    Effects are distilled from the rules/ Gen9OU guide §8 (weather) / §9
+    (terrain). The "only one weather/terrain; a new setter overwrites it"
+    rule is appended once when weather is active — it is the strategic rule
+    weather-team sequencing depends on (and the fact the model was missing).
+    """
+    weather_name = ""
+    w = getattr(battle, "weather", None)
+    if w is not None and hasattr(w, "name"):
+        weather_name = w.name
+
+    terrain_name = _normalize_terrain(getattr(battle, "fields", None))
+
+    parts: List[str] = []
+    if weather_name in _WEATHER_LABEL:
+        parts.append(f"weather={_WEATHER_LABEL[weather_name]}")
+    if terrain_name in _TERRAIN_LABEL:
+        parts.append(f"terrain={_TERRAIN_LABEL[terrain_name]}")
+    if not parts:
+        return ""
+
+    label = "Field: " + "; ".join(parts) + "."
+    if weather_name in _WEATHER_LABEL:
+        label += " Only one weather/terrain at a time; a new setter overwrites the current one."
+    return label
+
+
 def _apply_dynamic_calcs_to_move(
     move: Move,
     battle: Battle,
@@ -1072,6 +1139,14 @@ def state_translate(
         )
 
     battle_prompt = context_prompt + " Current battle state:\n"
+
+    # EXP-058: surface the current weather/terrain as a readable fact so the
+    # model can apply its pretrained rules to this battle. Without this the
+    # field state is only a damage-calc input (_apply_dynamic_calcs_to_move),
+    # so e.g. a Swift Swim mon and "it is raining now" never get connected.
+    field_label = _format_field_state(battle)
+    if field_label:
+        battle_prompt += field_label + "\n"
 
     # number of fainted pokemon
     opponent_fainted_num = 0
