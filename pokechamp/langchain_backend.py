@@ -22,6 +22,7 @@ Usage::
 """
 
 import json
+import logging
 import os
 import uuid
 from typing import Any, Dict, List, Optional, Sequence
@@ -286,6 +287,7 @@ class LangChainBackend:
         model_spec: str,
         temperature: float = 0.3,
         max_tokens: int = 8192,
+        think: bool = False,
         **kwargs,
     ):
         """Initialize with a LangChain model specifier.
@@ -297,12 +299,19 @@ class LangChainBackend:
                 model.  Defaults to 0.3.
             max_tokens: Maximum number of tokens the model may generate.
                 Defaults to 8192.
+            think: Ollama thinking-mode flag (EXP-060). Exposed at the
+                backend level (EXP-060 feedback A1) so a caller can build a
+                SEPARATE ``think=True`` backend instance (teampreview) next
+                to a ``think=False`` one (in-turn graph), instead of mutating
+                a shared ``chat_model.think`` at runtime. No-op for non-Ollama
+                providers (LangChain standard models do not expose it).
             **kwargs: Extra keyword arguments forwarded to
                 ``init_chat_model`` (non-Ollama providers only).
         """
         self.model_spec = model_spec
         self.temperature = temperature
         self.max_tokens = max_tokens
+        self.think = think
 
         if _is_ollama_spec(model_spec):
             # Extract model name after "ollama:" prefix
@@ -311,8 +320,10 @@ class LangChainBackend:
                 model=model_name,
                 temperature=temperature,
                 num_predict=max_tokens,
+                think=think,
             )
         else:
+            # non-Ollama: ``think`` is a no-op (standard models do not expose it)
             self.chat_model = init_chat_model(
                 model_spec,
                 temperature=temperature,
@@ -343,7 +354,24 @@ class LangChainBackend:
         ``GPTPlayer.get_LLM_action()``, ensuring drop-in compatibility with
         ``LLMPlayer.get_LLM_action()`` which unpacks exactly these three
         values.
+
+        .. warning::
+            ``model`` is IGNORED — this backend always invokes the
+            ``chat_model`` pinned at construction. This signature exists only
+            for drop-in compatibility with ``LLMPlayer``. To call a DIFFERENT
+            model (e.g. a teampreview critic), build a separate
+            ``LangChainBackend`` instance instead of passing ``model=``
+            (EXP-059 self-criticism trap). A one-shot warning is logged on the
+            first non-default ``model`` to surface accidental misuse.
         """
+        if model != "gpt-4o" and not getattr(self, "_model_arg_warned", False):
+            logging.getLogger(__name__).warning(
+                "LangChainBackend.get_LLM_action ignores model=%r and always "
+                "uses this backend's own chat_model; pass a SEPARATE "
+                "LangChainBackend instance for a different model "
+                "(EXP-059 no-op trap).", model,
+            )
+            self._model_arg_warned = True
         if stop is None:
             stop = []
 
@@ -392,7 +420,18 @@ class LangChainBackend:
 
         This mirrors ``GPTPlayer.get_LLM_query()`` for compatibility with
         code paths that use the query interface (e.g. minimax value eval).
+
+        .. warning::
+            ``model`` is IGNORED (see ``get_LLM_action``); build a separate
+            ``LangChainBackend`` for a different model.
         """
+        if model != "gpt-4o" and not getattr(self, "_model_arg_warned", False):
+            logging.getLogger(__name__).warning(
+                "LangChainBackend.get_LLM_query ignores model=%r; pass a "
+                "SEPARATE LangChainBackend instance for a different model.",
+                model,
+            )
+            self._model_arg_warned = True
         if stop is None:
             stop = []
 

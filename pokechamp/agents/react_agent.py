@@ -179,6 +179,255 @@ plus (when your read changes):
 
 
 # ---------------------------------------------------------------------------
+# Plan reconcile (EXP-060 feedback B2): judge whether my_plan still holds
+# ---------------------------------------------------------------------------
+
+PLAN_RECONCILE_SYSTEM_PROMPT = """You are the PLAN RECONCILER for a Pokémon battle. You are shown the team's current long-term win plan (my_plan) plus the latest battle observations and a list of signals that *may* contradict it. Decide whether the plan still holds.
+
+You do NOT choose a move or switch. You ONLY judge the plan:
+- "keep": the plan's premise still holds against current observations.
+- "revise": a specific observation contradicts the premise, but a minimal re-statement of the win path fixes it.
+- "abandon": the premise is fundamentally broken and a different win path is needed.
+
+Be CONSERVATIVE — prefer "keep" unless a concrete observation breaks the premise. A one-turn tactical event (a single KO, a chip) is NOT enough to abandon a multi-turn plan. When revising, write the new MINIMAL win path (not this turn's action).
+
+Output ONLY a JSON object, no prose, no code fences:
+{{"plan_status": "keep" | "revise" | "abandon", "plan_revision_reason": "<one short sentence>", "revised_my_plan": "<only when revise/abandon>", "confidence": 0.0}}
+"""
+
+# Field-condition keywords the plan text may reference, used to detect a
+# weather/terrain overwrite that breaks a field-dependent plan. Conservative:
+# only a NAMED plan condition vs a DIFFERENT current condition triggers a signal.
+_FIELD_CONDITION_TERMS = {
+    "rain": ("rain", "swift swim", "rain dish", "hydration", "drizzle"),
+    "sun": ("sun", "sunny", "chlorophyll", "solar beam", "solarblade", "drought"),
+    "sand": ("sand", "sand rush", "sand force", "sand stream"),
+    "snow": ("snow", "slush rush", "ice body", "snow warning"),
+}
+
+
+def detect_plan_reconcile_signals(state: BattleAgentState) -> list:
+    """Rule-based pre-check (EXP-060 feedback B2, EXP-063 sensitivity pass).
+
+    Collects plan-invalidation CANDIDATE signals. Returns ``[]`` when nothing
+    looks contradictory → the caller skips the LLM judge and returns "keep".
+
+    EXP-062 found the original 3-signal detector never fired in 10 battles
+    (plan_reconcile stayed no-op). EXP-063 broadens the triggers so the judge
+    actually runs on game-state changes a human would re-plan around: a
+    revealed opponent setup move / tera / line-changing item, the planned
+    win-con active mon dropping into KO range, weather overwrite, the KO
+    nudge, and a stale plan. Still deterministic and state-only.
+    """
+    signals: list[str] = []
+    if state.get("plan_invalidated"):
+        signals.append("own_active_changed_ko")
+
+    my_plan = (state.get("my_plan") or "").lower()
+    weather = (state.get("weather") or "").lower()
+
+    # weather overwrite: plan names a field condition the current weather is NOT
+    if my_plan and weather:
+        plan_conds = {
+            cond
+            for cond, terms in _FIELD_CONDITION_TERMS.items()
+            if any(t in my_plan for t in terms)
+        }
+        current_cond = next(
+            (cond for cond in _FIELD_CONDITION_TERMS if cond in weather), None
+        )
+        if plan_conds and current_cond and current_cond not in plan_conds:
+            signals.append("weather_overwritten")
+
+    opp_rev = state.get("opp_revealed") or {}
+
+    # revealing a line-changing item. Only ACTIVE items that reshape the line
+    # (immunity / activation / contact penalty / lock) — passive regen orbs
+    # (Leftovers/Life Orb) are excluded: they were the EXP-065 smoke
+    # over-trigger and the judge always kept them anyway.
+    _LINE_ITEMS = (
+        "choice", "booster", "sash", "heavy-duty", "air balloon",
+        "weakness policy", "light clay", "rocky helmet", "protective pads",
+        "binding band", "throat spray",
+    )
+    for info in opp_rev.values():
+        item = (info.get("item") or "").lower()
+        if any(k in item for k in _LINE_ITEMS):
+            signals.append("item_reveal_changes_line")
+            break
+
+    # opponent revealed a setup / sweeper move — the plan's clock may have moved
+    _SETUP_MOVES = (
+        "swordsdance", "dragondance", "nastyplot", "quiverdance", "calmmind",
+        "shellsmash", "bellydrum", "growth", "agility", "bulkup", "workup",
+        "honeclaws", "tailglow", "shiftgear", "filletaway",
+    )
+    for info in opp_rev.values():
+        moves = [m.lower().replace(" ", "") for m in (info.get("moves") or [])]
+        if any(m in _SETUP_MOVES for m in moves):
+            signals.append("opp_setup_move_reveal")
+            break
+
+    # opponent terastallized — a type premiss in the plan may be broken
+    for info in opp_rev.values():
+        if info.get("tera"):
+            signals.append("opp_tera_reveal")
+            break
+
+    # own active mon (often the current win-con piece) dropped into KO range
+    own = state.get("active_pokemon") or {}
+    if isinstance(own, dict) and own.get("hp_fraction") is not None:
+        try:
+            if float(own["hp_fraction"]) < 0.34:
+                signals.append("own_active_low_hp")
+        except (TypeError, ValueError):
+            pass
+
+    # stale plan — re-judge periodically even without an acute event
+    plan_turn = state.get("plan_turn") or 0
+    turn = state.get("turn") or 0
+    if plan_turn and turn - plan_turn >= 6:
+        signals.append("plan_stale")
+
+    return signals
+
+
+def _render_plan_reconcile_brief(state: BattleAgentState, signals: list) -> str:
+    """Compact brief for the plan-reconcile LLM judge."""
+    lines = ["Current my_plan:", f"  {state.get('my_plan') or '(none)'}"]
+    lines.append(
+        f"Inferred opponent win condition: {state.get('opp_win_condition') or '(none)'}"
+    )
+    lines.append(f"Turn: {state.get('turn', 0)}")
+    weather = state.get("weather") or "none"
+    terrain = state.get("terrain") or "none"
+    lines.append(f"Current weather: {weather}  |  terrain: {terrain}")
+    if state.get("plan_invalidated"):
+        lines.append(
+            f"Plan-disruption nudge: {state.get('replan_reason') or 'active mon changed (KO/forced)'}"
+        )
+    opp_rev = state.get("opp_revealed") or {}
+    if opp_rev:
+        rev_bits = []
+        for species, info in opp_rev.items():
+            moves = ", ".join((info.get("moves") or [])[:4])
+            rev_bits.append(
+                f"  - {species}: moves[{moves}] item={info.get('item')} tera={info.get('tera')}"
+            )
+        lines.append("Opponent revealed so far:\n" + "\n".join(rev_bits))
+    lines.append(f"Contradiction signals: {', '.join(signals) if signals else 'none'}")
+    lines.append(
+        "Judge ONLY whether the plan still holds. "
+        "Do NOT pick a move/switch. Output the JSON per the system prompt."
+    )
+    return "\n".join(lines)
+
+
+def _parse_plan_reconcile(text: str) -> dict:
+    """Parse the reconcile JSON. Lenient: defaults to keep on any failure so a
+    malformed judge response never breaks the turn."""
+    out = {"plan_status": "keep", "plan_revision_reason": "", "revised_my_plan": ""}
+    if not text:
+        return out
+    raw = text.strip()
+    if raw.startswith("```"):
+        raw = raw.strip("`")
+        if raw[:4].lower() == "json":
+            raw = raw[4:]
+    start, end = raw.find("{"), raw.rfind("}")
+    if start < 0 or end <= start:
+        return out
+    try:
+        obj = json.loads(raw[start : end + 1])
+    except (json.JSONDecodeError, ValueError):
+        return out
+    if not isinstance(obj, dict):
+        return out
+    status = str(obj.get("plan_status") or "keep").lower().strip()
+    if status not in ("keep", "revise", "abandon"):
+        status = "keep"
+    out["plan_status"] = status
+    out["plan_revision_reason"] = str(obj.get("plan_revision_reason") or "")[:240]
+    revised = obj.get("revised_my_plan")
+    if isinstance(revised, str) and revised.strip() and status in ("revise", "abandon"):
+        out["revised_my_plan"] = revised.strip()
+    return out
+
+
+def _make_plan_reconcile(max_tool_calls: int):
+    """Create a ``plan_reconcile`` node (EXP-060 feedback B2).
+
+    Runs a deterministic signal pre-check; if no contradiction candidate is
+    found, returns ``keep`` WITHOUT an LLM call (latency / cost guard). When
+    signals exist, asks the LLM to judge keep/revise/abandon and — on
+    revise/abandon — surfaces a minimal revised plan that the downstream
+    strategy node (and the player's memory-lift) then carry.
+    """
+
+    def plan_reconcile(
+        state: BattleAgentState,
+        *,
+        llm: BaseChatModel,
+    ) -> dict:
+        from pokechamp.agents.common import extract_llm_usage
+
+        my_plan = state.get("my_plan") or ""
+        cur_version = state.get("plan_version", 0) or 0
+        # Nothing to reconcile (early turns before teampreview seed) → keep.
+        if not my_plan:
+            return {
+                "plan_status": "keep",
+                "plan_revision_reason": "",
+                "plan_version": cur_version,
+                "plan_reconcile_signals": [],
+            }
+
+        signals = detect_plan_reconcile_signals(state)
+        # No contradiction candidate → keep, skip the LLM judge entirely.
+        if not signals:
+            return {
+                "plan_status": "keep",
+                "plan_revision_reason": "",
+                "plan_version": cur_version,
+                "plan_reconcile_signals": [],
+            }
+
+        brief = _render_plan_reconcile_brief(state, signals)
+        try:
+            json_llm = llm.bind(response_format={"type": "json_object"})
+            response = json_llm.invoke(
+                [
+                    SystemMessage(content=PLAN_RECONCILE_SYSTEM_PROMPT),
+                    HumanMessage(content=brief),
+                ]
+            )
+        except Exception as e:
+            return {
+                "plan_status": "keep",
+                "plan_revision_reason": f"judge_failed: {str(e)[:80]}",
+                "plan_version": cur_version,
+                "plan_reconcile_signals": signals,
+            }
+
+        verdict = _parse_plan_reconcile(response.content or "")
+        result: Dict[str, Any] = {
+            "plan_status": verdict["plan_status"],
+            "plan_revision_reason": verdict["plan_revision_reason"],
+            "plan_reconcile_signals": signals,
+        }
+        if verdict["revised_my_plan"]:
+            # Surface the revised plan so the strategy node + memory-lift see it.
+            result["my_plan"] = verdict["revised_my_plan"]
+            result["plan_version"] = cur_version + 1
+        else:
+            result["plan_version"] = cur_version
+        result.update(extract_llm_usage(response))
+        return result
+
+    return plan_reconcile
+
+
+# ---------------------------------------------------------------------------
 # Graph nodes
 # ---------------------------------------------------------------------------
 
@@ -307,6 +556,16 @@ def _make_strategy_synthesis(max_tool_calls: int):
         memory_brief = _format_memory_brief(state)
         if memory_brief:
             user_content += memory_brief
+        # EXP-060 feedback B3: surface the plan_reconcile verdict (run just
+        # before this node) so strategy knows whether it is following a kept /
+        # revised / abandoned plan. memory_brief already carries the (possibly
+        # revised) my_plan text; this adds the verdict + reason.
+        plan_status = (state.get("plan_status") or "keep").lower()
+        if plan_status in ("revise", "abandon"):
+            user_content += (
+                f"\n\n## Plan Reconcile ({plan_status}): "
+                f"{state.get('plan_revision_reason', '')}"
+            )
         if tool_results:
             user_content += (
                 "\n\n## Tool Results:\n"
@@ -585,6 +844,7 @@ def create_react_agent(
     llm: BaseChatModel,
     tools: Optional[Sequence[BaseTool]] = None,
     max_tool_calls: int = DEFAULT_MAX_TOOL_CALLS,
+    enable_plan_reconcile: bool = True,
 ) -> CompiledStateGraph:
     """Create a compiled ReAct battle agent graph.
 
@@ -595,6 +855,11 @@ def create_react_agent(
             from ``battle_tools.ALL_BATTLE_TOOLS``.
         max_tool_calls: Maximum number of tool calls per turn.
             Defaults to ``DEFAULT_MAX_TOOL_CALLS`` (5).
+        enable_plan_reconcile: When True (default, EXP-060 feedback B2) insert
+            the ``plan_reconcile`` node between the tool loop and
+            ``strategy_synthesis``. When False, route the tool loop straight to
+            ``strategy_synthesis`` (legacy topology) — used to ablate the
+            reconcile lever (C1 vs C2).
 
     Returns:
         A compiled ``StateGraph`` ready for ``graph.invoke(state)``.
@@ -608,6 +873,7 @@ def create_react_agent(
     _build_context = _make_build_context(max_tool_calls)
     _tool_agent = _make_tool_agent(max_tool_calls)
     _strategy_synthesis = _make_strategy_synthesis(max_tool_calls)
+    _plan_reconcile = _make_plan_reconcile(max_tool_calls)
     _should_continue = _make_should_continue(max_tool_calls)
 
     graph = StateGraph(BattleAgentState)
@@ -624,21 +890,40 @@ def create_react_agent(
             tool_execution, tools_by_name=tools_by_name, max_tool_calls=max_tool_calls
         ),
     )
+    if enable_plan_reconcile:
+        # EXP-060 feedback B2: plan_reconcile sits BETWEEN the tool loop and the
+        # strategy node, judging whether my_plan still holds before strategy
+        # commits to it. It never chooses an action (parse_action stays the
+        # only deterministic action boundary).
+        graph.add_node(
+            "plan_reconcile",
+            _bind(_plan_reconcile, llm=llm),
+        )
     graph.add_node(
         "strategy_synthesis",
         _bind(_strategy_synthesis, llm=llm),
     )
     graph.add_node("parse_action", parse_action)
 
-    # Edges (EXP-049b): build_context → tool_agent ⇄ tool_execution →
+    # Edges (EXP-049b + EXP-060 feedback B2):
+    # build_context → tool_agent ⇄ tool_execution → [plan_reconcile →]
     # strategy_synthesis → parse_action → END
     graph.set_entry_point("build_context")
     graph.add_edge("build_context", "tool_agent")
-    graph.add_conditional_edges(
-        "tool_agent",
-        _should_continue,
-        {"tools": "tool_execution", "strategy_synthesis": "strategy_synthesis"},
-    )
+    if enable_plan_reconcile:
+        graph.add_conditional_edges(
+            "tool_agent",
+            _should_continue,
+            {"tools": "tool_execution", "strategy_synthesis": "plan_reconcile"},
+        )
+        graph.add_edge("plan_reconcile", "strategy_synthesis")
+    else:
+        # Legacy topology: tool loop exits straight to strategy synthesis.
+        graph.add_conditional_edges(
+            "tool_agent",
+            _should_continue,
+            {"tools": "tool_execution", "strategy_synthesis": "strategy_synthesis"},
+        )
     graph.add_edge("tool_execution", "tool_agent")
     graph.add_edge("strategy_synthesis", "parse_action")
     graph.add_edge("parse_action", END)

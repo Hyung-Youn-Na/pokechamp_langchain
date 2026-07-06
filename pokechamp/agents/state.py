@@ -71,6 +71,16 @@ class BattleAgentState(TypedDict):
     # changed (KO/forced switch); read by _format_memory_brief.
     plan_invalidated: bool
     replan_reason: str
+    # Plan reconcile (EXP-060 feedback B2): the plan_reconcile node judges
+    # whether my_plan still holds each turn. plan_status in {"keep","revise",
+    # "abandon"}; plan_revision_reason carries the one-sentence why;
+    # plan_version increments on each revision (0 = teampreview seed);
+    # plan_reconcile_signals lists the deterministic signals that triggered
+    # the LLM judge (empty → judge skipped, keep).
+    plan_status: str
+    plan_revision_reason: str
+    plan_version: int
+    plan_reconcile_signals: List[str]
 
     # -- Tool call tracking (accumulated via reducer) --
     tool_call_count: Annotated[int, _add_int]

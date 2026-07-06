@@ -75,6 +75,13 @@ class BattleMemory:
     plan_invalidated: bool = False
     replan_reason: str = ""
 
+    # ⑦ plan reconcile (EXP-060 feedback B1): plan_version increments on each
+    # in-turn revision (0 = teampreview seed); plan_history is the audit trail
+    # of (turn, source, plan, reason, status) for every plan change. Source of
+    # truth for my_plan remains this dataclass; graph state only mirrors it.
+    plan_version: int = 0
+    plan_history: List[Dict[str, Any]] = field(default_factory=list)
+
 
 def refresh_team_roles(memory: BattleMemory, battle: Any) -> None:
     """Refresh opponent team role analysis from the Smogon role compendium.

@@ -126,6 +126,12 @@ def build_battle_state(
         plan_turn=(memory.plan_turn if memory else 0),
         plan_invalidated=plan_invalidated,
         replan_reason=replan_reason,
+        # EXP-060 feedback B1: mirror plan_version; plan_status/reason default
+        # to "keep" — the plan_reconcile node overwrites them when it runs.
+        plan_version=(memory.plan_version if memory else 0),
+        plan_status="keep",
+        plan_revision_reason="",
+        plan_reconcile_signals=[],
         tool_call_count=0,
         total_prompt_tokens=0,
         total_completion_tokens=0,

@@ -55,6 +55,25 @@ from pokechamp.battle_tools import BattleContext, set_battle_context
 from pokechamp.llm_player import LLMPlayer
 
 
+def _fold_usage(main_backend, aux_backend) -> None:
+    """Fold an auxiliary backend's accumulated token usage onto ``main_backend``.
+
+    EXP-060 feedback A1: preview/critic LLM calls run on SEPARATE backend
+    instances whose per-backend counters the experiment script does not read
+    (it reads ``player.llm.completion_tokens``). Move their
+    ``completion_tokens`` / ``prompt_tokens`` onto the player's main backend
+    and reset the auxiliary counters so each call is counted exactly once.
+    """
+    if not hasattr(main_backend, "completion_tokens") or not hasattr(
+        aux_backend, "completion_tokens"
+    ):
+        return
+    main_backend.completion_tokens += aux_backend.completion_tokens or 0
+    main_backend.prompt_tokens += aux_backend.prompt_tokens or 0
+    aux_backend.completion_tokens = 0
+    aux_backend.prompt_tokens = 0
+
+
 class LangChainPlayer(LLMPlayer):
     """Battle player that uses LangGraph agent workflows.
 
@@ -74,12 +93,19 @@ class LangChainPlayer(LLMPlayer):
     def __init__(self, *args, **kwargs):
         self._max_tokens = kwargs.pop("max_tokens", 8192)
         self._max_tool_calls = kwargs.pop("max_tool_calls", 5)
-        # EXP-059: optional second LLM (critic) that reviews the teampreview
-        # team_order / my_plan for internal consistency. None → reuse
-        # self.backend (same model). A stronger backend (e.g. gemini-2.5-pro)
-        # avoids sharing the lead model's blind spots. Generic review — no
-        # hardcoded game rules (plan §6).
+        # EXP-060 feedback A2: critic is now a separate LangChainBackend
+        # INSTANCE. It WAS a model string, which ``get_LLM_action`` silently
+        # ignored (EXP-059 self-criticism trap — the critic always ran on the
+        # player's own model). None = disabled (default; EXP-059 screen 기각
+        # 회수). A dedicated instance now actually reaches the intended model.
         self._critic_backend = kwargs.pop("critic_backend", None)
+        # EXP-060 feedback A1: optional explicit spec for the preview backend.
+        # When empty, the preview backend is built from the player backend's
+        # own model_spec (same model, think=True) — the EXP-060 default.
+        preview_backend_spec = kwargs.pop("preview_backend", None)
+        # EXP-060 feedback B2: plan_reconcile node on by default; disable to
+        # ablate the lever (C1 = refactor only, C2 = + reconcile).
+        self._enable_plan_reconcile = kwargs.pop("enable_plan_reconcile", True)
         super().__init__(*args, **kwargs)
         self._agent_graphs = {}
         self._chat_model: Optional[BaseChatModel] = None
@@ -93,6 +119,34 @@ class LangChainPlayer(LLMPlayer):
         # battle_tag, persisted across turns so the agent accumulates
         # opponent team roles, revealed moves/items/tera, and its own plan.
         self._battle_memory: dict[str, BattleMemory] = {}
+
+        # EXP-060 feedback A1: dedicated PREVIEW backend (think=True), a
+        # separate object from the in-turn ``self.llm`` (think=False).
+        # Replaces the runtime mutation of a shared ``chat_model.think``
+        # (toggled True then restored in finally) which leaked under
+        # parallel / async / retry. Built from the same model_spec so
+        # behavior matches EXP-060 except for the now-isolated thinking flag.
+        # Falls back to ``self.llm`` when the backend is not a LangChainBackend
+        # or construction fails — preview thinking is a quality boost, not a
+        # correctness requirement.
+        self.preview_llm = None
+        try:
+            from pokechamp.langchain_backend import LangChainBackend
+
+            spec = preview_backend_spec
+            if spec is None and isinstance(self.llm, LangChainBackend):
+                spec = self.llm.model_spec
+            if spec is not None:
+                self.preview_llm = LangChainBackend(
+                    spec,
+                    temperature=getattr(self.llm, "temperature", 0.3),
+                    max_tokens=min(self._max_tokens, 8192),
+                    think=True,
+                )
+        except Exception as e:
+            print(f"[preview backend] could not build separate think=True "
+                  f"backend ({e}); falling back to self.llm (no thinking).")
+            self.preview_llm = None
 
     def _get_chat_model(self) -> BaseChatModel:
         """Get or create the LangChain chat model from the backend."""
@@ -135,7 +189,11 @@ class LangChainPlayer(LLMPlayer):
         llm = self._get_chat_model()
 
         if algo == "react":
-            graph = create_react_agent(llm, max_tool_calls=self._max_tool_calls)
+            graph = create_react_agent(
+                llm,
+                max_tool_calls=self._max_tool_calls,
+                enable_plan_reconcile=self._enable_plan_reconcile,
+            )
         elif algo == "io_langchain":
             graph = create_io_agent(llm)
         elif algo == "cot_langchain":
@@ -257,12 +315,14 @@ class LangChainPlayer(LLMPlayer):
         ``random_teampreview`` on any error or when disabled.
         """
         if not self.enable_llm_lead_selection:
+            self._log_preview(battle, status="lead_selection_disabled")
             return self.random_teampreview(battle)
 
         try:
             own_team = list(battle.team.values())
             opp_team = list(battle._teampreview_opponent_team)
             if not own_team:
+                self._log_preview(battle, status="no_own_team_fallback")
                 return self.random_teampreview(battle)
 
             # teampreview() runs before the first choose_move(), so create +
@@ -313,28 +373,26 @@ class LangChainPlayer(LLMPlayer):
                 '"opp_win_condition":"<their long-term win path>"}'
             )
 
-            # EXP-060: thinking mode on teampreview only (this oneshot call).
-            # glm-5.1:cloud reasons over game rules (e.g. weather setter must
-            # precede its abuser) in the thinking phase → a better lead /
-            # team_order / my_plan without injecting rules into the prompt.
-            # tool_agent / strategy_synthesis share the same chat_model, so
-            # toggle just for this call (battles run serial → safe) and
-            # restore in finally.
-            _chat_model = getattr(self.llm, "chat_model", None)
-            _prev_think = getattr(_chat_model, "think", False)
-            if _chat_model is not None and hasattr(_chat_model, "think"):
-                _chat_model.think = True
-            try:
-                response = self.get_LLM_action(
-                    system_prompt=self._PREVIEW_SYSTEM_PROMPT,
-                    user_prompt=user_prompt,
-                    model=self.backend,
-                    temperature=0.3,
-                    max_tokens=min(self._max_tokens, 8192),
-                )
-            finally:
-                if _chat_model is not None and hasattr(_chat_model, "think"):
-                    _chat_model.think = _prev_think
+            # EXP-060 feedback A1: thinking mode now lives on a SEPARATE
+            # backend instance (``self.preview_llm``, think=True) instead of
+            # mutating the shared ``chat_model.think`` and restoring it in
+            # finally. glm-5.1:cloud reasons over game rules (e.g. weather
+            # setter precedes its abuser) in the thinking phase → a better
+            # lead / team_order / my_plan without injecting rules into the
+            # prompt. Falls back to ``self.llm`` (no thinking) if the preview
+            # backend is unavailable. Token usage is folded onto the player's
+            # main backend counters so the experiment script (which reads
+            # ``player.llm.completion_tokens``) still captures preview cost.
+            preview_backend = self.preview_llm or self.llm
+            _resp = preview_backend.get_LLM_action(
+                system_prompt=self._PREVIEW_SYSTEM_PROMPT,
+                user_prompt=user_prompt,
+                temperature=0.3,
+                max_tokens=min(self._max_tokens, 8192),
+            )
+            response = _resp[0] if isinstance(_resp, tuple) else _resp
+            if self.preview_llm is not None:
+                _fold_usage(self.llm, self.preview_llm)
 
             order, seed = self._parse_preview_response(response, len(own_team))
 
@@ -361,11 +419,25 @@ class LangChainPlayer(LLMPlayer):
                 seed=seed,
                 response=response,
                 user_prompt=user_prompt,
-                extra={"critic": critic_info} if critic_info else None,
+                extra=self._preview_trace_extra(critic_info),
             )
             if order:
                 if seed.get("my_plan"):
                     memory.my_plan = seed["my_plan"]
+                    # EXP-060 feedback B1: seed = plan_version 0; record the
+                    # preview plan as the first history entry (idempotent —
+                    # teampreview runs once per battle).
+                    memory.plan_version = 0
+                    if not memory.plan_history:
+                        memory.plan_history.append(
+                            {
+                                "turn": 0,
+                                "source": "teampreview",
+                                "plan": seed["my_plan"],
+                                "reason": "preview seed",
+                                "status": "seed",
+                            }
+                        )
                 if seed.get("opp_win_condition"):
                     memory.opp_win_condition = seed["opp_win_condition"]
                 memory.preview_seed_turn = 0
@@ -392,6 +464,29 @@ class LangChainPlayer(LLMPlayer):
     # ------------------------------------------------------------------
     # EXP-059: teampreview consistency critic (second-pass LLM, generic)
     # ------------------------------------------------------------------
+
+    def _preview_trace_extra(self, critic_info) -> dict:
+        """EXP-060 feedback A3: record which backend / model / think-flag
+        actually ran for the preview oneshot and the critic, so a silent
+        no-op flag (the EXP-059 ``model=`` trap) is visible from the log
+        alone — without re-reading code."""
+        prev = self.preview_llm if self.preview_llm is not None else self.llm
+
+        def _model_of(b):
+            cm = getattr(b, "chat_model", None)
+            return getattr(cm, "model", None)
+
+        return {
+            "preview_backend": getattr(prev, "model_spec", None),
+            "preview_model": _model_of(prev),
+            "preview_think": bool(getattr(prev, "think", False)),
+            "turn_backend": getattr(self.llm, "model_spec", None),
+            "turn_model": _model_of(self.llm),
+            "turn_think": bool(getattr(self.llm, "think", False)),
+            "critic_enabled": self._critic_backend is not None,
+            "critic_backend": getattr(self._critic_backend, "model_spec", None),
+            "critic": critic_info,
+        }
 
     def _render_critic_brief(self, own_team, opp_team, order, seed) -> str:
         """Compact team brief for the critic (EXP-059).
@@ -473,28 +568,35 @@ class LangChainPlayer(LLMPlayer):
     ) -> Optional[dict]:
         """Call the critic LLM and return its verdict (EXP-059).
 
-        Returns None on any failure (no order change). Uses
-        self._critic_backend when set, else self.backend. The critic only
-        REVIEWS; a revised order is adopted only if it is a valid permutation.
+        Returns None on any failure (no order change). Uses the dedicated
+        ``self._critic_backend`` LangChainBackend instance (EXP-060 feedback
+        A2 — previously a model string silently ignored by
+        ``get_LLM_action``, so the critic always ran on the player's own
+        model). The critic only REVIEWS; a revised order is adopted only if
+        it is a valid permutation.
         """
         # EXP-059 screen 기각(6/10) 회수: critic는 ``--critic_backend`` 명시
-        # 시만 동작. 기본(None) = 비활성 → EXP-058 본측정 등 깨끗한 베이스.
-        # (과교정 의심: N=10 에서 9/10 revised. 신중화는 별도 EXP.)
+        # 시만 동작. 기본(None) = 비활성 → 깨끗한 베이스. (과교정 의심: N=10
+        # 에서 9/10 revised. 신중화는 별도 EXP.)
         if not self._critic_backend:
             return None
         try:
             brief = self._render_critic_brief(own_team, opp_team, order, seed)
-            critic_model = self._critic_backend or self.backend
-            resp = self.get_LLM_action(
+            # EXP-060 feedback A2: call the critic's OWN backend directly so
+            # it actually uses the intended model (was no-op'd via model=).
+            _resp = self._critic_backend.get_LLM_action(
                 system_prompt=self._PREVIEW_CRITIC_PROMPT,
                 user_prompt=brief,
-                model=critic_model,
                 temperature=0.2,
                 max_tokens=1024,
             )
+            resp = _resp[0] if isinstance(_resp, tuple) else _resp
+            _fold_usage(self.llm, self._critic_backend)
             verdict = self._parse_critic_response(resp, len(own_team))
             verdict["critic_response"] = resp or ""
-            verdict["critic_backend"] = critic_model
+            verdict["critic_backend"] = getattr(
+                self._critic_backend, "model_spec", None
+            )
             return verdict
         except Exception as e:
             print(f"[teampreview critic] Error: {e}")
@@ -566,6 +668,11 @@ class LangChainPlayer(LLMPlayer):
             return
         import os
         from datetime import datetime
+
+        # EXP-060 feedback A3 fix: teampreview() runs at battle start, before
+        # the experiment script creates log_dir — ensure the dir exists so the
+        # preview record is never silently dropped (the smoke no-log bug).
+        os.makedirs(log_dir, exist_ok=True)
 
         entry = {
             "timestamp": datetime.now().isoformat(),
@@ -885,13 +992,34 @@ class LangChainPlayer(LLMPlayer):
         # Persist LLM-authored strategy state to battle memory (design D).
         # parse_action writes these from the agent JSON output; keep the
         # latest non-empty value so it carries across turns.
+        # EXP-060 feedback B3: this is the SINGLE memory-write path for my_plan.
+        # plan_reconcile revises my_plan in graph STATE; that revised value
+        # reaches here via result["my_plan"] (the final state). We append a
+        # plan_history audit entry only on an actual change (so empty output
+        # never erases a plan, and a "keep" turn never spams history), and
+        # bump plan_version to match the graph's count.
         new_win_condition = result.get("opp_win_condition")
         new_plan = result.get("my_plan")
         if new_win_condition:
             memory.opp_win_condition = new_win_condition
-        if new_plan:
+        if new_plan and new_plan != memory.my_plan:
+            plan_status = (result.get("plan_status") or "keep").lower()
+            memory.plan_history.append(
+                {
+                    "turn": battle.turn,
+                    "source": (
+                        "plan_reconcile"
+                        if plan_status in ("revise", "abandon")
+                        else "strategy_synthesis"
+                    ),
+                    "plan": new_plan,
+                    "reason": result.get("plan_revision_reason", ""),
+                    "status": plan_status,
+                }
+            )
             memory.my_plan = new_plan
             memory.plan_turn = battle.turn
+            memory.plan_version = result.get("plan_version", memory.plan_version)
 
         # Parse result
         action = result.get("chosen_action")

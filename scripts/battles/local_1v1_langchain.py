@@ -147,10 +147,33 @@ parser.add_argument(
     type=str,
     default="",
     help=(
-        "EXP-059: second LLM that reviews the teampreview team_order / my_plan "
-        "for internal consistency (generic — no hardcoded rules). Empty "
-        "(default) reuses the player backend. A stronger reviewer "
-        "(e.g. gemini-2.5-pro) avoids sharing the lead model's blind spots."
+        "EXP-059 / EXP-060 feedback A2: second LLM that reviews the teampreview "
+        "team_order / my_plan for internal consistency (generic — no hardcoded "
+        "rules). Empty (default) = disabled. A stronger reviewer (e.g. "
+        "gemini-2.5-pro) avoids sharing the lead model's blind spots. Now built "
+        "as a separate LangChainBackend instance (was a model string no-op'd "
+        "by get_LLM_action — the EXP-059 self-criticism trap)."
+    ),
+)
+parser.add_argument(
+    "--preview_backend",
+    type=str,
+    default="",
+    help=(
+        "EXP-060 feedback A1: backend used for the teampreview oneshot. Empty "
+        "(default) = same model as --player_backend but with thinking ON "
+        "(separate instance, isolated from the in-turn graph). Set to a "
+        "different model to run teampreview on a stronger / cheaper model."
+    ),
+)
+parser.add_argument(
+    "--disable_plan_reconcile",
+    action="store_true",
+    default=False,
+    help=(
+        "EXP-060 feedback B2: disable the plan_reconcile node (route the tool "
+        "loop straight to strategy_synthesis). Default OFF → reconcile ON. "
+        "Used to ablate the lever (C1 = refactor only)."
     ),
 )
 
@@ -253,31 +276,49 @@ def _get_langchain_player(
     enable_llm_lead_selection: bool = False,
     critic_backend: str = "",
     max_tool_calls: int = 5,
+    preview_backend: str = "",
+    enable_plan_reconcile: bool = True,
 ):
     """Create a LangChainPlayer for LangGraph-based algorithms."""
     from pokechamp.langchain_backend import LangChainBackend
     from pokechamp.langchain_player import LangChainPlayer
 
+    def _to_spec(b: str) -> str:
+        """Map a backend string to a LangChain provider spec."""
+        if "gpt" in b and not b.startswith("openai/"):
+            return f"openai:{b}"
+        if "gemini" in b:
+            return f"google_genai:{b}"
+        if b.startswith("ollama/"):
+            return f"ollama:{b.replace('ollama/', '')}"
+        return f"openrouter:{b}"
+
     server_config = None
     USERNAME = name
     PASSWORD = ""
 
-    # Map backend string to LangChain provider spec
-    if "gpt" in backend and not backend.startswith("openai/"):
-        model_spec = f"openai:{backend}"
-    elif "gemini" in backend:
-        model_spec = f"google_genai:{backend}"
-    elif backend.startswith("ollama/"):
-        model_spec = f"ollama:{backend.replace('ollama/', '')}"
-    else:
-        model_spec = f"openrouter:{backend}"
-
-    # Create LangChainBackend
+    # Create LangChainBackend (in-turn graph, think=False)
+    model_spec = _to_spec(backend)
     lc_backend = LangChainBackend(
         model_spec,
         temperature=args.temperature,
         max_tokens=args.max_tokens,
     )
+
+    # EXP-060 feedback A2: critic as a SEPARATE LangChainBackend instance.
+    # Was a model string that get_LLM_action silently ignored (EXP-059 trap),
+    # so the critic always ran on the player's own model.
+    critic_obj = None
+    if critic_backend:
+        critic_obj = LangChainBackend(
+            _to_spec(critic_backend),
+            temperature=args.temperature,
+            max_tokens=1024,
+        )
+
+    # EXP-060 feedback A1: preview backend spec. Empty → the player builds a
+    # think=True clone of the player backend internally (EXP-060 default).
+    preview_spec = _to_spec(preview_backend) if preview_backend else None
 
     player = LangChainPlayer(
         battle_format=battle_format,
@@ -295,8 +336,10 @@ def _get_langchain_player(
         enable_dynamic_calcs=enable_dynamic_calcs,
         enable_showdown_oracle=enable_showdown_oracle,
         enable_llm_lead_selection=enable_llm_lead_selection,
-        critic_backend=(critic_backend or None),
+        critic_backend=critic_obj,
+        preview_backend=preview_spec,
         max_tool_calls=max_tool_calls,
+        enable_plan_reconcile=enable_plan_reconcile,
     )
     return player
 
@@ -332,6 +375,8 @@ async def main():
             enable_llm_lead_selection=args.enable_llm_lead_selection,
             critic_backend=args.critic_backend,
             max_tool_calls=args.max_tool_calls,
+            preview_backend=args.preview_backend,
+            enable_plan_reconcile=(not args.disable_plan_reconcile),
         )
     else:
         player = get_llm_player(
@@ -573,6 +618,8 @@ async def main():
             "enable_showdown_oracle": args.enable_showdown_oracle,
             "enable_llm_lead_selection": args.enable_llm_lead_selection,
             "critic_backend": args.critic_backend,
+            "preview_backend": args.preview_backend,
+            "plan_reconcile": (not args.disable_plan_reconcile),
             "team_mode": args.team_mode,
             "team_manifest": args.team_manifest,
             "team_manifest_hash": (
