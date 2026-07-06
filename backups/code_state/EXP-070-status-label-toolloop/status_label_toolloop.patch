@@ -1,0 +1,133 @@
+diff --git a/pokechamp/prompts.py b/pokechamp/prompts.py
+index 2fcb0ed..d3c7a19 100644
+--- a/pokechamp/prompts.py
++++ b/pokechamp/prompts.py
+@@ -867,8 +867,109 @@ def get_micro_strat(sim: LocalSim, battle: Battle) -> str:
+     return micro_prompt
+ 
+ 
++_STATUS_STRATEGIC_LABEL: Dict[str, str] = {
++    # --- Setup counters: force out / lock / remove boosts ---
++    "roar": "PHAZE — forces opponent to switch (breaks a setup sweeper)",
++    "whirlwind": "PHAZE — forces opponent to switch (breaks a setup sweeper)",
++    "circlethrow": "PHAZE — forces opponent to switch (breaks a setup sweeper)",
++    "dragontail": "PHAZE — forces opponent to switch (breaks a setup sweeper)",
++    "haze": "HAZE — removes ALL stat boosts both sides (hard counter to setup)",
++    "clearsmog": "CLEAR SMOG — removes opponent's stat boosts (counters setup)",
++    "encore": "ENCORE — locks opponent into their last move 3 turns (punishes setup)",
++    "taunt": "TAUNT — opponent cannot use status moves 3 turns (blocks setup/recovery)",
++    # --- Status infliction ---
++    "willowisp": "BURN — halves opponent's physical damage (counters physical sweepers)",
++    "scorchingsands": "BURN chance — may halve opponent's physical damage",
++    "toxic": "BAD POISON — escalating chip damage each turn (stall vs walls/tanks)",
++    "toxicspikes": "POISON SPIKES — poisons incoming grounded foes (chip)",
++    "thunderwave": "PARALYSIS — halves foe speed + ~25% skip chance (speed control)",
++    "nuzzle": "PARALYSIS — paralyzes foe + tiny damage (speed control)",
++    "stunspore": "PARALYSIS — paralyzes foe (speed control)",
++    "glare": "PARALYSIS — paralyzes foe (speed control)",
++    "spore": "SLEEP — foe skips turns (100% acc; strong disruption)",
++    "sleeppowder": "SLEEP — foe skips turns (disruption)",
++    "hypnosis": "SLEEP — foe skips turns (disruption)",
++    "yawn": "SLEEP — foe falls asleep next turn (forces a switch)",
++    # --- Self setup (win-condition enabler) ---
++    "swordsdance": "SETUP — +2 Attack (sweep setup)",
++    "dragondance": "SETUP — +1 Atk/+1 Spe (sweep setup)",
++    "calmmind": "SETUP — +1 SpA/+1 SpD (special sweep/tank setup)",
++    "nastyplot": "SETUP — +2 SpA (special sweep setup)",
++    "bulkup": "SETUP — +1 Atk/+1 Def (physical sweep/tank setup)",
++    "quiverdance": "SETUP — +1 SpA/+1 SpD/+1 Spe (special sweep setup)",
++    "shellsmash": "SETUP — +2 Atk/SpA/Spe, −1 Def/SpD (high-risk sweep setup)",
++    "growth": "SETUP — +Atk/SpA (+2 in sun)",
++    "stockpile": "SETUP — +Def/+SpD (tank setup)",
++    "irondefense": "SETUP — +2 Def (wall setup)",
++    "amnesia": "SETUP — +2 SpD (special wall setup)",
++    "storedpower": "ATTACK — power scales with YOUR stat boosts (sweep finisher)",
++    # --- Entry hazards / hazard control ---
++    "stealthrock": "HAZARD — sets Stealth Rock (chip on every switch-in)",
++    "spikes": "HAZARD — sets Spikes (chip on grounded switch-ins)",
++    "stickyweb": "HAZARD — sets Sticky Web (lowers foe Speed on switch-in)",
++    "rapidspin": "HAZARD CLEAR — removes entry hazards + +1 Spe",
++    "defog": "HAZARD CLEAR — removes hazards both sides",
++    # --- Recovery / sustain ---
++    "recover": "RECOVER — restores 50% HP (sustain)",
++    "softboiled": "RECOVER — restores 50% HP (sustain)",
++    "slackoff": "RECOVER — restores 50% HP (sustain)",
++    "roost": "RECOVER — restores 50% HP (sustain; briefly drops Flying typing)",
++    "rest": "RECOVER — full HP + cures status, sleeps 2 turns",
++    "wish": "RECOVER — heals self or next switch-in next turn",
++    "healpulse": "RECOVER — heals target (doubles support)",
++    "healingwish": "SACRIFICE — faints self, full-heals next switch-in",
++    "milkdrink": "RECOVER — restores 50% HP (sustain)",
++    # --- Drain / leech (chip + sustain) ---
++    "drainingkiss": "DRAIN — damages and heals ~75% of damage dealt",
++    "gigadrain": "DRAIN — damages and heals ~50% of damage dealt",
++    "hornleech": "DRAIN — damages and heals ~50% of damage dealt",
++    "leechseed": "LEECH — drains foe HP each turn (stall)",
++    # --- Pivot (preserve momentum / scouting) ---
++    "uturn": "PIVOT — attacks then switches (preserves momentum)",
++    "voltswitch": "PIVOT — attacks then switches (preserves momentum)",
++    "flipturn": "PIVOT — attacks then switches (preserves momentum)",
++    "partingsot": "PIVOT — lowers foe Atk then switches",
++    "chillyreception": "PIVOT — sets Snow then switches",
++    "shedtail": "PIVOT — creates Substitute then switches",
++    "teleport": "PIVOT — slow switch (brings in a teammate safely)",
++    # --- Disruption / item / protect ---
++    "knockoff": "ITEM REMOVAL — removes foe's item (−damage/utility)",
++    "trick": "ITEM SWAP — trades items (can cripple a choiced/setup foe)",
++    "substitute": "DECOY — blocks status/one hit (stall/scout)",
++    "protect": "PROTECT — blocks all hits one turn (scout/stall/Stall damage)",
++    "detect": "PROTECT — blocks all hits one turn (scout/stall)",
++    "kingsshield": "PROTECT — blocks hits, lowers foe Atk on contact",
++    "burningbulwark": "PROTECT — blocks hits + burns contact attackers",
++    "banefulbunker": "PROTECT — blocks hits + poisons contact attackers",
++    "spikyshield": "PROTECT — blocks hits + damages contact attackers",
++    # --- Stat-lowering on opponent ---
++    "mysticalfire": "STAT DROP — lowers foe SpA (softens special threat)",
++    "snarl": "STAT DROP — lowers foe SpA",
++    "featherdance": "STAT DROP — −2 foe Atk",
++    "growl": "STAT DROP — −1 foe Atk",
++    "intimidate": "ABILITY — −1 foe Atk on entry",
++    "faketears": "STAT DROP — −2 foe SpD",
++    "leer": "STAT DROP — −1 foe Def",
++    # --- Other utility ---
++    "tidyup": "SETUP+CLEAR — +1 Atk/Spe, removes hazards",
++    "courtchange": "UTILITY — swaps hazards/screens between sides",
++    "destinybond": "REVENGE — if user faints next turn, foe also faints",
++    "perishsong": "STALL — both active faint in 3 turns (forces switches)",
++    "trickroom": "FIELD — reverses turn order for 5 turns (slow team enabler)",
++}
++
++
++def _labeled_move_choices(battle) -> list:
++    out = []
++    for move in battle.available_moves:
++        mid = str(move.id).lower().replace(" ", "")
++        label = _STATUS_STRATEGIC_LABEL.get(mid)
++        out.append(f"{move.id} [{label}]" if label else move.id)
++    return out
++
++
+ def get_avail_actions(sim: LocalSim, battle: Battle) -> str:
+-    move_choices = [move.id for move in battle.available_moves]
++    move_choices = _labeled_move_choices(battle)
+ 
+     # add gimmick action to available actions
+     # if battle._data.gen == 8:
+@@ -1475,7 +1576,7 @@ def state_translate(
+             move_prompt += f",Dynamic:{dynamic_info}"
+         move_prompt += "\n"
+ 
+-    move_choices = [move.id for move in battle.available_moves]
++    move_choices = _labeled_move_choices(battle)
+     action_prompt = f" Your current Pokemon: {battle.active_pokemon.species}.\nChoose only from the following action choices:\n"
+     action_prompt_move = ""
+     if len(move_choices) > 0:
+@@ -2323,7 +2424,7 @@ def state_translate2(
+             move_prompt += f",Dynamic:{dynamic_info}"
+         move_prompt += "\n"
+ 
+-    move_choices = [move.id for move in battle.available_moves]
++    move_choices = _labeled_move_choices(battle)
+     action_prompt = f" Your current Pokemon: {battle.active_pokemon.species}.\nChoose only from the following action choices:\n"
+     action_prompt_move = ""
+     if len(move_choices) > 0:
