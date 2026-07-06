@@ -218,7 +218,8 @@ uv run python scripts/battles/local_1v1.py \
 | **EXP-050b** | + 자기 팀 역할 매 턴 state 주입(낙후 a 해소) + `unknown_item` fix | ❌ 역효과(회수) | **53.3% (16/30)** | 050a(70%) 대비 **−16.7pp**, paired net −5. 진단: per-mon 라벨 장황 → 매 턴 brief 블로트 + 역할 라벨 오용(049a 패턴 재현). **회수** → 050c에서 teampreview matrix로 대체. |
 | **EXP-050c** | + teampreview lead payoff matrix (codex) + 050b 매턴 주입 회수 | ⚠️ 보류 | **60.0% (18/30)** | 050a(70%) 대비 **−10pp**, paired net −3. matrix 자기모순(preserve mon rank1 추천 — mode vs ranking 기준 충돌) + ability Unknown 제약. parse failures 5=matrix 무관(턴 결정 위기). **050e에서 fix/재평가**. |
 | **EXP-050d** | + own pack 회수 + matrix 유지 | ❌ 역효과 | **50.0% (15/30)** | 050a(70%) 대비 **−20pp**, net −6. ability 회수 + matrix 충돌(role `preserve` 88개 vs weather ability — Kingdra Swift Swim/Excadrill Sand Rush가 핵심 lead인데 회피 권고). matrix 제거(050e). |
-| **EXP-050e** | + matrix 제거(ability 회수만) | ✅ 완료(선발 마무리) | **63.3% (19/30)** | 050d(50%) 대비 **+13.3pp 회복**(matrix 제거 효과, net +4). 050a(70%) 대비 −6.7pp(net −2). matrix 없이 ability(Drizzle/Sand Stream)로 자율 선발. **050a(70%)이 시리즈 최고**. |
+| **EXP-050e** | + matrix 제거(ability 회수만) | ✅ 완료(선발 마무리) | **63.3% (19/30)** | 16.5 | 050d(50%) 대비 **+13.3pp 회복**(matrix 제거 효과, net +4). 050a(70%) 대비 −6.7pp(net −2). matrix 없이 ability(Drizzle/Sand Stream)로 자율 선발. **050a(70%)이 showdown 시리즈 최고**. |
+| **EXP-061** | **calc 백엔드 baseline** (oracle_backend showdown→damagecalc, 코드변경 無·clean HEAD `7b037f2`·격리 worktree) | ✅ **calc baseline** | **66.7% (20/30)** | 16.3 | **calc 기반 react 기준점** → `fixed-baselines/react-calc-glm51`. vs 050a(showdown 70%) delta −3pp, paired net −1, **z=−0.30 비유의**. **0-damage 0%**(showdown 43.6% systematic 버그 해소). −14.6% 빠름·−7% 저렴. EXP-054/057 역설("정확성 역행?") 노이즈로 해소 — calc가 신뢰성·속도·비용 3축 우위. 진단: showdown false-alive(43.6%)가 승률 무영향 → 에이전트 결정은 휴리스틱/타입/스피드 의존. **calc 기반 ablation(EXP-060 thinking 등)의 비교 기준**. |
 
 **핵심 (★)**: EXP-044~049c는 **oracle 데미지 버그**(`_pack_pokemon` 빈 pack → `Teams.unpack` 랜덤 폴백 + `active_state.max_hp`=100 → dex maxhp 덮어쓰기, EXP-050a에서 발견·수정) 하의 측정 — 절대 승률이 무작위 왜곡. "정확성≠승률" 가설은 이 가짜 상태의 산물. **EXP-050a(70%)가 oracle 수정 후 첫 정상 측정** → 정확한 oracle에서 오히려 +10~16pp 향상으로 **"정확성=승률" 재확립**. teampreview 풀 정보(Smogon overview 12종 + 역할 + 상대 선발 예측) + 정확 oracle 시너지. 다음: opp stats 정확화 / 사람 사고 후속(050b+). [`docs/analysis/exp-050a-react-glm51-analysis.md`](docs/analysis/exp-050a-react-glm51-analysis.md) · [`react-architecture-redesign.md`](docs/architecture/react-architecture-redesign.md).
 
@@ -280,8 +281,16 @@ uv run python scripts/battles/local_1v1.py \
 | EXP-058 | react-weather-field-label (in-turn 날씨·지형 라벨 주입) | 2026-07-02 | ⏳ 진행(smoke 통과, 본측정 전) | (smoke만) | 가설 1 (B) "사실 접근성" 레버. `prompts.py` `_format_field_state` + `_WEATHER_LABEL`/`_TERRAIN_LABEL`(rules §8/§9 발췌) → `state_translate` `battle_prompt`에 매 턴 날씨/지형 한 줄 라벨 + 덮어쓰기 규칙. 단위·회귀 통과. **★ smoke 교훈: teampreview 게이트** — `--enable_llm_lead_selection` 누락 시 random 폴백 → `new_experiment.py` build_command가 react 계열에 lead+oracle+65536 기본 포함(위 메모). plan §1-5(`/root/.claude/plans/transient-frolicking-petal.md`). 본측정은 EXP-059(critic) 정합 후 권장(in-turn 라벨이 teampreview 올바른 출발 위에서 의미). |
 | EXP-059 | react-preview-critic (teampreview 2차 LLM 모순 검증) | 2026-07-02 | ❌ screen 기각(6/10 게이트 미달) | **60.0% (6/10)** | 가설 1 연장 "범용 전략 판단" — 주입 한계(사용자 결정) → LLM 일반 지능. `langchain_player.py` teampreview 첫 LLM(team_order+my_plan) 후 critic LLM(`_PREVIEW_CRITIC_PROMPT`, 규칙 하드코딩 無 "조건부 능력 전제·역할 배치·필드 간 정합성")이 revised_team_order 반환. CLI `--critic_backend`(권장 stronger gemini-2.5-pro). **★ smoke 입증: 날씨 연계 팀(17696)에서 "Excadrill lead + Kingdra 2번" → critic가 setter/abuser 모순 3점 지적 → revised setter(Pelipper) 선행**(lead-selection-feedback 급 결함, 규칙 주입 無 범용). 그러나 N=10 screen **6/10**(§10.2.7 8/10 미달) + **critic consistent=False 9/10, revised 적용 9/10 — 과교정 의심**(거의 모든 order를 모순으로 판정; 일부 revised가 도움 無/해로울 가능성). §10.4 회수. 다음 후보: critic 신중화(consistent 임계/revised 경고only) 또는 EXP-060(thinking) 또는 EXP-058 본측정. plan §6. |
 | EXP-060 | react-preview-thinking (teampreview thinking mode) | 2026-07-03 | ⚠️ N=30 90%게이트 미달(정성 성공·승률 050a 동점) | **70.0% (21/30)** | 가설 ② "범용 추론" 레버. `langchain_backend.py` `OllamaChatModel.think` 필드 + `_generate` `client.chat(think=self.think)`; `langchain_player.py` teampreview 호출에만 `chat_model.think=True` 토글(finally 복구, tool_agent/strategy는 off → 지연 폭발 회피). glm-5.1:cloud thinking 지원 선행 검증(날씨 규칙 정확 추론). **★ smoke 입증: thinking 10/10 일관 켜짐(debug print 15133자), my_plan이 setter 선행 전략 자기 수립**("Lead Pelipper set rain→Kingdra", "→Tyranitar set sand") — lead-selection-feedback 결함을 사실 주입·critic 없이 해결. N=10 screen 9/10(게이트 통과) → N=30 70% 수렴(N=10 노이즈, EXP-055 교훈 재현). **050a(70%)와 동점이나 050a는 showdown·EXP-060은 calc 기반 → calc 기반 첫 70%, 050e(63.3%) 대비 +6.7pp 추정**. 정성(N=30 28/30 setter 선행 plan)은 가설 ② 입증. §10 90% 목표엔 미달. 다음: thinking을 strategy_synthesis에도 확장(생성 품질), 또는 EXP-058(in-turn 라벨) 본측정·합성, 또는 calc paired baseline 확립. plan §6. `docs/analysis/exp-060-react-glm51-analysis.md` |
+| EXP-061 | react-calc-baseline (calc 백엔드 baseline 측정) | 2026-07-03 | ✅ **baseline** | **66.7% (20/30)** | **calc 기반 react 기준점** → `fixed-baselines/react-calc-glm51` 승격. 병렬 worktree(parallel-experiments.md §4)에서 clean HEAD `7b037f2` 측정(코드변경 無, EXP-058/060 dirty 미포함). vs **050a(showdown 70%)** delta −3pp, paired net −1, **z=−0.30 비유의**. **0-damage 0.0%**(1502건, showdown 43.6% systematic 버그 해소)·−14.6% 빠름·−7% 저렴 → calc가 신뢰성·속도·비용 3축 우위, EXP-054/057 역설 노이즈 해소. 진단: showdown false-alive가 승률 무영향 → 결정은 휴리스틱/타입/스피드 의존. **EXP-060(calc+thinking 70%) − 본 baseline(66.7%) = thinking 순수 효과(+3.3pp)** 추정 자. |
+| EXP-063 | react-no-tools-preinline (도구 루프 제거 + 데미지 pre-inline) | 2026-07-03 | ❌ screen 기각(7/10·net −1) | **7/10 (screen)** | 구조 ablation(해석 B). `--disable_tool_loop`: build_context가 데미지/matchup pre-inline → strategy_synthesis 직행. 단위 7 passed. **비용 절감 강력**: LLM 호출 −74%(20.7 vs 80)·시간 −55%(96s vs 242s)·prompt −83%. 그러나 **회귀**: vs calc baseline 동일 10매치업 8/10=80% 대비 7/10, paired net **−1**(z=−0.58). 원인 ① 산문 회귀(198개 비-JSON 응답, parse 실패 5/10) — `response_format=json_object`가 Ollama에서 **no-op**임을 발견, JSON 준수는 도구 호출 컨텍스트에 의존했는데 루프 제거로 상실. 원인 ② 가상 시뮬레이션(`simulate_turn`) 상실 → 근시안화. **결론: 도구 루프는 net 이익**(출력 정규화 + 가상 추론). no-loop 코드는 EXP-064에 재사용. 부수: `_log_preview` makedirs 사전존재 버그 fix. |
+| EXP-064 | react-thinking-per-turn (no-loop + 매턴 thinking, 도구→thinking 대체 가설) | 2026-07-03 | ❌ screen 기각(3/6, 8/10 불가·중단) | **~50% (3/6 screen)** | EXP-063 계승. `--disable_tool_loop --enable_per_turn_thinking`: no-loop + strategy_synthesis 매턴 ollama thinking. 기준 `7b037f2`+think port(b11bf90)+**trace capture(문제01 fix)**. **★ 연구 산물 1(KEEPER)**: thinking trace 캡처(`response.message.thinking`→`response_metadata`→llm_log) — 139/139 100% 캡처, **순수 observability(동작변경 無), main 채택 권장**. trace가 진짜 가상 추론(속도/상성/damage range/OHKO/"if I stay in") → **② 해소 입증**. parse_fail 0 → **① 해소**. 그러나 **승률 ~50%(baseline 66.7% 대비 회귀)** + time 520s(2.1x baseline, 비용전제 반박) → 기각. **시사: "추론 품질 ≠ 결정 품질"** — thinking이 잘 추론해도 move로 전환 안 됨; 도구 루프 가치는 출력정규화+가상추론+구조적탐색의 복합(단순치환 불가). trace capture·think port는 향후 thinking 실험 관측 인프라로 가치. |
+| EXP-066 | status-framing (no-loop+thinking + status/utility 무브 전략 라벨) | 2026-07-03 | ⚠️ screen 중단(2/4=50%, 8/10 불가) | **~50% (2/4 screen)** | EXP-064 베이스 + `_STATUS_STRATEGIC_LABEL`(78종) — 순수 status 무브 전용 섹션 + utility-데미지 무브(knockoff/rapidspin/u-turn)에 전략 태그 병기. NOTOOLS 프롬프트 status 전략 일급 격상. **★ 상태이상 전략사고 활성화 입증**: status/utility 무브 사용 **1.4%→14.4%(10×)**, Roar(필퇴) 0→2·Encore 견제 계획 수립(thinking "Roar out Iron Moth → Encore lock to prevent boosts"). EXP-064(데미지 편향·setup 방치)엔 불가능했던 견제 사고. 단 승률 ~50%(EXP-064 동일) — no-loop base 회귀(stateless retry·근시안)가 이점 상쇄. **결론: status-framing 자체 유효(KEEPER), 승률 전환은 표준 도구 루프 baseline 적용 시 측정 권장**. `_STATUS_STRATEGIC_LABEL`은 어느 경로에든 적용 가능한 순수 표현 개선. 분석 `docs/analysis/exp-066-status-framing-analysis.md`. |
+| EXP-067 | strategy-loop (propose⇄checklist-critique, 도구루프→전략루프 대체) | 2026-07-06 | ⚠️ screen 중단(3/5=60%, 8/10 불가) | **~60% (3/5 screen)** | 도구 루프를 전략 숙고 루프(propose→critique 체크리스트→revise)로 대체. pre-compute+status라벨(63종). thinking 無·도구 無. **★ 비용 목표 달성**: ~108s/판=baseline(242s)의 **45%**(no-loop 계열 최快·EXP-064 520s의 1/5). parse_fail 0·propose 전략적(switch/pivot 비데미지). critique는 좋은 제안 승인(안전망). 단 승률 60%(baseline 66.7% 미달). **★ 결정적 패턴**: 도구 루프 제거/대체 4변형(EXP-063/064/066/067)이 **모두 baseline 미달**(~50-60%) — 비용·JSON·전략·status 행동변화는 달성했으나 **승률 일관 회귀**. 도구 루프의 "구조적 가상 탐색"(simulate_turn 반복)이 불가결. **결론: no-loop 교체는 dead end → 도구 루프 위에서 강화**(stateless retry fix·status 라벨 주입·도구 루프 후 critique·trace 캡처)가 정답. 분석 `archive/EXP-067-strategy-loop/README.md`. |
+| EXP-068 | stateful-retry (strategy_synthesis retry에 전투상태 포함) | 2026-07-06 | smoke 통과; **EXP-069로 no-loop 효과 검증 → 폐기 권장** | **n/a (도구루프) / 치명적(no-loop)** | `react_agent.py` strategy_synthesis의 JSON retry가 `HumanMessage("Your JSON:")`만으로 전투 상태(user_content) 누락. fix: retry_messages에 `user_content` 포함. ~~KEEPER 선언했으나 EXP-069 검증으로 **철회**~~. 도구루프 baseline에선 무해(parse_fail 1/30, retry 거의 발생 無) but 효과 미미. **no-loop에선 치명적**(EXP-069: 70→20%, parse 5→220). 기전: Ollama `response_format` no-op 환경에서 긴 user_content가 산문 유도 → retry JSON 회복 실패. **조건부 부작용** → 순수 개선 아님, 이익<위험으로 **폐기 권장**. 코드 `backups/code_state/EXP-068-stateful-retry/stateful_retry.patch` (참고용 보존, 미채택). |
+| EXP-069 | no-loop-retryfix (retry fix의 no-loop 효과 정량 검증) | 2026-07-06 | screen 완료(N=10) | **20% (2/10)** | **★ 검증 실험**: "retry fix가 no-loop를 가장 크게 개선할 것" 추정을 측정. 결과 **가설 정반대**: EXP-063 no-loop(7/10=70%, parse_fail 5) → +retry fix = **2/10=20%, parse_fail 220(44배)**. 기전: Ollama response_format no-op 환경에서 긴 user_content(전투상태)가 산문 유도 → retry JSON 회복 실패. 역설적("Your JSON:" 단독이 JSON에 유리). **두 결론 동시 도출**: (1) no-loop 회귀 원인 = retry 버그 **아님**(fix로 악화) → 도구루프 부재 자체, dead end 완전 확정; (2) EXP-068 retry fix KEEPER 철회 → 폐기. **교훈: "이론적 개선"은 반드시 정량 검증**. 사용자 검증 제안이 KEEPER 오선언 방지. 분석 `archive/EXP-069-no-loop-retryfix/README.md`. |
+| EXP-070 | status-label-toolloop (`_STATUS_STRATEGIC_LABEL`을 도구루프 state_action_prompt에 주입) | 2026-07-06 | **full N=30 완료** | **70.0% (21/30)** | EXP-066 KEEPER(`_STATUS_STRATEGIC_LABEL` 78종)를 도구루프 baseline(7b037f2) 위에 얹어 순수 효과 측정. 헬퍼 `_labeled_move_choices`로 무브 리스트 빌드 4곳(state_translate/2/3 + get_avail_actions) 통일 적용 — **★ 디버깅**: 첫 시도(get_avail_actions만) 라벨 미표시 → 도구루프 실제 경로는 `sim.state_translate`(common.py:41)→prompts.state_translate(1579), get_avail_actions은 legacy. 헬퍼로 4경로 통일 후 knockoff[ITEM REMOVAL]·uturn[PIVOT] 라벨 표시 확인. **★ full N=30 결과: 21/30=70.0%** (baseline 20/30=66.7%, Δ=+3.3pp, **z=+0.28 비유의**). 게이트 24/30=80% **실패**. status/utility 사용 13.2%(93/705). 추세 수렴: 9/30=89%(노이즈/행운)→20/30=65%→30/30=70%. **결론: status 라벨은 승률 레버 아님**(초반 고승률은 노이즈). 단 **회귀 없음(70%≥66.7%) + 행동 개선 + 부작용 無 → KEEPER 확정**. retry fix(no-loop 치명적)와 정반대 — 어느 경로든 안전. main 채택 권장(순수 행동개선) but 90% 목표엔 기여 못 함. 분석 `archive/EXP-070-status-label-toolloop/README.md`. |
 
-> **2026-07-02 기본 데미지 백엔드 전환 (EXP-057 근거)**: `showdown`→**`damagecalc`**(`@smogon/calc`) 기본. `--enable_showdown_oracle` 게이트는 **유지**(이름은 showdown 이지만 의미 = damage backend 활성화; calc 도 같은 게이트). `oracle_backend.DEFAULT_BACKEND="damagecalc"`, CLI `--oracle_backend` 기본값 동일. **050a(showdown) 재현은 `--oracle_backend showdown` 명시**. 주의: 050a(70%)는 showdown 기반이므로, calc 기반 새 실험의 비교 기준은 **calc baseline**이 되어야(050a 대비 단순 비교는 백엔드 차이 섞임) — calc baseline 확립은 별도 측정(EXP-059+ 가상; EXP-058은 weather-field-label). compare/showdown 워커는 빌드 유지 → 명시적 선택 시 즉시 사용.
+> **2026-07-02 기본 데미지 백엔드 전환 (EXP-057 근거)**: `showdown`→**`damagecalc`**(`@smogon/calc`) 기본. `--enable_showdown_oracle` 게이트는 **유지**(이름은 showdown 이지만 의미 = damage backend 활성화; calc 도 같은 게이트). `oracle_backend.DEFAULT_BACKEND="damagecalc"`, CLI `--oracle_backend` 기본값 동일. **050a(showdown) 재현은 `--oracle_backend showdown` 명시**. **★ calc 기반 react baseline 확립 (EXP-061, 2026-07-03)**: `fixed-baselines/react-calc-glm51` = 66.7% (20/30). calc 기반 새 ablation 은 본 baseline 대비 delta 로 평가(050a 대비 단순 비교는 백엔드 차이 섞임). calc vs showdown = z=−0.30 비유의(동일 승률) + calc 가 0-damage 0%(showdown 43.6% 해소)·−14.6% 빠름 → calc 가 올바른 기본. compare/showdown 워커는 빌드 유지 → 명시적 선택 시 즉시 사용.
 
 > **2026-07-02 react 기본 옵션 정리 (EXP-058 smoke 교훈)**: react / dynamic-v2 실험은 `--enable_llm_lead_selection`(teampreview lead 분석) + `--enable_showdown_oracle`(calc) + `--max_tokens 65536` 셋을 **기본**. `--enable_llm_lead_selection` 누락 시 `langchain_player.py:218-219` 게이트가 `random_teampreview`로 폴백 → `predict_opp_leads`/`gather_preview_strategy`/`_render_preview_analysis`/BattleMemory seed(`my_plan`/`opp_win_condition`) 전부 skip (EXP-058 첫 smoke에서 발견 — preview 산물 grep 0건, tool log turn 1부터). `scripts/exp/new_experiment.py` 의 `build_command` 가 react 계열(`local_1v1_langchain.py`)에 이 셋을 기본 포함하도록 수정 → 향후 scaffold 자동 적용. 050a~055 dynamic-v2 실험은 모두 동일 manifest sha256 `564353a6` + lead/oracle/65536(battle_log JSON `config` 로 2차 검증 가능).
 
@@ -599,3 +608,101 @@ EXP별 변경 · N=1/N=10/N=30 결과 · paired 변화 · 채택/기각 근거 �
 남은 dirty 파일 · 90% 달성 여부 · 다음 권고. (최종 보고 템플릿은 [`exp_analysis/template.md`](exp_analysis/template.md) + 위 항목.)
 
 3종 알고리즘(io/react/minimax) 각각 측정, 같은 `dynamic-v1` manifest. baseline(fix1+2+3) 대비 델타 = fix 한계 기여(양수=도움, 음수=해). 각 EXP 후 **반드시 `git checkout HEAD -- poke_env/player/local_simulation.py` 원복**(다음 케이스 오염 방지).
+
+---
+
+## 11. 관측 가능성 (observability) — viewer ↔ 로깅 계약
+
+> 실험 산물(LLM 추론·teampreview 결정·도구 호출·plan 변화)은 **로그로 내보내고 viewer로 읽는다**.
+> 양쪽이 안 맞으면 관측이 끊긴다 — 이 절은 그 계약을 규정한다(★). viewer/로그 스키마의 단일
+> 스펙은 [`tools/battle_viewer.py`](tools/battle_viewer.py) 모듈 docstring에 위임(본 절은 절차·게이트).
+
+### 11.1 왜 필요한가 (★)
+
+EXP-060(think 분리·critic·`plan_reconcile`)·EXP-064(thinking trace)·EXP-067(strategy loop:
+propose⇄critique)·EXP-050a/059(teampreview 풀 정보 + critic)이 LangGraph ReAct 경로에 새 관측 신호를
+계속 도입했다. 그러나 `tools/battle_viewer.py`는 이를 렌더링하지 못해 정성 분석
+([`ANALYSIS_MANUAL.md`](exp_analysis/ANALYSIS_MANUAL.md) Step 3)이 사각지대에 빠졌다 — 분석자가
+raw JSONL을 직접 뒤져야 했다. **근본 원인**: 본 §11 도입 전까지 `experiment-context.md`(SSOT)는
+viewer를 **0회 언급**했고, viewer가 공식 규격 밖 부수 도구로 방치됐다.
+
+근거 사례 — EXP-064: thinking trace가 진짜 가상 추론(속도/상성/damage range/OHKO/"if I stay in")임이
+입증됐으나, viewer가 LangGraph 로그의 `thinking` 필드를 무시해 분석자가
+`langgraph_llm_log.jsonl`을 직독해야 했다. **로깅은 됐는데 viewer가 못 읽는 사태**(=계약 위반의 원형)를
+재발 차단이 본 절의 목적.
+
+### 11.2 관측 격차 표 (현재 viewer가 놓치는 7가지 신호)
+
+> "본 회수" 열 = 2026-07-06 일괄 반영(§11 도입 동기). 나머지는 후속(§11.6).
+
+| # | 관측 신호 | 로깅 현황 | viewer 현황 | 격차 유형 | 본 회수 |
+|---|----------|-----------|-------------|-----------|---------|
+| 1 | **노드 구분** (tool_agent / strategy_synthesis / plan_reconcile / critique) | node 필드 **없음** ([`llm_logging.py:200-213`](pokechamp/agents/llm_logging.py) log_entry에 node 미기록) | flat step 시퀀스; `tool_calls` 유무로만 final 추정 ([`battle_viewer.py:485,533`](tools/battle_viewer.py)) → plan_reconcile·critique를 "final"로 오분류 | 로깅 누락 + viewer 추정 불완전 | **viewer 휴리스틱 라벨**(node 필드 향후 머지 시 우선) |
+| 2 | **system_prompt** (REACT/STRATEGY/PLAN_RECONCILE) | **항상 빈 문자열** (`on_chat_model_start` 미구현 → `_pending_prompts`가 비어 system 추출 불가, [`llm_logging.py:136-151`](pokechamp/agents/llm_logging.py)) | 빈 값 주입 → 미표시 | 로깅 누락 | 후속(`on_chat_model_start` 구현, 본 범위 밖) |
+| 3 | **thinking trace** (EXP-064 KEEPER, 순수 observability) | main 미머지 — `langchain_backend._generate`가 content/tool_calls만 추출([`:208-212`](pokechamp/langchain_backend.py)); 회수 코드는 [`backups/code_state/EXP-064-react-thinking-per-turn/exp064.patch`](backups/code_state/EXP-064-react-thinking-per-turn/exp064.patch)에 온전 보존 | 레거시 `run.log` `=== THINKING ===` 정규식 전용 → LangGraph JSON `thinking` 필드 무시([`battle_viewer.py:42,213-218`](tools/battle_viewer.py)) | 로깅 main 누락(회수 비용 낮음) + viewer 파서 미지원 | **회수**(로깅 캡처 1블록 + viewer 파서/렌더링) |
+| 4 | **`preview_llm_log.jsonl`** (teampreview oneshot·critic·`my_plan` seed) | 별도 스트림으로 정상 기록([`langchain_player.py:644-695`](pokechamp/langchain_player.py) `_log_preview` + `_preview_trace_extra:479-489`) | **전혀 안 읽음** (viewer가 jsonl 참조 0건) | viewer 미지원(로깅은 정상) | **회수**(통합 파서 + teampreview 섹션 렌더링) |
+| 5 | **plan 흐름** (plan_status / my_plan / opp_win_condition 의 keep→revise→abandon) | BattleMemory에 저장되나 별도 로그로 export 안 됨 | 미표시 | 로깅 누락 | 후속(별도 export 스키마 설계) |
+| 6 | **`langgraph_tool_log` 결합키** (llm_call_in_turn / decision_index) | tool_log에 결합키 없음([`llm_logging.py:249-275`](pokechamp/agents/llm_logging.py)) | 이름 기반 매칭 → 동일(battle_tag,turn) 내 동일 도구 반복 시 꼬임 위험([`battle_viewer.py:516-528`](tools/battle_viewer.py)) | 로깅 누락 + viewer 취약 | 후속(결합키 로깅); viewer 매칭 견고화(선택) |
+| 7 | **가비지 JSON 결정** (parse는 되나 의미 없는 `placeholder`/`Struggle` — exp-064 지적) | parse_fail은 로그엔 남으나 final action 추출 실패·무의미 결정 구분 부재 | 가비지 flag 없음 | 로깅 + viewer 양쪽 | 후속 |
+
+### 11.3 관측 계약 명세 (로그 필드 ↔ viewer 렌더링 대응)
+
+> 코드 스펙의 단일 진실 소스는 [`tools/battle_viewer.py`](tools/battle_viewer.py) 모듈 docstring. 본 절은 대응 관계 요약.
+
+**표 A — 표준 경로 (io/minimax, `LLMPlayer`)**
+
+| 로그 소스 | 필드 | viewer 렌더링 |
+|-----------|------|---------------|
+| `run.log` | `Message content:` 블록 | reasoning |
+| `run.log` | `=== THINKING ===` 정규식 | thinking 블록 (Ollama 전용) |
+| `llm_log.jsonl` | `system_prompt` / `user_prompt` / `llm_response` / `tool_calls` / `token_usage` / `battle_tag` / `turn` | reasoning·프롬프트·턴 매칭 |
+
+**표 B — LangGraph ReAct 경로 (react/io_langchain/cot_langchain, `LangChainPlayer`)**
+
+| 로그 소스 | 필드 | 필수/선택 | viewer 렌더링 | 본 회수 |
+|-----------|------|-----------|---------------|---------|
+| `langgraph_llm_log.jsonl` | `thinking` | 선택(EXP-064 캡처 on 시) | thinking 블록 | ✅ 회수 |
+| `langgraph_llm_log.jsonl` | `node` | 선택(현재 로깅 없음) | 노드 라벨 — 있으면 우선, 없으면 휴리스틱(`?` 부착) | ✅ 회수(휴리스틱) |
+| `langgraph_llm_log.jsonl` | `system_prompt` | 선택(현재 빈 값) | system 블록 — 있으면 표시 | 후속 |
+| `langgraph_tool_log.jsonl` | `llm_call_in_turn` / `decision_index` | 선택(현재 없음) | 도구 결과 매칭 결합키 — 있으면 우선 | 후속 |
+| `preview_llm_log.jsonl` | `status` / `order` / `seed.my_plan` / `seed.opp_win_condition` / `response` / `critic` / `preview_backend` / `preview_think` | 필수(teampreview 실험 시) | teampreview 섹션 + index 요약 | ✅ 회수 |
+
+### 11.4 의무 체크리스트 — 새 관측 신호 도입 시 (★)
+
+새 관측 신호(thinking / critic / plan_reconcile 산물 / teampreview 산물 / status 라벨 / 기타)를 도입하는
+실험은 smoke(`--N 1`) 실행 **이전**에 아래 3단계를 **모두** 완료해야 한다. 한 단계라도 누락 시 관측이
+끊기고(EXP-064 thinking 사례), 정성 분석이 raw JSON 직독에 의존하게 된다.
+
+1. **(1) 로깅**: 신호를 jsonl/run.log에 필드로 내보낸다. 대상:
+   - LangGraph 노드 LLM 호출 → [`pokechamp/agents/llm_logging.py`](pokechamp/agents/llm_logging.py) (`on_llm_end` log_entry).
+   - teampreview/critic oneshot → [`pokechamp/langchain_player.py`](pokechamp/langchain_player.py) `_log_preview`/`_preview_trace_extra`.
+2. **(2) viewer 파서**: [`tools/battle_viewer.py`](tools/battle_viewer.py)의 해당 파서(`parse_langgraph_logs` / `parse_llm_log_jsonl` / `parse_preview_log`)에서 필드를 읽어 dataclass에 채운다.
+3. **(3) viewer 렌더링**: `generate_react_viewer` / `generate_react_index`에서 렌더링 블록을 추가한다.
+
+**게이트 연결 (★)**:
+- **§0-9 smoke**: smoke(`--N 1`) 실행 후 **viewer를 재생성**(`uv run python tools/battle_viewer.py <exp_dir>`)하여 새 신호가 렌더링되는지 확인. 렌더링 안 되면 smoke 통과 불가 — "(1)로깅은 됐는데 (2)(3)viewer가 못 읽는" 계약 위반 차단.
+- **§8(자동 추적)**: §8.1 자동 meta 기록은 코드·파라미터 추적(본 절과 대상 상이). §8.4 "변경 1개 원칙" 검증 시 본 §11.4 체크리스트 통과 여부를 **참조**로만 연결(중복 정의 금지).
+- **§10.2.6 N=1 smoke 게이트**: "신규 관측 신호가 viewer에 렌더링되는가"를 **통과 조건에 추가**. 단 §10.2.7 screen/N=30 승률 게이트(8/10·27/30)는 건드리지 않는다 — 관측은 smoke에서만 검증(승률 게이트를 대체하지 않음).
+
+### 11.5 §8 / §10 과의 중복·충충 회피
+
+- **§8**(실험 코드·파라미터 변경 자동 추적) = "코드 상태 추적", **§11** = "관측 신호 추적" — 대상이 다름.
+  §8.4 검증에 §11.4 체크리스트를 1줄 참조로만 연결.
+- **§10**(자율 파이프라인) 게이트는 "승률"이 중심. §11은 smoke 단계(§10.2.6)에만 "관측 렌더링 확인"을
+  끼워넣고, screen/N=30 게이트는 건드리지 않는다 — §11이 승률 게이트를 대체하지 않음.
+- **분량 절제**: 본 절은 매뉴얼(절차·게이트)에 집중. 개별 필드의 상세 스펙·포맷은
+  [`tools/battle_viewer.py`](tools/battle_viewer.py) 모듈 docstring(단일 진실 소스)에 위임 — 본 절에
+  코드 스펙을 중복 기술하지 않는다.
+
+### 11.6 후속 작업 (본 일괄 반영 범위 밖, 명시적 추적)
+
+- **node 필드 main 머지**: `react_agent.py` 각 노드에서 콜백에 노드명 전달 → `llm_logging.py`가 node 기록.
+  (§11.2 #1 — viewer 휴리스틱 라벨을 확정 라벨로 승격)
+- **`on_chat_model_start` 구현**: system_prompt 복원([`llm_logging.py`](pokechamp/agents/llm_logging.py)에 정의 없음).
+  (§11.2 #2)
+- **per-turn thinking 동작 변경**: `--enable_per_turn_thinking` CLI 플래그 + think port(EXP-064 동작 부분).
+  본 회수는 **캡처 인프라만**(think=False일 땐 None, 무해); "언제 thinking을 켤까"는 별도 ablation.
+- **BattleMemory plan 흐름 export**: `plan_status`/`my_plan`/`opp_win_condition` 시퀀스를 별도 로그로.
+  (§11.2 #5)
+- **tool_log 결합키**: `llm_call_in_turn`/`decision_index` 추가 → 도구 결과 매칭 확정화. (§11.2 #6)
+- **가비지 JSON final action flag**: parse_fail metric의 맹점 보완(무의미 결정 식별). (§11.2 #7)
