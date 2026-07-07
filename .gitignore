@@ -19,6 +19,10 @@ build/
 # Model and data files
 *.pkl
 *.jsonl
+# Tracked seed memory fixtures: hand-authored L4 episode stores under
+# pokechamp/memory/seed/ are committed (Phase A); run-time .jsonl telemetry
+# under .temp/ stays ignored by the blanket *.jsonl rule above.
+!pokechamp/memory/seed/**/episodes.jsonl
 *.log
 /tmp/metamon_cache/
 

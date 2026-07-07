@@ -62,6 +62,10 @@ class LangChainPlayer(LLMPlayer):
     def __init__(self, *args, **kwargs):
         self._max_tokens = kwargs.pop("max_tokens", 8192)
         self._max_tool_calls = kwargs.pop("max_tool_calls", 5)
+        # Bounded-memory (L4/L5) service; None = off (byte-identical to
+        # the no-memory baseline). Popped before super().__init__ so the
+        # legacy LLMPlayer constructor never sees it.
+        self._memory_service = kwargs.pop("memory_service", None)
         super().__init__(*args, **kwargs)
         self._agent_graphs = {}
         self._chat_model: Optional[BaseChatModel] = None
@@ -131,6 +135,12 @@ class LangChainPlayer(LLMPlayer):
             self.llm_call_count = 0
             self.json_parse_failures = 0
             self._last_battle_tag = battle.battle_tag
+            # Reset per-battle memory telemetry aggregate (held by the service).
+            if self._memory_service is not None:
+                try:
+                    self._memory_service.per_battle_telemetry_reset()
+                except Exception:
+                    pass
 
         algo = self.prompt_algo
 
@@ -140,6 +150,16 @@ class LangChainPlayer(LLMPlayer):
 
         # All existing algorithms go through the original code path
         return super().choose_move(battle)
+
+    @property
+    def last_battle_memory_telemetry(self) -> dict:
+        """Per-battle memory telemetry summary for the experiment JSON."""
+        if self._memory_service is not None:
+            try:
+                return self._memory_service.per_battle_telemetry_summary()
+            except Exception:
+                return {}
+        return {}
 
     def _run_langgraph_agent(self, battle: AbstractBattle, algo: str) -> BattleOrder:
         """Run a LangGraph agent and return a BattleOrder."""
@@ -222,26 +242,53 @@ class LangChainPlayer(LLMPlayer):
         # Build state
         state = build_battle_state(battle, sim, constraint)
 
+        # decision_index: how many choose_move calls for this (battle, turn).
+        # Computed unconditionally (NOT gated on logging) so the memory layer
+        # can key on it even in no-logging runs, and the log callback reuses
+        # the same value. Resets when the turn number changes.
+        btag = battle.battle_tag
+        current_turn = battle.turn
+        last_turn = self._last_decision_turn.get(btag, -1)
+        if current_turn != last_turn:
+            # New turn — reset decision counter
+            self._decision_counts[btag] = 0
+            self._last_decision_turn[btag] = current_turn
+        else:
+            # Same turn — another decision (e.g. after Volt Switch)
+            self._decision_counts[btag] = self._decision_counts.get(btag, 0) + 1
+        decision_index = self._decision_counts.get(btag, 0)
+        state["decision_index"] = decision_index
+
+        # -- Bounded memory (L4/L5) injection, fail-open --
+        # Retrieval is read-only and fully fail-open: any error, missing
+        # store, or corrupt file yields an empty memory_context so the battle
+        # never breaks. Off mode (no service) leaves the build_battle_state
+        # defaults ("") untouched, so the prompt is byte-identical to the
+        # no-memory baseline.
+        snapshot = None
+        mem_ctx = None
+        if self._memory_service is not None:
+            try:
+                from pokechamp.memory import build_memory_snapshot
+
+                snapshot = build_memory_snapshot(
+                    battle,
+                    state,
+                    decision_index,
+                    battle_format=self.format,
+                    provenance=self._memory_service.provenance,
+                )
+                mem_ctx = self._memory_service.retrieve(snapshot)
+                state["memory_context"] = mem_ctx.rendered_context
+                state["memory_telemetry"] = mem_ctx.telemetry()
+            except Exception as e:
+                print(f"Memory retrieval error: {e}. Continuing without memory.")
+                state["memory_context"] = ""
+                state["memory_telemetry"] = {"failopen": True}
+
         # Set up LLM logging callback if log_dir is configured
         callbacks = []
         if self.log_dir:
-            # Track decision_index: how many choose_move calls for
-            # this (battle, turn).  Resets when the turn number changes.
-            btag = battle.battle_tag
-            current_turn = battle.turn
-            last_turn = self._last_decision_turn.get(btag, -1)
-            if current_turn != last_turn:
-                # New turn — reset decision counter
-                self._decision_counts[btag] = 0
-                self._last_decision_turn[btag] = current_turn
-            else:
-                # Same turn — another decision (e.g. after Volt Switch)
-                self._decision_counts[btag] = (
-                    self._decision_counts.get(btag, 0) + 1
-                )
-
-            decision_index = self._decision_counts.get(btag, 0)
-
             log_callback = LLMLoggingCallback(
                 log_dir=self.log_dir,
                 battle_tag=btag,
@@ -260,6 +307,25 @@ class LangChainPlayer(LLMPlayer):
             traceback.print_exc()
             self.json_parse_failures += 1
             return self.choose_max_damage_move(battle)
+
+        # Record memory telemetry for this decision (fail-open; runs on every
+        # successful invoke, whether or not the action later parses). The
+        # chosen action is recorded raw for a future Phase-B offline extractor.
+        if snapshot is not None and mem_ctx is not None:
+            try:
+                chosen = result.get("chosen_action")
+                legal_count = len(battle.available_moves) + len(
+                    battle.available_switches
+                )
+                self._memory_service.record_decision(
+                    snapshot,
+                    mem_ctx,
+                    action_chosen=str(chosen) if chosen else None,
+                    legal_action_count=legal_count,
+                )
+                self._memory_service.per_battle_telemetry_accumulate(mem_ctx)
+            except Exception:
+                pass
 
         # Accumulate LLM usage metrics from the graph result
         graph_prompt_tokens = result.get("total_prompt_tokens", 0)

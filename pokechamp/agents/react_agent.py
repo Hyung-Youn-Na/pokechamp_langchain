@@ -100,9 +100,14 @@ def _make_build_context(max_tool_calls: int):
         """
         system_content = REACT_SYSTEM_PROMPT.format(max_tools=max_tool_calls)
 
-        # Reuse the same battle state text that IO/CoT agents use
+        # Reuse the same battle state text that IO/CoT agents use.
+        # memory_context (L4/L5 bounded memory) is prepended so the agent
+        # sees retrieved skills/guides/episodes before the live state. When
+        # memory is off or retrieval is empty this is "" and the prompt is
+        # byte-identical to the no-memory baseline.
         user_content = (
-            state.get("state_prompt", "")
+            state.get("memory_context", "")
+            + state.get("state_prompt", "")
             + state.get("state_action_prompt", "")
             + state.get("constraint_prompt", "")
         )
@@ -162,7 +167,8 @@ def _make_agent_loop(max_tool_calls: int):
                 "Your JSON action:"
             )
             force_user = (
-                state.get("state_prompt", "")
+                state.get("memory_context", "")
+                + state.get("state_prompt", "")
                 + state.get("state_action_prompt", "")
                 + state.get("constraint_prompt", "")
             )
@@ -269,7 +275,7 @@ def tool_execution(
                 # Check if this tool_call has a matching ToolMessage
                 has_response = any(
                     isinstance(m, ToolMessage) and m.tool_call_id == tc_id
-                    for m in msgs[i + 1:]
+                    for m in msgs[i + 1 :]
                 )
                 if has_response:
                     sig = (tc["name"], json.dumps(tc["args"], sort_keys=True))

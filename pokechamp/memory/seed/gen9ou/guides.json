@@ -1,0 +1,72 @@
+{
+  "dragonite|gholdengo@gen9ou": {
+    "guide_id": "seed-guide-dragonite-gholdengo",
+    "matchup_key": "dragonite|gholdengo@gen9ou",
+    "battle_format": "gen9ou",
+    "mechanic_summary": "Gholdengo resists Dragonite's STAB Dragon moves; favor Earthquake or Fire coverage over Outrage unless Gholdengo has Tera'd out of Steel.",
+    "confidence": 0.5,
+    "sample_size": 1,
+    "source_episode_ids": [
+      "seed-ep-003"
+    ],
+    "updated_at": 1754467200.0,
+    "provenance": {
+      "schema_version": 1,
+      "format": "pokechamp-memory-v1",
+      "model": "seed",
+      "prompt_algo": "seed",
+      "git_commit": "seed",
+      "experiment_id": "seed",
+      "source_battle_tag": "",
+      "source": "seed",
+      "public_info_mask": "active,team,opp_revealed,weather,fields,side_conditions,turn,legal_actions"
+    }
+  },
+  "dragonite|kingambit@gen9ou": {
+    "guide_id": "seed-guide-dragonite-kingambit",
+    "matchup_key": "dragonite|kingambit@gen9ou",
+    "battle_format": "gen9ou",
+    "mechanic_summary": "Dragonite Extreme Speed at +1 (after Dragon Dance) outraces Kingambit Sucker Punch; set up the DDance on a predicted Sucker Punch bait rather than attacking into priority.",
+    "confidence": 0.7,
+    "sample_size": 2,
+    "source_episode_ids": [
+      "seed-ep-001",
+      "seed-ep-004"
+    ],
+    "updated_at": 1754294400.0,
+    "provenance": {
+      "schema_version": 1,
+      "format": "pokechamp-memory-v1",
+      "model": "seed",
+      "prompt_algo": "seed",
+      "git_commit": "seed",
+      "experiment_id": "seed",
+      "source_battle_tag": "",
+      "source": "seed",
+      "public_info_mask": "active,team,opp_revealed,weather,fields,side_conditions,turn,legal_actions"
+    }
+  },
+  "gholdengo|kingambit@gen9ou": {
+    "guide_id": "seed-guide-gholdengo-kingambit",
+    "matchup_key": "gholdengo|kingambit@gen9ou",
+    "battle_format": "gen9ou",
+    "mechanic_summary": "Gholdengo Make It Rain 2HKOs Kingambit, but Kingambit Sucker Punch threatens the KO turn; pivot to a Ghost-resist first or use a protected Make It Rain behind a predicted switch.",
+    "confidence": 0.6,
+    "sample_size": 1,
+    "source_episode_ids": [
+      "seed-ep-002"
+    ],
+    "updated_at": 1754380800.0,
+    "provenance": {
+      "schema_version": 1,
+      "format": "pokechamp-memory-v1",
+      "model": "seed",
+      "prompt_algo": "seed",
+      "git_commit": "seed",
+      "experiment_id": "seed",
+      "source_battle_tag": "",
+      "source": "seed",
+      "public_info_mask": "active,team,opp_revealed,weather,fields,side_conditions,turn,legal_actions"
+    }
+  }
+}

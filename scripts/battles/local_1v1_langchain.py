@@ -90,9 +90,7 @@ parser.add_argument(
     help="Opponent always uses the standard LLMPlayer; only standard algos allowed.",
 )
 parser.add_argument("--opponent_backend", type=str, default="gemini-2.5-pro")
-parser.add_argument(
-    "--opponent_name", type=str, default="abyssal", choices=bot_choices
-)
+parser.add_argument("--opponent_name", type=str, default="abyssal", choices=bot_choices)
 parser.add_argument("--opponent_device", type=int, default=0)
 
 # Shared arguments
@@ -149,6 +147,23 @@ parser.add_argument(
     type=str,
     default=None,
     help="Path to fixed-team manifest JSON (required when --team_mode fixed)",
+)
+
+# Bounded-memory (L4/L5) context injection (Phase A, read-only).
+# off = no memory (byte-identical to baseline); read_only = inject retrieved
+# skills/guides/episodes into the ReAct prompt. --memory_store points at a
+# seed/run memory dir (defaults to <log_dir>/memory, which is empty -> no-op).
+parser.add_argument(
+    "--memory_mode",
+    choices=["off", "read_only"],
+    default="off",
+    help="off (default) | read_only (inject L4/L5 bounded-memory context)",
+)
+parser.add_argument(
+    "--memory_store",
+    type=str,
+    default=None,
+    help="Read-only memory store dir (episodes.jsonl/guides.json/skills.json)",
 )
 
 args = parser.parse_args()
@@ -226,10 +241,42 @@ def _get_langchain_player(
     enable_showdown_oracle: bool = False,
     enable_llm_lead_selection: bool = False,
     max_tool_calls: int = 5,
+    memory_mode: str = "off",
+    memory_store: str = None,
 ):
     """Create a LangChainPlayer for LangGraph-based algorithms."""
     from pokechamp.langchain_backend import LangChainBackend
     from pokechamp.langchain_player import LangChainPlayer
+
+    # Bounded-memory (L4/L5) service: None for off, a read-only service for
+    # read_only. Telemetry is written to <log_dir>/memory/decisions.jsonl;
+    # reads come from --memory_store (seed) or the same default dir (empty).
+    memory_service = None
+    memory_snapshot_hash = None
+    memory_schema_version = None
+    if memory_mode == "read_only":
+        from _experiment_meta import collect_git_state
+        from pokechamp.memory import SCHEMA_VERSION, open_read_only_memory_service
+
+        telemetry_dir = os.path.join(args.log_dir, "memory")
+        read_store_dir = memory_store or telemetry_dir
+        git_commit = collect_git_state(REPO).get("git_commit") or ""
+        try:
+            memory_service, memory_snapshot_hash = open_read_only_memory_service(
+                read_store_dir,
+                telemetry_dir=telemetry_dir,
+                git_commit=git_commit,
+                experiment_id=f"langchain-{prompt_algo}",
+                model=backend,
+                prompt_algo=prompt_algo,
+                source="seed" if memory_store else "experiment",
+            )
+            memory_schema_version = SCHEMA_VERSION
+        except Exception as e:
+            print(f"[WARN] memory service init failed ({e}); continuing off-mode.")
+            memory_service = None
+            memory_snapshot_hash = None
+            memory_schema_version = None
 
     server_config = None
     USERNAME = name
@@ -269,7 +316,10 @@ def _get_langchain_player(
         enable_showdown_oracle=enable_showdown_oracle,
         enable_llm_lead_selection=enable_llm_lead_selection,
         max_tool_calls=max_tool_calls,
+        memory_service=memory_service,
     )
+    player._memory_snapshot_hash = memory_snapshot_hash
+    player._memory_schema_version = memory_schema_version
     return player
 
 
@@ -303,6 +353,8 @@ async def main():
             enable_showdown_oracle=args.enable_showdown_oracle,
             enable_llm_lead_selection=args.enable_llm_lead_selection,
             max_tool_calls=args.max_tool_calls,
+            memory_mode=args.memory_mode,
+            memory_store=args.memory_store,
         )
     else:
         player = get_llm_player(
@@ -348,7 +400,9 @@ async def main():
     else:
         try:
             player_teamloader = get_metamon_teams(args.battle_format, "competitive")
-            opponent_teamloader = get_metamon_teams(args.battle_format, "modern_replays")
+            opponent_teamloader = get_metamon_teams(
+                args.battle_format, "modern_replays"
+            )
         except (ValueError, Exception) as e:
             print(f"Metamon teams not available: {e}")
             print("Falling back to static teams...")
@@ -438,6 +492,7 @@ async def main():
                 "opponent_team_idx": (
                     fixed_combo.opponent_index(i) if fixed_combo is not None else None
                 ),
+                "memory": getattr(player, "last_battle_memory_telemetry", {}),
             }
         )
 
@@ -486,6 +541,32 @@ async def main():
         if n_battles > 0
         else 0
     )
+
+    # Memory telemetry aggregates across battles (Phase A bounded memory).
+    # Per-battle "memory" is {} in off mode, so off-mode aggregates are all 0.
+    mem_battles = [m["memory"] for m in battle_metrics if m.get("memory")]
+    mem_total_decisions = sum(mb.get("memory_decisions_total", 0) for mb in mem_battles)
+    if mem_total_decisions > 0:
+
+        def _wavg(key):
+            return (
+                sum(
+                    mb.get(key, 0) * mb.get("memory_decisions_total", 0)
+                    for mb in mem_battles
+                )
+                / mem_total_decisions
+            )
+
+        mem_avg_tokens = _wavg("memory_avg_tokens_per_decision")
+        mem_l4_hit_rate = _wavg("memory_l4_hit_rate")
+        mem_l5_hit_rate = _wavg("memory_l5_hit_rate")
+        mem_avg_latency = _wavg("memory_avg_retrieval_latency_ms")
+    else:
+        mem_avg_tokens = 0.0
+        mem_l4_hit_rate = 0.0
+        mem_l5_hit_rate = 0.0
+        mem_avg_latency = 0.0
+    mem_failopen_total = sum(mb.get("memory_failopen_count", 0) for mb in mem_battles)
 
     summary_text = (
         f"{'='*50}\n"
@@ -545,6 +626,10 @@ async def main():
                 fixed_combo.manifest_hash if fixed_combo is not None else None
             ),
             "teams": fixed_combo.describe() if fixed_combo is not None else None,
+            "memory_mode": args.memory_mode,
+            "memory_store": args.memory_store,
+            "memory_snapshot_hash": getattr(player, "_memory_snapshot_hash", None),
+            "memory_schema_version": getattr(player, "_memory_schema_version", None),
         },
         "summary": {
             "win_rate": round(win_rate, 1),
@@ -556,7 +641,15 @@ async def main():
             "avg_prompt_tokens": round(avg_prompt),
             "avg_completion_tokens": round(avg_completion),
             "avg_time_per_battle_seconds": round(avg_elapsed, 1),
-            "total_time_seconds": round(sum(m["elapsed_seconds"] for m in battle_metrics), 1),
+            "total_time_seconds": round(
+                sum(m["elapsed_seconds"] for m in battle_metrics), 1
+            ),
+            "memory_decisions_total": mem_total_decisions,
+            "memory_avg_tokens_per_decision": round(mem_avg_tokens, 2),
+            "memory_l4_hit_rate": round(mem_l4_hit_rate, 3),
+            "memory_l5_hit_rate": round(mem_l5_hit_rate, 3),
+            "memory_failopen_count": mem_failopen_total,
+            "memory_avg_retrieval_latency_ms": round(mem_avg_latency, 3),
         },
         "battles": battle_metrics,
         "meta": build_meta(REPO, patch_file),

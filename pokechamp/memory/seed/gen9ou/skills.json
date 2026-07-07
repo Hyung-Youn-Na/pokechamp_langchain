@@ -1,0 +1,171 @@
+[
+  {
+    "category": "combat",
+    "confidence": 0.8,
+    "content": "Kingambit's Sucker Punch is a priority trap. If it is revealed, use a non-damaging or pivot move to bait the Sucker Punch, then attack the following turn when it cannot re-select priority.",
+    "last_used_turn": -1,
+    "name": "Bait Kingambit Sucker Punch",
+    "priority": 2.0,
+    "provenance": {
+      "experiment_id": "seed",
+      "format": "pokechamp-memory-v1",
+      "git_commit": "seed",
+      "model": "seed",
+      "prompt_algo": "seed",
+      "public_info_mask": "active,team,opp_revealed,weather,fields,side_conditions,turn,legal_actions",
+      "schema_version": 1,
+      "source": "seed",
+      "source_battle_tag": ""
+    },
+    "skill_id": "seed-skill-kingambit-sucker-bait",
+    "status": "active",
+    "trigger": {
+      "decision_type": "normal_move",
+      "hp_bucket": null,
+      "max_turn": -1,
+      "min_turn": -1,
+      "opponent_species_prefix": [
+        "kingambit"
+      ],
+      "requires_enemy_abilities": [],
+      "requires_moves": [
+        "suckerpunch"
+      ],
+      "terrain": null,
+      "weather": null
+    },
+    "usage_count": 0
+  },
+  {
+    "category": "combat",
+    "confidence": 0.7,
+    "content": "Once Stealth Rock / Spikes are up, do not Rapid Spin unless it directly enables a win condition. Entry-hazard damage compounds across opponent switches; preserve it for chip KOs.",
+    "last_used_turn": -1,
+    "name": "Preserve entry hazards",
+    "priority": 1.5,
+    "provenance": {
+      "experiment_id": "seed",
+      "format": "pokechamp-memory-v1",
+      "git_commit": "seed",
+      "model": "seed",
+      "prompt_algo": "seed",
+      "public_info_mask": "active,team,opp_revealed,weather,fields,side_conditions,turn,legal_actions",
+      "schema_version": 1,
+      "source": "seed",
+      "source_battle_tag": ""
+    },
+    "skill_id": "seed-skill-hazard-preservation",
+    "status": "active",
+    "trigger": {
+      "decision_type": "normal_move",
+      "hp_bucket": null,
+      "max_turn": -1,
+      "min_turn": 8,
+      "opponent_species_prefix": [],
+      "requires_enemy_abilities": [],
+      "requires_moves": [],
+      "terrain": null,
+      "weather": null
+    },
+    "usage_count": 2
+  },
+  {
+    "category": "general",
+    "confidence": 0.75,
+    "content": "Do not Terastallize early purely for defense. Save Tera for the turn it secures a sweep, blocks a KO on your win condition, or flips a key matchup; early defensive Tera usually loses tempo.",
+    "last_used_turn": -1,
+    "name": "Hold Terastallize for the win-con turn",
+    "priority": 2.0,
+    "provenance": {
+      "experiment_id": "seed",
+      "format": "pokechamp-memory-v1",
+      "git_commit": "seed",
+      "model": "seed",
+      "prompt_algo": "seed",
+      "public_info_mask": "active,team,opp_revealed,weather,fields,side_conditions,turn,legal_actions",
+      "schema_version": 1,
+      "source": "seed",
+      "source_battle_tag": ""
+    },
+    "skill_id": "seed-skill-tera-timing",
+    "status": "active",
+    "trigger": {
+      "decision_type": "normal_move",
+      "hp_bucket": null,
+      "max_turn": -1,
+      "min_turn": -1,
+      "opponent_species_prefix": [],
+      "requires_enemy_abilities": [],
+      "requires_moves": [],
+      "terrain": null,
+      "weather": null
+    },
+    "usage_count": 1
+  },
+  {
+    "category": "combat",
+    "confidence": 0.6,
+    "content": "On a forced switch into a faster threat, pivot to a Choice Scarf or priority user to regain speed control rather than handing free tempo to the opponent's sweeper.",
+    "last_used_turn": -1,
+    "name": "Re-establish speed control on a forced switch",
+    "priority": 1.5,
+    "provenance": {
+      "experiment_id": "seed",
+      "format": "pokechamp-memory-v1",
+      "git_commit": "seed",
+      "model": "seed",
+      "prompt_algo": "seed",
+      "public_info_mask": "active,team,opp_revealed,weather,fields,side_conditions,turn,legal_actions",
+      "schema_version": 1,
+      "source": "seed",
+      "source_battle_tag": ""
+    },
+    "skill_id": "seed-skill-speed-control-switch",
+    "status": "active",
+    "trigger": {
+      "decision_type": "forced_switch",
+      "hp_bucket": null,
+      "max_turn": -1,
+      "min_turn": 3,
+      "opponent_species_prefix": [],
+      "requires_enemy_abilities": [],
+      "requires_moves": [],
+      "terrain": null,
+      "weather": null
+    },
+    "usage_count": 0
+  },
+  {
+    "category": "general",
+    "confidence": 0.7,
+    "content": "In the endgame, identify your single win condition (setup sweeper, wallbreaker, or hazard win) and preserve its HP and Tera. Avoid trading it away for symmetric value.",
+    "last_used_turn": -1,
+    "name": "Protect your identified win condition",
+    "priority": 1.8,
+    "provenance": {
+      "experiment_id": "seed",
+      "format": "pokechamp-memory-v1",
+      "git_commit": "seed",
+      "model": "seed",
+      "prompt_algo": "seed",
+      "public_info_mask": "active,team,opp_revealed,weather,fields,side_conditions,turn,legal_actions",
+      "schema_version": 1,
+      "source": "seed",
+      "source_battle_tag": ""
+    },
+    "skill_id": "seed-skill-endgame-wincon",
+    "status": "active",
+    "trigger": {
+      "decision_type": null,
+      "hp_bucket": null,
+      "max_turn": -1,
+      "min_turn": 20,
+      "opponent_species_prefix": [],
+      "requires_enemy_abilities": [],
+      "requires_moves": [],
+      "terrain": null,
+      "weather": null
+    },
+    "usage_count": 0
+  }
+]
