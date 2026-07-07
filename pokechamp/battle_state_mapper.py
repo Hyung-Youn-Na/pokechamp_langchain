@@ -274,7 +274,10 @@ def _pack_pokemon(pokemon: Any) -> str:
         evs = getattr(pokemon, "evs", None)
         if isinstance(evs, dict):
             parts.append(
-                ",".join(str(evs.get(k, 0)) for k in ("hp", "atk", "def", "spa", "spd", "spe"))
+                ",".join(
+                    str(evs.get(k, 0))
+                    for k in ("hp", "atk", "def", "spa", "spd", "spe")
+                )
             )
         else:
             parts.append("0,0,0,0,0,0")
@@ -294,7 +297,10 @@ def _pack_pokemon(pokemon: Any) -> str:
         ivs = getattr(pokemon, "ivs", None)
         if isinstance(ivs, dict):
             parts.append(
-                ",".join(str(ivs.get(k, 31)) for k in ("hp", "atk", "def", "spa", "spd", "spe"))
+                ",".join(
+                    str(ivs.get(k, 31))
+                    for k in ("hp", "atk", "def", "spa", "spd", "spe")
+                )
             )
         else:
             parts.append("31,31,31,31,31,31")
@@ -377,26 +383,42 @@ def _determine_sides(
     """
     player_role = getattr(battle, "player_role", "p1")
 
-    # Determine which side the user belongs to
-    user_species = _normalize_id(getattr(user, "species", ""))
+    # Determine the user's side by OBJECT IDENTITY, not species+active.
+    # A bench/switch-in Pokemon is NOT active (active=False), so the old
+    # active-only species match misclassified a bench attacker as an
+    # opponent (falling through to the opponent_team search). The user
+    # object passed from the tools always comes from ctx.battle.team /
+    # active_pokemon, so identity membership is authoritative and works
+    # for both active and bench attackers (EXP-071).
     user_side = player_role  # default: user is on player's side
-
-    # Check if user is in the player's team
     player_team = getattr(battle, "team", {})
-    if isinstance(player_team, dict):
-        for _key, mon in player_team.items():
-            if getattr(mon, "active", False):
-                if _normalize_id(getattr(mon, "species", "")) == user_species:
-                    user_side = player_role
-                    break
+
+    def _team_has_identity(team: Any, obj: Any) -> bool:
+        if isinstance(team, dict):
+            return any(mon is obj for mon in team.values())
+        return False
+
+    def _team_has_species(team: Any, species: str) -> bool:
+        if isinstance(team, dict):
+            return any(
+                _normalize_id(getattr(mon, "species", "")) == species
+                for mon in team.values()
+            )
+        return False
+
+    if user is not None:
+        if _team_has_identity(player_team, user):
+            user_side = player_role
         else:
-            # Not found in player team — check opponent team
+            # Not a player-team object by identity (e.g. an opponent mon
+            # passed as the user to estimate incoming damage). Fall back to
+            # a species match across both teams to place it correctly.
+            user_species = _normalize_id(getattr(user, "species", ""))
             opp_team = getattr(battle, "opponent_team", {})
-            if isinstance(opp_team, dict):
-                for _key, mon in opp_team.items():
-                    if _normalize_id(getattr(mon, "species", "")) == user_species:
-                        user_side = "p2" if player_role == "p1" else "p1"
-                        break
+            if _team_has_species(opp_team, user_species) and not _team_has_species(
+                player_team, user_species
+            ):
+                user_side = "p2" if player_role == "p1" else "p1"
 
     target_side = "p2" if user_side == "p1" else "p1"
 

@@ -90,9 +90,7 @@ parser.add_argument(
     help="Opponent always uses the standard LLMPlayer; only standard algos allowed.",
 )
 parser.add_argument("--opponent_backend", type=str, default="gemini-2.5-pro")
-parser.add_argument(
-    "--opponent_name", type=str, default="abyssal", choices=bot_choices
-)
+parser.add_argument("--opponent_name", type=str, default="abyssal", choices=bot_choices)
 parser.add_argument("--opponent_device", type=int, default=0)
 
 # Shared arguments
@@ -294,6 +292,26 @@ def _get_langchain_player(
         return f"openrouter:{b}"
 
     server_config = None
+    # Port isolation (infra, not an experiment variable): when SHOWDOWN_PORT is
+    # set, connect to a Showdown instance on that port instead of the default
+    # 8000 — used to run an experiment on a second server (e.g. alongside
+    # another running experiment) without contention.
+    _showdown_port = os.environ.get("SHOWDOWN_PORT")
+    if _showdown_port:
+        from poke_env.ps_client.server_configuration import ServerConfiguration
+
+        server_config = ServerConfiguration(
+            f"localhost:{_showdown_port}",
+            "https://play.pokemonshowdown.com/action.php?",
+        )
+        # Opponent path: get_llm_player (online=False) passes
+        # server_configuration=None, so LLMPlayer falls back to
+        # LocalhostServerConfiguration (player.py:119). Patch the module
+        # global so BOTH player (explicit server_config) and opponent
+        # (fallback) land on the isolated port.
+        import poke_env.player.player as _player_mod
+
+        _player_mod.LocalhostServerConfiguration = server_config
     USERNAME = name
     PASSWORD = ""
 
@@ -422,7 +440,9 @@ async def main():
     else:
         try:
             player_teamloader = get_metamon_teams(args.battle_format, "competitive")
-            opponent_teamloader = get_metamon_teams(args.battle_format, "modern_replays")
+            opponent_teamloader = get_metamon_teams(
+                args.battle_format, "modern_replays"
+            )
         except (ValueError, Exception) as e:
             print(f"Metamon teams not available: {e}")
             print("Falling back to static teams...")
@@ -637,7 +657,9 @@ async def main():
             "avg_prompt_tokens": round(avg_prompt),
             "avg_completion_tokens": round(avg_completion),
             "avg_time_per_battle_seconds": round(avg_elapsed, 1),
-            "total_time_seconds": round(sum(m["elapsed_seconds"] for m in battle_metrics), 1),
+            "total_time_seconds": round(
+                sum(m["elapsed_seconds"] for m in battle_metrics), 1
+            ),
         },
         "battles": battle_metrics,
         "meta": build_meta(REPO, patch_file),

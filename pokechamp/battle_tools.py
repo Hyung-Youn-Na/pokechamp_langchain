@@ -151,15 +151,18 @@ def _get_type_multiplier(
     return 1.0
 
 
-def _find_move(move_name: str, ctx: BattleContext) -> Move:
+def _find_move(
+    move_name: str, ctx: BattleContext, mon: Optional[Pokemon] = None
+) -> Move:
     """Find or create a Move object from a name string.
 
     Normalises the name via ``to_id_str`` and first tries to match
-    against the active Pokemon's known moves (which carry PP, boosts,
-    and other runtime state).  Falls back to creating a fresh Move.
+    against the given Pokemon's known moves (defaults to the active
+    Pokemon; carries PP, boosts, and other runtime state). Falls back
+    to creating a fresh Move.
     """
     move_id = to_id_str(move_name)
-    mon = ctx.active_pokemon
+    mon = mon or ctx.active_pokemon
     if mon:
         for m in mon.moves.values():
             if str(m.id) == move_id:
@@ -182,7 +185,10 @@ def _find_opponent_pokemon(
     species_id = to_id_str(species)
 
     # Check current opponent first
-    if ctx.opponent_pokemon and to_id_str(str(ctx.opponent_pokemon.species)) == species_id:
+    if (
+        ctx.opponent_pokemon
+        and to_id_str(str(ctx.opponent_pokemon.species)) == species_id
+    ):
         return ctx.opponent_pokemon
 
     # Search opponent team
@@ -193,6 +199,35 @@ def _find_opponent_pokemon(
 
     # Fallback: can't find the species, use active opponent
     return ctx.opponent_pokemon
+
+
+def _find_player_pokemon(
+    species: Optional[str], ctx: BattleContext
+) -> Optional[Pokemon]:
+    """Find a player's **switch-in (bench)** Pokemon by species name.
+
+    Unlike ``_find_opponent_pokemon``, this matches only bench members —
+    Pokemon that are NOT currently active and NOT fainted (the official
+    ``available_switches`` definition, battle.py:140). The active Pokemon
+    is explicitly excluded so a ``source_species`` query returns the bench
+    member, not the active one (which the tools already default to).
+
+    Returns ``None`` when *species* is falsy or no matching switchable
+    bench member exists — callers then fall back to ``ctx.active_pokemon``.
+    """
+    if not species or not ctx.battle:
+        return None
+
+    species_id = to_id_str(species)
+    for mon in ctx.battle.team.values():
+        # Bench only: switchable = not active AND not fainted.
+        if getattr(mon, "active", False):
+            continue
+        if getattr(mon, "fainted", False):
+            continue
+        if to_id_str(str(mon.species)) == species_id:
+            return mon
+    return None
 
 
 def _pokemon_to_dict(pokemon: Pokemon) -> dict:
@@ -301,9 +336,11 @@ def _resolve_move_outcome_via_oracle(
             outcome = {
                 "type": rtype,
                 "base_power": resolved.get("base_power"),
-                "damage_pct_median": damage.get("median_pct")
-                if damage.get("median_pct") is not None
-                else damage.get("max_pct"),
+                "damage_pct_median": (
+                    damage.get("median_pct")
+                    if damage.get("median_pct") is not None
+                    else damage.get("max_pct")
+                ),
                 "damage_pct_min": damage.get("min_pct"),
                 "damage_pct_max": damage.get("max_pct"),
                 "ko": {
@@ -328,6 +365,7 @@ def _resolve_move_outcome_via_oracle(
 def calculate_damage(
     move_name: str,
     target_species: Optional[str] = None,
+    source_species: Optional[str] = None,
 ) -> str:
     """Calculate estimated damage for a move against the opponent.
 
@@ -341,20 +379,28 @@ def calculate_damage(
         target_species: Opponent species name. Defaults to current
             opponent active Pokemon.  When specified, the tool will
             look up the matching opponent team member.
+        source_species: Attacker species — a SWITCH-IN (bench) Pokemon
+            you are considering. Defaults to your current active
+            Pokemon. Pass a bench Pokemon's species to estimate how
+            much damage it would do if you switched it in. The result
+            carries a switch-cost reminder — switching costs a full turn
+            (free move for the opponent + entry-hazard damage), so weigh
+            the cost before choosing to switch just for a damage edge.
 
     Returns:
         JSON string with min/max HP loss, turns to KO, and details.
     """
     ctx = get_battle_context()
-    mon = ctx.active_pokemon
+    mon = _find_player_pokemon(source_species, ctx) or ctx.active_pokemon
     mon_opp = _find_opponent_pokemon(target_species, ctx)
+    is_bench_source = bool(source_species) and mon is not ctx.active_pokemon
 
     if mon is None or mon_opp is None:
         return json.dumps({"error": "No active Pokemon in context"})
 
-    # Find the move
+    # Find the move (from the actual attacker's moveset for PP/state)
     try:
-        move = _find_move(move_name, ctx)
+        move = _find_move(move_name, ctx, mon=mon)
     except Exception:
         return json.dumps({"error": f"Move '{move_name}' not found"})
 
@@ -373,12 +419,14 @@ def calculate_damage(
     # damage numbers and would return absurd turns_to_ko values.
     move_cat = str(move.category).upper() if move.category else ""
     if "STATUS" in move_cat or move.base_power == 0:
-        return json.dumps({
-            "error": (
-                f"'{move_name}' is a status move (category: {move_cat}), "
-                "not a damaging move. Use get_move_details for status move info."
-            ),
-        })
+        return json.dumps(
+            {
+                "error": (
+                    f"'{move_name}' is a status move (category: {move_cat}), "
+                    "not a damaging move. Use get_move_details for status move info."
+                ),
+            }
+        )
 
     try:
         # Use LocalSim for damage calculation via calculate_remaining_hp
@@ -427,6 +475,19 @@ def calculate_damage(
             "turns_to_ko": turns,
             "estimated_remaining_hp": round(remaining_hp, 3) if remaining_hp else None,
         }
+        # Source attribution + switch-cost guard (EXP-071): when the attacker
+        # is a bench/switch-in candidate, flag both the source (for observation)
+        # and the switch cost so the agent weighs the tempo/hazard loss, not
+        # just the raw damage edge — preventing reckless hard-switching.
+        if is_bench_source:
+            result["attacker_source"] = f"bench:{mon.species}"
+            result["switch_cost_note"] = (
+                f"Switching to {mon.species} costs a full turn: the opponent "
+                "gets a free move and the incoming Pokemon takes entry-hazard "
+                "damage (Stealth Rock/Spikes) on entry. Only switch if your "
+                "active is KO'd next turn / fully walled / the opponent is "
+                "setting up — not just because this damage is higher."
+            )
         # N-roll damage range (난수 분산 반영). median 단일 값에 min/max 부가.
         if outcome:
             dmin = outcome.get("damage_pct_min")
@@ -508,7 +569,7 @@ def analyze_matchup(
         JSON with speed comparison, best move, and matchup score.
     """
     ctx = get_battle_context()
-    mon = ctx.active_pokemon
+    mon = _find_player_pokemon(attacker_species, ctx) or ctx.active_pokemon
     mon_opp = ctx.opponent_pokemon
 
     if mon is None or mon_opp is None:
@@ -608,9 +669,24 @@ def get_team_analysis(side: str = "player") -> str:
     all_resistances: dict[str, list[str]] = {}
 
     ALL_TYPES = [
-        "NORMAL", "FIRE", "WATER", "ELECTRIC", "GRASS", "ICE",
-        "FIGHTING", "POISON", "GROUND", "FLYING", "PSYCHIC", "BUG",
-        "ROCK", "GHOST", "DRAGON", "DARK", "STEEL", "FAIRY",
+        "NORMAL",
+        "FIRE",
+        "WATER",
+        "ELECTRIC",
+        "GRASS",
+        "ICE",
+        "FIGHTING",
+        "POISON",
+        "GROUND",
+        "FLYING",
+        "PSYCHIC",
+        "BUG",
+        "ROCK",
+        "GHOST",
+        "DRAGON",
+        "DARK",
+        "STEEL",
+        "FAIRY",
     ]
 
     for pokemon in team.values():
@@ -642,12 +718,8 @@ def get_team_analysis(side: str = "player") -> str:
         "alive": alive_count,
         "fainted": fainted_count,
         "members": members,
-        "shared_weaknesses": {
-            k: v for k, v in all_weaknesses.items() if len(v) >= 2
-        },
-        "shared_resistances": {
-            k: v for k, v in all_resistances.items() if len(v) >= 2
-        },
+        "shared_weaknesses": {k: v for k, v in all_weaknesses.items() if len(v) >= 2},
+        "shared_resistances": {k: v for k, v in all_resistances.items() if len(v) >= 2},
     }
     return json.dumps(result, ensure_ascii=False)
 
@@ -676,9 +748,7 @@ def predict_opponent_moves(species: Optional[str] = None) -> str:
     try:
         # Get confirmed + predicted moves via LocalSim
         if ctx.sim:
-            moves = ctx.sim.get_opponent_current_moves(
-                mon=target, return_separate=True
-            )
+            moves = ctx.sim.get_opponent_current_moves(mon=target, return_separate=True)
             if isinstance(moves, tuple) and len(moves) == 2:
                 confirmed, predicted = moves
             else:
@@ -732,18 +802,14 @@ def simulate_turn(player_move: str, estimated_opponent_move: str) -> str:
         # yardstick (player and opponent). Each move's power is reflected via
         # the hp_lost correction below (not overridden on the move — EXP-035
         # double-correction guard). Falls back to the base move on any failure.
-        player_outcome = _resolve_move_outcome_via_oracle(
-            ctx, player_m, mon, mon_opp
-        )
+        player_outcome = _resolve_move_outcome_via_oracle(ctx, player_m, mon, mon_opp)
         player_resolved_type = player_outcome["type"] if player_outcome else None
         if player_resolved_type:
             player_m = _clone_move_with_type(player_m, player_resolved_type)
 
         # Opponent's estimated move — attacker is the opponent active, target
         # is the player active (argument order drives payload actor mapping).
-        opp_outcome = _resolve_move_outcome_via_oracle(
-            ctx, opp_m, mon_opp, mon
-        )
+        opp_outcome = _resolve_move_outcome_via_oracle(ctx, opp_m, mon_opp, mon)
         opp_resolved_type = opp_outcome["type"] if opp_outcome else None
         if opp_resolved_type:
             opp_m = _clone_move_with_type(opp_m, opp_resolved_type)
@@ -802,7 +868,7 @@ def simulate_turn(player_move: str, estimated_opponent_move: str) -> str:
 
 
 @tool(parse_docstring=True)
-def get_move_details(move_name: str) -> str:
+def get_move_details(move_name: str, source_species: Optional[str] = None) -> str:
     """Get detailed information about a move including dynamic properties.
 
     Resolves the move's type, base power, and priority based on current
@@ -810,15 +876,20 @@ def get_move_details(move_name: str) -> str:
 
     Args:
         move_name: The move name to look up (e.g. "thunderbolt").
+        source_species: Attacker species — a SWITCH-IN (bench) Pokemon you
+            are considering. Defaults to your current active Pokemon. Dynamic
+            type/power/priority resolve against this Pokemon's context. Bench
+            Pokemon are treated as NOT terastallized (tera is only active for
+            the live active Pokemon).
 
     Returns:
         JSON with move stats, type, dynamic properties, and effect.
     """
     ctx = get_battle_context()
-    mon = ctx.active_pokemon
+    mon = _find_player_pokemon(source_species, ctx) or ctx.active_pokemon
 
     try:
-        move = _find_move(move_name, ctx)
+        move = _find_move(move_name, ctx, mon=mon)
     except Exception:
         return json.dumps({"error": f"Move '{move_name}' not found"})
 
@@ -836,11 +907,21 @@ def get_move_details(move_name: str) -> str:
     # Dynamic type resolution
     if mon is not None:
         try:
+            # Bench (switch-in) Pokemon are NOT terastallized — guard the
+            # tera type so a stale ``_terastallized_type`` (left on a mon
+            # that previously tera'd then switched out) doesn't mis-resolve
+            # Tera Blast for a bench candidate. Only the live active mon
+            # can be terastallized this turn.
+            tera_type = (
+                getattr(mon, "_terastallized_type", None)
+                if getattr(mon, "terastallized", False)
+                else None
+            )
             dyn_type = resolve_dynamic_type(
                 move.id,
                 weather=ctx.weather,
                 user=mon,
-                tera_type=getattr(mon, "_terastallized_type", None),
+                tera_type=tera_type,
                 user_species=mon.species,
             )
             if dyn_type:
@@ -1012,16 +1093,19 @@ def get_strategy_insight(species: str, aspect: str = "overview") -> str:
         strategies = get_cached_smogon_strategies()
         entry = strategies.get(key)
         if not entry:
-            return json.dumps({
-                "species": species,
-                "no_data": True,
-                "note": (
-                    f"No Smogon strategy data for '{species}' — this Pokemon has no Smogon "
-                    "C&C analysis (비경쟁/하위 티어/사전진화/폼으로 공식 전략 가이드가 없음). "
-                    "This is a data limitation, not a tool error. Use calculate_damage or "
-                    "check_type_effectiveness instead."
-                ),
-            }, ensure_ascii=False)
+            return json.dumps(
+                {
+                    "species": species,
+                    "no_data": True,
+                    "note": (
+                        f"No Smogon strategy data for '{species}' — this Pokemon has no Smogon "
+                        "C&C analysis (비경쟁/하위 티어/사전진화/폼으로 공식 전략 가이드가 없음). "
+                        "This is a data limitation, not a tool error. Use calculate_damage or "
+                        "check_type_effectiveness instead."
+                    ),
+                },
+                ensure_ascii=False,
+            )
 
         result = {
             "species": entry.get("display_name", species),

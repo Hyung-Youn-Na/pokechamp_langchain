@@ -39,7 +39,7 @@ REACT_SYSTEM_PROMPT = """You are a competitive Pokémon battle AI. Your job is t
 ## Available Tools
 
 You have access to battle analysis tools that provide quantitative data:
-- `calculate_damage(move_name, target_species?)`: Estimate damage for a move. Only use with DAMAGING moves (physical/special), not status moves. Damage accounts for dynamic move types (Tera Blast, Weather Ball, Ivy Cudgel, etc.) via the Showdown engine when enabled.
+- `calculate_damage(move_name, target_species?, source_species?)`: Estimate damage for a move. Only use with DAMAGING moves (physical/special), not status moves. Damage accounts for dynamic move types (Tera Blast, Weather Ball, Ivy Cudgel, etc.) via the Showdown engine when enabled. Pass `source_species` to estimate a SWITCH-IN (bench) Pokemon's damage — see "When to Switch" before acting on it.
 - `check_type_effectiveness(attacking_type, defender_species?)`: Check type matchups (e.g. "water" vs "rock" → 2x).
 - `analyze_matchup()`: Compare your active Pokemon vs opponent — speed, type advantages, best move.
 - `get_team_analysis(side)`: Analyze team weaknesses/resistances. Use side="player" or "opponent".
@@ -52,15 +52,25 @@ You have access to battle analysis tools that provide quantitative data:
 ## Decision Process
 
 1. Read the battle state carefully — note your available moves and switches
-2. Use `calculate_damage` on your OWN available moves (only those listed in the prompt)
+2. Use `calculate_damage` on your available moves (active, and bench candidates when weighing a switch)
 3. Optionally check type effectiveness or matchup for key moves
 4. Compare damage results and choose the best action
 5. Output your final JSON decision
+5b. If considering a switch (not a pivot move), weigh the switch cost (lost turn + entry-hazard damage) against the gain — use `source_species` to get the bench Pokemon's damage, then decide if the gain clears the cost bar (see "When to Switch").
+
+## When to Switch
+
+**Switching costs a full turn**: the opponent gets a free move, and your incoming Pokemon takes entry-hazard damage (Stealth Rock / Spikes / Toxic Spikes) on entry. Switch ONLY when one holds:
+1. Your active will be **KO'd next turn** and cannot KO the opponent first.
+2. Your active is **fully walled** (all its moves 0x or heavily resisted, no progress possible).
+3. The opponent is **boosting / setting up** and threatens a sweep you cannot stop with the active.
+
+Do NOT switch merely because a bench Pokemon's raw damage on one move is higher — the tempo loss + hazard damage usually outweighs a single-move damage edge. Prefer a **pivot move** (U-turn / Volt Switch / Flip Turn) when you want to switch without losing tempo. To compare a switch-in candidate's damage against the opponent, call `calculate_damage(move_name, source_species=<bench pokemon>)` — its result carries a `switch_cost_note` reminding you of the cost.
 
 ## CRITICAL Rules
 
 - You may call at most **{max_tools} tools** per turn. Plan your tool usage efficiently.
-- **Only calculate damage for moves your Pokemon actually has** (listed in the prompt). Do NOT request damage for moves not in your moveset.
+- **Only calculate damage for moves a Pokemon actually has** — listed in the prompt for the active Pokemon, and in each bench Pokemon's "Moves:" list. To estimate a SWITCH-IN candidate's move damage, pass `source_species=<that bench pokemon>` (then heed the `switch_cost_note`). Do NOT request damage for moves not in any listed moveset.
 - Do NOT call `calculate_damage` for status moves like Protect, Recover, Toxic, etc.
 - If a tool returns an error, do NOT retry the same call — move on to a different tool or make your decision.
 - When you have enough data, stop calling tools and output your JSON decision.
@@ -102,8 +112,7 @@ def _format_memory_brief(state: BattleAgentState) -> str:
     if role_balance:
         items = sorted(role_balance.items(), key=lambda kv: -kv[1])
         parts.append(
-            "Opponent team roles: "
-            + ", ".join(f"{cat} x{n}" for cat, n in items)
+            "Opponent team roles: " + ", ".join(f"{cat} x{n}" for cat, n in items)
         )
 
     revealed = state.get("opp_revealed") or {}
@@ -142,10 +151,7 @@ def _format_memory_brief(state: BattleAgentState) -> str:
 
     if not parts:
         return ""
-    return (
-        "\n\n## Battle Memory (accumulated across turns)\n"
-        + "\n".join(parts)
-    )
+    return "\n\n## Battle Memory (accumulated across turns)\n" + "\n".join(parts)
 
 
 # ---------------------------------------------------------------------------
@@ -246,9 +252,17 @@ def detect_plan_reconcile_signals(state: BattleAgentState) -> list:
     # (Leftovers/Life Orb) are excluded: they were the EXP-065 smoke
     # over-trigger and the judge always kept them anyway.
     _LINE_ITEMS = (
-        "choice", "booster", "sash", "heavy-duty", "air balloon",
-        "weakness policy", "light clay", "rocky helmet", "protective pads",
-        "binding band", "throat spray",
+        "choice",
+        "booster",
+        "sash",
+        "heavy-duty",
+        "air balloon",
+        "weakness policy",
+        "light clay",
+        "rocky helmet",
+        "protective pads",
+        "binding band",
+        "throat spray",
     )
     for info in opp_rev.values():
         item = (info.get("item") or "").lower()
@@ -258,9 +272,21 @@ def detect_plan_reconcile_signals(state: BattleAgentState) -> list:
 
     # opponent revealed a setup / sweeper move — the plan's clock may have moved
     _SETUP_MOVES = (
-        "swordsdance", "dragondance", "nastyplot", "quiverdance", "calmmind",
-        "shellsmash", "bellydrum", "growth", "agility", "bulkup", "workup",
-        "honeclaws", "tailglow", "shiftgear", "filletaway",
+        "swordsdance",
+        "dragondance",
+        "nastyplot",
+        "quiverdance",
+        "calmmind",
+        "shellsmash",
+        "bellydrum",
+        "growth",
+        "agility",
+        "bulkup",
+        "workup",
+        "honeclaws",
+        "tailglow",
+        "shiftgear",
+        "filletaway",
     )
     for info in opp_rev.values():
         moves = [m.lower().replace(" ", "") for m in (info.get("moves") or [])]
@@ -567,9 +593,8 @@ def _make_strategy_synthesis(max_tool_calls: int):
                 f"{state.get('plan_revision_reason', '')}"
             )
         if tool_results:
-            user_content += (
-                "\n\n## Tool Results:\n"
-                + "\n".join(f"- {r}" for r in tool_results)
+            user_content += "\n\n## Tool Results:\n" + "\n".join(
+                f"- {r}" for r in tool_results
             )
         if last_ai_reasoning:
             user_content += f"\n\n## Tool-Agent Reasoning:\n{last_ai_reasoning}"
@@ -639,7 +664,7 @@ def tool_execution(
                 # Check if this tool_call has a matching ToolMessage
                 has_response = any(
                     isinstance(m, ToolMessage) and m.tool_call_id == tc_id
-                    for m in msgs[i + 1:]
+                    for m in msgs[i + 1 :]
                 )
                 if has_response:
                     sig = (tc["name"], json.dumps(tc["args"], sort_keys=True))
