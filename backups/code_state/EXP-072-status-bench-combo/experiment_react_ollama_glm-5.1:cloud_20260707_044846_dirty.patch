@@ -1,0 +1,1381 @@
+diff --git a/AGENTS.md b/AGENTS.md
+index 1363038..332780a 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -1,62 +1,77 @@
+ # Repository Guidelines
+ 
+-## Project Structure & Module Organization
++Experimental **fork of PokéChamp** (ICML '25) that layers LangChain/LangGraph ReAct agents, a Showdown oracle, and a repeatable experiment pipeline on the original minimax/io engine. Goal: ≥90% win rate vs `abyssal` on `gen9ou` via *general* gen9ou improvement (abyssal-specific exploits are rejected).
+ 
+-```
+-pokechamp/          # LLM player layer — prompts, backends, minimax search, data caching
+-poke_env/           # Battle engine (LLM-independent) — Showdown protocol, state tracking, LocalSim
+-bayesian/           # Bayesian prediction — opponent team/move/item/EV prediction
+-bots/                # Bot implementations (<name>_bot.py → bot name <name>, inherits LLMLayer)
+-scripts/battles/     # Battle runners (local_1v1, human_agent_1v1, showdown_ladder)
+-scripts/evaluation/  # Cross-evaluation with WHR rating
+-scripts/training/    # Dataset processing for 2M battle replay dataset
+-tests/               # Pytest test suite (markers: bayesian, moves, teamloader, oracle, slow)
+-pokemon-showdown/    # Vendored Pokémon Showdown server (TypeScript/Node.js)
+-resource/            # Static game data and assets
+-common.py            # Shared config: bot registry, prompt algorithms, random seeds
+-```
+-
+-## Build, Test, and Development Commands
++## Build, Test, Lint
+ 
+ ```sh
+-uv sync                                                                # Install dependencies
+-uv run python scripts/battles/local_1v1.py --player_name pokechamp --opponent_name abyssal  # Run a battle
+-uv run python run_with_timeout_vgc.py --continuous --max-concurrent 2  # VGC double battles
+-uv run python scripts/evaluation/evaluate_gen9ou.py                    # Evaluation
+-uv run pytest tests/                                                   # All tests
+-uv run pytest tests/ -m bayesian                                       # By marker
+-uv run pytest tests/ -m oracle                                         # Oracle integration tests
+-uv run black . && uv run flake8 . && uv run mypy .                     # Lint & typecheck
++uv sync                                  # base deps
++uv sync --extra langchain                # REQUIRED for react / LangChainPlayer / *_langchain algos
++uv run pytest tests/                     # all tests
++uv run pytest tests/test_bayesian_methods.py                 # single file
++uv run pytest tests/ -k "test_name"                          # single test by name
++uv run pytest tests/ -m bayesian                             # by marker
++uv run pytest tests/ -m oracle          # Showdown oracle tests — needs the Node worker build (see below)
++uv run black . && uv run flake8 . && uv run mypy .           # lint order: black -> flake8 -> mypy
+ ```
+ 
+-Requires a local Pokémon Showdown server on port 8000. API keys via env vars: `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `GOOGLE_API_KEY`.
++- Python 3.10+ (runtime 3.11), managed by **uv** (venv at `.venv/` — use `uv run` or `.venv/bin/python`, not pip/conda). Commit `uv.lock` after dep changes.
++- Black line-length 88. **pytest.ini is authoritative** for markers/`addopts` (it has `--strict-markers`); `pyproject.toml`'s marker list is a stale subset — register new markers in `pytest.ini`.
++
++## Entry Points & Prompt Algorithms (high-signal gotcha)
++
++There are **two battle entry points with different `--player_prompt_algo` choice sets**. Passing the wrong algo to the wrong script fails on `choices=`:
++
++- **`local_1v1.py`** (repo root = console script `pokechamp`, also `scripts/battles/local_1v1.py`) → legacy `LLMPlayer` only. Algos: `io, sc, cot, tot, minimax, heuristic, max_power, one_step, random, mcp`. (`prompt_algos` in `common.py`.)
++- **`scripts/battles/local_1v1_langchain.py`** → `LangChainPlayer` (extends `LLMPlayer`). Adds `react` (the fork's main research algo), `io_langchain`, `cot_langchain`; all legacy algos also work here. Opponent is restricted to legacy algos. Default algo is `react`; default `--N` 30 (legacy script default is 25).
++
++`--player_backend` in the legacy scripts is a **fixed `choices=[...]` list** — adding a new model requires editing the argparse list, not just the dispatch in `pokechamp/llm_player.py`. The LangChain script takes a free-form backend string.
+ 
+-## Architecture
++## LLM Backends: slash vs colon (gotcha)
+ 
+-Three-layer design: **poke_env** (battle engine, `LocalSim` for minimax search) → **pokechamp** (`LLMPlayer` orchestrates prompt generation via `prompts.py`, LLM backends, minimax via `minimax_optimizer.py`) → **bayesian** (opponent prediction via `pokemon_predictor.py`).
++Backend spec format depends on which entry point / player you use:
++
++- **Native backends** (`gpt_player.py`, `gemini_player.py`, `ollama_player.py`, `vllm_player.py`, `featherless_player.py`, `openrouter_player.py`) use the **`provider/model` slash** spec — e.g. `gemini-2.5-flash`, `ollama/glm-5.1:cloud`, `anthropic/claude-3-haiku`. Follow the `gpt_player.py` interface.
++- **LangChain backend** (`pokechamp/langchain_backend.py`, used by `react`/`*_langchain`) uses the **`provider:model` colon** spec — e.g. `openai:gpt-4o`, `google_genai:gemini-2.5-flash`. Requires `uv sync --extra langchain`.
++
++Env vars (see `.env.example`): `OPENAI_API_KEY` (bare `gpt-*`), `GEMINI_API_KEY` (any spec containing `gemini`, incl. `google/gemini-*`), `OPENROUTER_API_KEY` (any other `provider/` slug — Anthropic is reachable **only** via OpenRouter), `OLLAMA_API_KEY` (Ollama Cloud; omit for a local daemon), `FEATHERLESS_API_KEY`.
++
++## Architecture (3 layers, strict separation)
++
++```
++poke_env/    Battle engine (LLM-independent): Showdown protocol, state tracking, LocalSim (turn sim for minimax)
++pokechamp/   LLM player layer: prompts.py, llm_player.py, minimax_optimizer.py, data_cache.py, dynamic_move.py
++             + fork (additive, beside originals): agents/ (LangGraph), langchain_player.py, battle_tools.py,
++               showdown_oracle.py, battle_memory.py, langchain_backend.py
++bayesian/    Opponent prediction (team/move/item/EV) via pokemon_predictor.py, from bayesian_dataset/
++```
+ 
+-Core flow: `local_1v1.py` → `LLMPlayer(prompt_algo, backend)` → `choose_move()` → text prompt → LLM backend → parsed action → Showdown server.
++- **Legacy flow:** `local_1v1.py` → `LLMPlayer.choose_move()` → `prompts.py` → LLM backend → parsed action → Showdown server.
++- **ReAct flow:** `local_1v1_langchain.py` → `LangChainPlayer` → compiled LangGraph (`build_context → tool_agent ⇄ tool_execution → strategy_synthesis → parse_action`); legacy algos delegate to `LLMPlayer` unchanged.
++- **Minimax:** `LLMPlayer` → `minimax_optimizer.py` → `LocalSim` (`poke_env/player/local_simulation.py`) → `SimNode` tree → LLM leaf eval.
++- **`common.py`** (root): bot registry (`bots/<name>_bot.py` auto-discovered, strip `_bot.py` suffix, inherit `LLMPlayer`), `prompt_algos`, shared seeds.
++- **Fork design principle:** new modules extend the originals without modifying them; legacy algos stay bit-for-bit unchanged.
+ 
+-Prompt algorithms (`--player_prompt_algo`): `io`, `sc`, `cot`, `tot`, `minimax`, `heuristic`, `max_power`, `one_step`, `random`, `mcp`.
++## Experiments (read `experiment-context.md` first)
+ 
+-## Coding Style & Naming Conventions
++`experiment-context.md` (repo root) is the **single source of truth** for experiment rules/state/index. Key policies an agent would otherwise violate:
+ 
+-- Python 3.10+, managed with **uv**, formatted with **Black** (line-length 88).
+-- Linting: `flake8`. Type checking: `mypy`.
+-- Bot naming: `<name>_bot.py` in `bots/`, class inherits `LLMPlayer`.
+-- LLM backends: follow `pokechamp/gpt_player.py` interface.
+-- `pokemon-showdown/` is vendored — do not modify upstream code.
++- **The agent does NOT run `--N` battles by default — the user does.** The agent only changes code, prepares dirs/READMEs, and advises the exact command. Run battles yourself only when the user explicitly grants *autonomous mode* (§10 gate-based loop).
++- **One change per ablation** vs the baseline (auto-checked by `scripts/exp/verify_single_change.py`). Never start an ablation before the baseline is measured.
++- **`--seed` only reproduces battle 1** (global RNG is consumed per battle, so battle 2+ drifts). For ablation isolation use `--team_mode fixed --team_manifest <path>` so win-rate deltas reflect only the code change. Use `--log_dir` (never the default `./battle_log/one_vs_one`) and include the EXP-ID in commit messages.
++- **Smoke test first** (`--N 1`) before any `--N 30` run.
++- Experiment infra in `scripts/exp/`: `new_experiment.py` (allocates EXP-NNN + scaffolds dir), `preserve_code_state.py`, `select_dynamic_teams.py`. Analysis: `exp_analysis/ANALYSIS_MANUAL.md` + `tools/battle_viewer.py`. Data under `.temp/experiments/` (gitignored): `baselines/`, `fixed-baselines/`, `active/EXP-NNN-*/`, `archive/`.
++- When asked to preserve brainstorming/design feedback from a Codex discussion, save under `.temp/codex_feedback/` (descriptive `.md`); keep experiment results separate under `.temp/experiments/` unless explicitly promoted.
+ 
+-## Testing Guidelines
++## External Dependencies
+ 
+-- Framework: **pytest** 6.0+ with `pytest-asyncio` (auto mode), strict markers and config.
+-- File/class/function naming: `tests/test_*.py`, `Test*`, `test_*`.
+-- Registered markers: `bayesian`, `moves`, `teamloader`, `oracle`, `slow`, `integration`, `unit`, `smoke`, `asyncio`.
+-- Config: `pytest.ini` + `pyproject.toml`. Timeout: 300s.
++- **Local Pokémon Showdown server must be running on port 8000** for any battle — battles fail silently otherwise.
++- **`pokemon-showdown/` is a gitignored vendored submodule** — do not modify upstream code; it is not in the repo, so reproduce/build it locally. The Showdown oracle (`--enable_showdown_oracle`) additionally needs Node v20+ and `npm install && node tools/build`; `oracle-worker.js` lives in that submodule (repro in `docs/architecture/oracle-worker-reproduction.md`).
++- **`bayesian_dataset/`** required by the Bayesian predictor.
++- **API keys** via env or `.env`.
+ 
+-## Commit & Pull Request Guidelines
++## Conventions
+ 
+-- Format: `<type>: <description>` (e.g., `feat: add oracle integration tests`).
+-- Common types: `feat`, `fix`, `clean`.
+-- Keep commits focused and atomic. Link related issues in PR descriptions.
+-- Never commit secrets — `passwords.json`, `passwords_vgc.json`, and `.env` files are gitignored.
++- Commit format: `<type>: <description>` (types: `feat`, `fix`, `clean`).
++- Secrets are gitignored: `passwords.json`, `passwords_vgc.json`, `.env`. `battle_log/` and `.temp/` are also gitignored.
++- Built-in bots are registered directly in `common.py` (`pokechamp`, `pokellmon`, `abyssal`, `max_power`, `one_step`, `random`, `vgc`); custom bots go in `bots/<name>_bot.py`.
+diff --git a/common.py b/common.py
+index 39b14e5..5bc1d4a 100644
+--- a/common.py
++++ b/common.py
+@@ -46,7 +46,10 @@ available_bots = get_available_bots()
+ # Combine built-in bots with custom bots
+ bot_choices = ['pokechamp', 'pokellmon', 'one_step', 'abyssal', 'max_power', 'random', 'vgc'] + available_bots
+ 
+-PNUMBER1 = str(np.random.randint(0,10000))
++# 병렬 실험 안전성: PID 기반 접미사 — 동시 실행 프로세스끼리 Showdown
++# 사용자명이 충돌하지 않는다(이전 randint(0,10000)은 2개 프로세스가 같은 값을
++# 뽑으면 로그인 거부로 배틀 실패). 단일 실행에서도 여전히 고유.
++PNUMBER1 = str(os.getpid() % 1000000)
+ print(PNUMBER1)
+ seed = 100
+ random.seed(seed)
+diff --git a/docs/README.md b/docs/README.md
+index afb5657..296d9a0 100644
+--- a/docs/README.md
++++ b/docs/README.md
+@@ -29,11 +29,20 @@
+ - [Smogon 커뮤니티 데이터 정제 — 설계 의도](architecture/smogon-meta-design.md) — 정제 산출물(strategies/roles JSON)의 구조와 각 정제 결정의 why
+ - [Showdown Oracle Worker 재현 가이드](architecture/oracle-worker-reproduction.md) — `oracle-worker.js` 재현 절차 + 전체 소스 + mapper fix 주의
+ - [고정 팀 모드](architecture/fixed-team-mode.md) — manifest 기반 매치업 고정 (ablation 격리)
++- [병렬 실험 운용 메뉴얼](architecture/parallel-experiments.md) — git worktree 로 code-change ablation 동시 실행 + 공유 자원/격리 아키텍처 + 모니터링
++- [병렬 에이전트 작업 분할 가이드](architecture/parallel-agent-work.md) — opencode 작업 방식 + 다중 에이전트 세션 작업 분할/소유권 매트릭스/조율 프로토콜 (배틀 실행 병렬의 상위 계층)
+ 
+ ## ReAct Agent 노트 (`agent-notes/`)
+ - [LLM 기반 도구 호출 종료 판단 설계](agent-notes/react-agent-llm-based-stopping-criteria.md)
+ - ["should_continue" 결정 방식 분석](agent-notes/react-agent-should-continue-analysis.md)
+ 
++## Context 관리 문제 인벤토리 (`graph-context-review/`)
++EXP-060 기준 react LangGraph 에이전트의 context 관리 영역에서 식별된 문제점 정리 (문제점만, 솔루션·정정 제외).
++- [Context 관리 문제 인벤토리 (인덱스)](graph-context-review/README.md) — 측정 데이터 원본 + 3종 문제 요약
++- [01 — thinking trace 폐기 → 관측 불가](graph-context-review/01-thinking-trace-discard.md) (high)
++- [02 — `num_predict` 출력 예산 그래프 노드 과잉 공급](graph-context-review/02-output-budget-overprovision.md) (medium)
++- [03 — `num_ctx` 하드코딩 + silent-truncation 가드 부재](graph-context-review/03-context-window-hardcode-no-guard.md) (medium-high)
++
+ ## 도구 (`tools/`)
+ - [Battle Viewer (`tools/battle_viewer.py`) 문제점 분석서](tools/battle_viewer_issues.md)
+ 
+diff --git a/exp_analysis/ANALYSIS_MANUAL.md b/exp_analysis/ANALYSIS_MANUAL.md
+index 79ab6a0..c737245 100644
+--- a/exp_analysis/ANALYSIS_MANUAL.md
++++ b/exp_analysis/ANALYSIS_MANUAL.md
+@@ -204,6 +204,17 @@ EXP-030~033 처럼 README.md가 없는 경우, `experiment_*.json` 의 `config`
+ - **수행**: 4.1 로 뷨어 생성(최초 1회). `viewer/index.html` 로 요약 확인, 흥미로운 배틀(battle_tag)은 `--battle` 옵션으로 개별 뷰어 열어 reasoning·액션·재시도·도구 호출 흐름을 읽는다.
+ - **산출물**: 핵심 발견, 문제점의 로그 증거 → template 섹션 2·3.
+ 
++> **관측 한계 명시 (★, `experiment-context.md` §11 연동)**: 뷰어가 렌더링하는 신호 —
++> **표준 경로**(io/minimax): reasoning + thinking(`=== THINKING ===` 정규식, Ollama 전용) + 도구 호출·재시도;
++> **LangGraph 경로**(react): ReAct step + thinking(EXP-064 캡처 on 시) + teampreview 섹션(order·my_plan·critic) + 노드 추정 라벨.
++> **뷰어가 놓치는 신호**(raw JSONL에서 직접 확인 필요): system_prompt(현재 빈 값), plan 흐름(plan_status/my_plan, 별도 export 미구현), 가비지 JSON final action, 노드 확정 분리(node 필드 main 미머지 → 라벨의 `?` = 추정값).
++> 이 한계는 `experiment-context.md` §11.2 격차 표와 동기화된다 — 뷰어 회수가 진행되면 본 절도 갱신.
++>
++> **thinking·teampreview·critic·노드 신호 읽는 법**:
++> - **teampreview 섹션**(배틀 뷰어 상단) — lead order + `my_plan`(장기 승리 경로) + `opp_win_condition` + critic verdict(모순 지적·revised 적용 여부). EXP-060/059 분석의 1차 증거.
++> - **step thinking 블록**(주황색) — 가상 추론(속도/상성/damage range/OHKO 가정/"if I stay in"). EXP-064 입증: "왜 이 move를 골랐는지"의 1차 증거. thinking이 비어 있으면 백엔드 think=off(§11.6 후속 플래그).
++> - **노드 라벨**(`[tool_agent]`/`[strategy_synthesis?]`/`[plan_reconcile?]`) — 도구 탐색 vs 최종 전략 합성 vs plan 갱신 구분. `?` 부착 = 휴리스틱 추정값 → raw `langgraph_llm_log.jsonl` 해당 턴 레코드와 교차 확인.
++
+ ### Step 4. 비교 분석
+ - **입력**: 본 EXP 데이터 + 이전 EXP 데이터.
+ - **수행**: 비교 대상 EXP(Step 1 식별)의 동일 메트릭을 추출하여 표로 병렬 비교. 변화(⬆⬇)와 이슈 추적(해결/완화/미해결) 정리.
+@@ -230,7 +241,7 @@ uv run python tools/battle_viewer.py .temp/experiments/baselines/io-glm51
+ uv run python tools/battle_viewer.py .temp/experiments/baselines/io-glm51 --battle battle-gen9ou-663 --open
+ ```
+ 
+-> **트러블슈팅**: `uv` 가 PATH에 없으면 `.venv/bin/python tools/battle_viewer.py ...` 또는 `python3 tools/battle_viewer.py ...` 사용.
++> **트러블슈팅**: `uv` 가 PATH에 없으면 `.venv/bin/python tools/battle_viewer.py ...` 또는 `python3 tools/battle_viewer.py ...` 사용. LangGraph(react) 경로에서 뷰어가 비어 보이면 `langgraph_llm_log.jsonl`·`preview_llm_log.jsonl` 존재 여부와 `experiment-context.md` §11.4 체크리스트(로깅→파서→렌더링 3단계) 통과 여부를 확인 — "신호가 로깅됐는데 viewer가 못 읽는 것"인지 구분이 관측 계약의 핵심.
+ 
+ ### 4.2 정량 메트릭 추출 (Step 2)
+ 
+diff --git a/pokechamp/agents/llm_logging.py b/pokechamp/agents/llm_logging.py
+index 68d2765..e124842 100644
+--- a/pokechamp/agents/llm_logging.py
++++ b/pokechamp/agents/llm_logging.py
+@@ -159,6 +159,7 @@ class LLMLoggingCallback(BaseCallbackHandler):
+         # Extract LLM response
+         llm_response = ""
+         tool_calls_log = []
++        thinking_trace = ""  # EXP-064 / problem-01: observable thinking trace
+ 
+         if response.generations:
+             for gen_list in response.generations:
+@@ -166,6 +167,15 @@ class LLMLoggingCallback(BaseCallbackHandler):
+                     msg = gen.message
+                     llm_response += msg.content or ""
+ 
++                    # EXP-064 / problem-01: capture the thinking trace surfaced on
++                    # the AIMessage (response_metadata) when think=True. Empty when
++                    # off — pure observability.
++                    if (
++                        getattr(msg, "response_metadata", None)
++                        and msg.response_metadata.get("thinking")
++                    ):
++                        thinking_trace += msg.response_metadata["thinking"]
++
+                     # Capture tool calls from the response
+                     if isinstance(msg, AIMessage) and msg.tool_calls:
+                         for tc in msg.tool_calls:
+@@ -209,6 +219,9 @@ class LLMLoggingCallback(BaseCallbackHandler):
+             "llm_response": llm_response,
+             "tool_calls": tool_calls_log if tool_calls_log else None,
+             "token_usage": token_usage if token_usage else None,
++            # EXP-064 / problem-01: the model's thinking trace (when think=True),
++            # so reasoning is observable for analysis. None when thinking is off.
++            "thinking": thinking_trace if thinking_trace else None,
+             "messages_full": messages_log,  # Complete message history for debugging
+         }
+ 
+diff --git a/pokechamp/agents/react_agent.py b/pokechamp/agents/react_agent.py
+index f3916eb..98f12f9 100644
+--- a/pokechamp/agents/react_agent.py
++++ b/pokechamp/agents/react_agent.py
+@@ -39,7 +39,7 @@ REACT_SYSTEM_PROMPT = """You are a competitive Pokémon battle AI. Your job is t
+ ## Available Tools
+ 
+ You have access to battle analysis tools that provide quantitative data:
+-- `calculate_damage(move_name, target_species?)`: Estimate damage for a move. Only use with DAMAGING moves (physical/special), not status moves. Damage accounts for dynamic move types (Tera Blast, Weather Ball, Ivy Cudgel, etc.) via the Showdown engine when enabled.
++- `calculate_damage(move_name, target_species?, source_species?)`: Estimate damage for a move. Only use with DAMAGING moves (physical/special), not status moves. Damage accounts for dynamic move types (Tera Blast, Weather Ball, Ivy Cudgel, etc.) via the Showdown engine when enabled. Pass `source_species` to estimate a SWITCH-IN (bench) Pokemon's damage — see "When to Switch" before acting on it.
+ - `check_type_effectiveness(attacking_type, defender_species?)`: Check type matchups (e.g. "water" vs "rock" → 2x).
+ - `analyze_matchup()`: Compare your active Pokemon vs opponent — speed, type advantages, best move.
+ - `get_team_analysis(side)`: Analyze team weaknesses/resistances. Use side="player" or "opponent".
+@@ -52,15 +52,25 @@ You have access to battle analysis tools that provide quantitative data:
+ ## Decision Process
+ 
+ 1. Read the battle state carefully — note your available moves and switches
+-2. Use `calculate_damage` on your OWN available moves (only those listed in the prompt)
++2. Use `calculate_damage` on your available moves (active, and bench candidates when weighing a switch)
+ 3. Optionally check type effectiveness or matchup for key moves
+ 4. Compare damage results and choose the best action
+ 5. Output your final JSON decision
++5b. If considering a switch (not a pivot move), weigh the switch cost (lost turn + entry-hazard damage) against the gain — use `source_species` to get the bench Pokemon's damage, then decide if the gain clears the cost bar (see "When to Switch").
++
++## When to Switch
++
++**Switching costs a full turn**: the opponent gets a free move, and your incoming Pokemon takes entry-hazard damage (Stealth Rock / Spikes / Toxic Spikes) on entry. Switch ONLY when one holds:
++1. Your active will be **KO'd next turn** and cannot KO the opponent first.
++2. Your active is **fully walled** (all its moves 0x or heavily resisted, no progress possible).
++3. The opponent is **boosting / setting up** and threatens a sweep you cannot stop with the active.
++
++Do NOT switch merely because a bench Pokemon's raw damage on one move is higher — the tempo loss + hazard damage usually outweighs a single-move damage edge. Prefer a **pivot move** (U-turn / Volt Switch / Flip Turn) when you want to switch without losing tempo. To compare a switch-in candidate's damage against the opponent, call `calculate_damage(move_name, source_species=<bench pokemon>)` — its result carries a `switch_cost_note` reminding you of the cost.
+ 
+ ## CRITICAL Rules
+ 
+ - You may call at most **{max_tools} tools** per turn. Plan your tool usage efficiently.
+-- **Only calculate damage for moves your Pokemon actually has** (listed in the prompt). Do NOT request damage for moves not in your moveset.
++- **Only calculate damage for moves a Pokemon actually has** — listed in the prompt for the active Pokemon, and in each bench Pokemon's "Moves:" list. To estimate a SWITCH-IN candidate's move damage, pass `source_species=<that bench pokemon>` (then heed the `switch_cost_note`). Do NOT request damage for moves not in any listed moveset.
+ - Do NOT call `calculate_damage` for status moves like Protect, Recover, Toxic, etc.
+ - If a tool returns an error, do NOT retry the same call — move on to a different tool or make your decision.
+ - When you have enough data, stop calling tools and output your JSON decision.
+@@ -102,8 +112,7 @@ def _format_memory_brief(state: BattleAgentState) -> str:
+     if role_balance:
+         items = sorted(role_balance.items(), key=lambda kv: -kv[1])
+         parts.append(
+-            "Opponent team roles: "
+-            + ", ".join(f"{cat} x{n}" for cat, n in items)
++            "Opponent team roles: " + ", ".join(f"{cat} x{n}" for cat, n in items)
+         )
+ 
+     revealed = state.get("opp_revealed") or {}
+@@ -142,10 +151,7 @@ def _format_memory_brief(state: BattleAgentState) -> str:
+ 
+     if not parts:
+         return ""
+-    return (
+-        "\n\n## Battle Memory (accumulated across turns)\n"
+-        + "\n".join(parts)
+-    )
++    return "\n\n## Battle Memory (accumulated across turns)\n" + "\n".join(parts)
+ 
+ 
+ # ---------------------------------------------------------------------------
+@@ -246,9 +252,17 @@ def detect_plan_reconcile_signals(state: BattleAgentState) -> list:
+     # (Leftovers/Life Orb) are excluded: they were the EXP-065 smoke
+     # over-trigger and the judge always kept them anyway.
+     _LINE_ITEMS = (
+-        "choice", "booster", "sash", "heavy-duty", "air balloon",
+-        "weakness policy", "light clay", "rocky helmet", "protective pads",
+-        "binding band", "throat spray",
++        "choice",
++        "booster",
++        "sash",
++        "heavy-duty",
++        "air balloon",
++        "weakness policy",
++        "light clay",
++        "rocky helmet",
++        "protective pads",
++        "binding band",
++        "throat spray",
+     )
+     for info in opp_rev.values():
+         item = (info.get("item") or "").lower()
+@@ -258,9 +272,21 @@ def detect_plan_reconcile_signals(state: BattleAgentState) -> list:
+ 
+     # opponent revealed a setup / sweeper move — the plan's clock may have moved
+     _SETUP_MOVES = (
+-        "swordsdance", "dragondance", "nastyplot", "quiverdance", "calmmind",
+-        "shellsmash", "bellydrum", "growth", "agility", "bulkup", "workup",
+-        "honeclaws", "tailglow", "shiftgear", "filletaway",
++        "swordsdance",
++        "dragondance",
++        "nastyplot",
++        "quiverdance",
++        "calmmind",
++        "shellsmash",
++        "bellydrum",
++        "growth",
++        "agility",
++        "bulkup",
++        "workup",
++        "honeclaws",
++        "tailglow",
++        "shiftgear",
++        "filletaway",
+     )
+     for info in opp_rev.values():
+         moves = [m.lower().replace(" ", "") for m in (info.get("moves") or [])]
+@@ -567,9 +593,8 @@ def _make_strategy_synthesis(max_tool_calls: int):
+                 f"{state.get('plan_revision_reason', '')}"
+             )
+         if tool_results:
+-            user_content += (
+-                "\n\n## Tool Results:\n"
+-                + "\n".join(f"- {r}" for r in tool_results)
++            user_content += "\n\n## Tool Results:\n" + "\n".join(
++                f"- {r}" for r in tool_results
+             )
+         if last_ai_reasoning:
+             user_content += f"\n\n## Tool-Agent Reasoning:\n{last_ai_reasoning}"
+@@ -639,7 +664,7 @@ def tool_execution(
+                 # Check if this tool_call has a matching ToolMessage
+                 has_response = any(
+                     isinstance(m, ToolMessage) and m.tool_call_id == tc_id
+-                    for m in msgs[i + 1:]
++                    for m in msgs[i + 1 :]
+                 )
+                 if has_response:
+                     sig = (tc["name"], json.dumps(tc["args"], sort_keys=True))
+diff --git a/pokechamp/battle_state_mapper.py b/pokechamp/battle_state_mapper.py
+index 3de81b5..679439a 100644
+--- a/pokechamp/battle_state_mapper.py
++++ b/pokechamp/battle_state_mapper.py
+@@ -274,7 +274,10 @@ def _pack_pokemon(pokemon: Any) -> str:
+         evs = getattr(pokemon, "evs", None)
+         if isinstance(evs, dict):
+             parts.append(
+-                ",".join(str(evs.get(k, 0)) for k in ("hp", "atk", "def", "spa", "spd", "spe"))
++                ",".join(
++                    str(evs.get(k, 0))
++                    for k in ("hp", "atk", "def", "spa", "spd", "spe")
++                )
+             )
+         else:
+             parts.append("0,0,0,0,0,0")
+@@ -294,7 +297,10 @@ def _pack_pokemon(pokemon: Any) -> str:
+         ivs = getattr(pokemon, "ivs", None)
+         if isinstance(ivs, dict):
+             parts.append(
+-                ",".join(str(ivs.get(k, 31)) for k in ("hp", "atk", "def", "spa", "spd", "spe"))
++                ",".join(
++                    str(ivs.get(k, 31))
++                    for k in ("hp", "atk", "def", "spa", "spd", "spe")
++                )
+             )
+         else:
+             parts.append("31,31,31,31,31,31")
+@@ -377,26 +383,42 @@ def _determine_sides(
+     """
+     player_role = getattr(battle, "player_role", "p1")
+ 
+-    # Determine which side the user belongs to
+-    user_species = _normalize_id(getattr(user, "species", ""))
++    # Determine the user's side by OBJECT IDENTITY, not species+active.
++    # A bench/switch-in Pokemon is NOT active (active=False), so the old
++    # active-only species match misclassified a bench attacker as an
++    # opponent (falling through to the opponent_team search). The user
++    # object passed from the tools always comes from ctx.battle.team /
++    # active_pokemon, so identity membership is authoritative and works
++    # for both active and bench attackers (EXP-071).
+     user_side = player_role  # default: user is on player's side
+-
+-    # Check if user is in the player's team
+     player_team = getattr(battle, "team", {})
+-    if isinstance(player_team, dict):
+-        for _key, mon in player_team.items():
+-            if getattr(mon, "active", False):
+-                if _normalize_id(getattr(mon, "species", "")) == user_species:
+-                    user_side = player_role
+-                    break
++
++    def _team_has_identity(team: Any, obj: Any) -> bool:
++        if isinstance(team, dict):
++            return any(mon is obj for mon in team.values())
++        return False
++
++    def _team_has_species(team: Any, species: str) -> bool:
++        if isinstance(team, dict):
++            return any(
++                _normalize_id(getattr(mon, "species", "")) == species
++                for mon in team.values()
++            )
++        return False
++
++    if user is not None:
++        if _team_has_identity(player_team, user):
++            user_side = player_role
+         else:
+-            # Not found in player team — check opponent team
++            # Not a player-team object by identity (e.g. an opponent mon
++            # passed as the user to estimate incoming damage). Fall back to
++            # a species match across both teams to place it correctly.
++            user_species = _normalize_id(getattr(user, "species", ""))
+             opp_team = getattr(battle, "opponent_team", {})
+-            if isinstance(opp_team, dict):
+-                for _key, mon in opp_team.items():
+-                    if _normalize_id(getattr(mon, "species", "")) == user_species:
+-                        user_side = "p2" if player_role == "p1" else "p1"
+-                        break
++            if _team_has_species(opp_team, user_species) and not _team_has_species(
++                player_team, user_species
++            ):
++                user_side = "p2" if player_role == "p1" else "p1"
+ 
+     target_side = "p2" if user_side == "p1" else "p1"
+ 
+diff --git a/pokechamp/battle_tools.py b/pokechamp/battle_tools.py
+index 06f0fa5..1767981 100644
+--- a/pokechamp/battle_tools.py
++++ b/pokechamp/battle_tools.py
+@@ -151,15 +151,18 @@ def _get_type_multiplier(
+     return 1.0
+ 
+ 
+-def _find_move(move_name: str, ctx: BattleContext) -> Move:
++def _find_move(
++    move_name: str, ctx: BattleContext, mon: Optional[Pokemon] = None
++) -> Move:
+     """Find or create a Move object from a name string.
+ 
+     Normalises the name via ``to_id_str`` and first tries to match
+-    against the active Pokemon's known moves (which carry PP, boosts,
+-    and other runtime state).  Falls back to creating a fresh Move.
++    against the given Pokemon's known moves (defaults to the active
++    Pokemon; carries PP, boosts, and other runtime state). Falls back
++    to creating a fresh Move.
+     """
+     move_id = to_id_str(move_name)
+-    mon = ctx.active_pokemon
++    mon = mon or ctx.active_pokemon
+     if mon:
+         for m in mon.moves.values():
+             if str(m.id) == move_id:
+@@ -182,7 +185,10 @@ def _find_opponent_pokemon(
+     species_id = to_id_str(species)
+ 
+     # Check current opponent first
+-    if ctx.opponent_pokemon and to_id_str(str(ctx.opponent_pokemon.species)) == species_id:
++    if (
++        ctx.opponent_pokemon
++        and to_id_str(str(ctx.opponent_pokemon.species)) == species_id
++    ):
+         return ctx.opponent_pokemon
+ 
+     # Search opponent team
+@@ -195,6 +201,35 @@ def _find_opponent_pokemon(
+     return ctx.opponent_pokemon
+ 
+ 
++def _find_player_pokemon(
++    species: Optional[str], ctx: BattleContext
++) -> Optional[Pokemon]:
++    """Find a player's **switch-in (bench)** Pokemon by species name.
++
++    Unlike ``_find_opponent_pokemon``, this matches only bench members —
++    Pokemon that are NOT currently active and NOT fainted (the official
++    ``available_switches`` definition, battle.py:140). The active Pokemon
++    is explicitly excluded so a ``source_species`` query returns the bench
++    member, not the active one (which the tools already default to).
++
++    Returns ``None`` when *species* is falsy or no matching switchable
++    bench member exists — callers then fall back to ``ctx.active_pokemon``.
++    """
++    if not species or not ctx.battle:
++        return None
++
++    species_id = to_id_str(species)
++    for mon in ctx.battle.team.values():
++        # Bench only: switchable = not active AND not fainted.
++        if getattr(mon, "active", False):
++            continue
++        if getattr(mon, "fainted", False):
++            continue
++        if to_id_str(str(mon.species)) == species_id:
++            return mon
++    return None
++
++
+ def _pokemon_to_dict(pokemon: Pokemon) -> dict:
+     """Serialise key Pokemon fields for tool output."""
+     return {
+@@ -301,9 +336,11 @@ def _resolve_move_outcome_via_oracle(
+             outcome = {
+                 "type": rtype,
+                 "base_power": resolved.get("base_power"),
+-                "damage_pct_median": damage.get("median_pct")
+-                if damage.get("median_pct") is not None
+-                else damage.get("max_pct"),
++                "damage_pct_median": (
++                    damage.get("median_pct")
++                    if damage.get("median_pct") is not None
++                    else damage.get("max_pct")
++                ),
+                 "damage_pct_min": damage.get("min_pct"),
+                 "damage_pct_max": damage.get("max_pct"),
+                 "ko": {
+@@ -328,6 +365,7 @@ def _resolve_move_outcome_via_oracle(
+ def calculate_damage(
+     move_name: str,
+     target_species: Optional[str] = None,
++    source_species: Optional[str] = None,
+ ) -> str:
+     """Calculate estimated damage for a move against the opponent.
+ 
+@@ -341,20 +379,28 @@ def calculate_damage(
+         target_species: Opponent species name. Defaults to current
+             opponent active Pokemon.  When specified, the tool will
+             look up the matching opponent team member.
++        source_species: Attacker species — a SWITCH-IN (bench) Pokemon
++            you are considering. Defaults to your current active
++            Pokemon. Pass a bench Pokemon's species to estimate how
++            much damage it would do if you switched it in. The result
++            carries a switch-cost reminder — switching costs a full turn
++            (free move for the opponent + entry-hazard damage), so weigh
++            the cost before choosing to switch just for a damage edge.
+ 
+     Returns:
+         JSON string with min/max HP loss, turns to KO, and details.
+     """
+     ctx = get_battle_context()
+-    mon = ctx.active_pokemon
++    mon = _find_player_pokemon(source_species, ctx) or ctx.active_pokemon
+     mon_opp = _find_opponent_pokemon(target_species, ctx)
++    is_bench_source = bool(source_species) and mon is not ctx.active_pokemon
+ 
+     if mon is None or mon_opp is None:
+         return json.dumps({"error": "No active Pokemon in context"})
+ 
+-    # Find the move
++    # Find the move (from the actual attacker's moveset for PP/state)
+     try:
+-        move = _find_move(move_name, ctx)
++        move = _find_move(move_name, ctx, mon=mon)
+     except Exception:
+         return json.dumps({"error": f"Move '{move_name}' not found"})
+ 
+@@ -373,12 +419,14 @@ def calculate_damage(
+     # damage numbers and would return absurd turns_to_ko values.
+     move_cat = str(move.category).upper() if move.category else ""
+     if "STATUS" in move_cat or move.base_power == 0:
+-        return json.dumps({
+-            "error": (
+-                f"'{move_name}' is a status move (category: {move_cat}), "
+-                "not a damaging move. Use get_move_details for status move info."
+-            ),
+-        })
++        return json.dumps(
++            {
++                "error": (
++                    f"'{move_name}' is a status move (category: {move_cat}), "
++                    "not a damaging move. Use get_move_details for status move info."
++                ),
++            }
++        )
+ 
+     try:
+         # Use LocalSim for damage calculation via calculate_remaining_hp
+@@ -427,6 +475,19 @@ def calculate_damage(
+             "turns_to_ko": turns,
+             "estimated_remaining_hp": round(remaining_hp, 3) if remaining_hp else None,
+         }
++        # Source attribution + switch-cost guard (EXP-071): when the attacker
++        # is a bench/switch-in candidate, flag both the source (for observation)
++        # and the switch cost so the agent weighs the tempo/hazard loss, not
++        # just the raw damage edge — preventing reckless hard-switching.
++        if is_bench_source:
++            result["attacker_source"] = f"bench:{mon.species}"
++            result["switch_cost_note"] = (
++                f"Switching to {mon.species} costs a full turn: the opponent "
++                "gets a free move and the incoming Pokemon takes entry-hazard "
++                "damage (Stealth Rock/Spikes) on entry. Only switch if your "
++                "active is KO'd next turn / fully walled / the opponent is "
++                "setting up — not just because this damage is higher."
++            )
+         # N-roll damage range (난수 분산 반영). median 단일 값에 min/max 부가.
+         if outcome:
+             dmin = outcome.get("damage_pct_min")
+@@ -508,7 +569,7 @@ def analyze_matchup(
+         JSON with speed comparison, best move, and matchup score.
+     """
+     ctx = get_battle_context()
+-    mon = ctx.active_pokemon
++    mon = _find_player_pokemon(attacker_species, ctx) or ctx.active_pokemon
+     mon_opp = ctx.opponent_pokemon
+ 
+     if mon is None or mon_opp is None:
+@@ -608,9 +669,24 @@ def get_team_analysis(side: str = "player") -> str:
+     all_resistances: dict[str, list[str]] = {}
+ 
+     ALL_TYPES = [
+-        "NORMAL", "FIRE", "WATER", "ELECTRIC", "GRASS", "ICE",
+-        "FIGHTING", "POISON", "GROUND", "FLYING", "PSYCHIC", "BUG",
+-        "ROCK", "GHOST", "DRAGON", "DARK", "STEEL", "FAIRY",
++        "NORMAL",
++        "FIRE",
++        "WATER",
++        "ELECTRIC",
++        "GRASS",
++        "ICE",
++        "FIGHTING",
++        "POISON",
++        "GROUND",
++        "FLYING",
++        "PSYCHIC",
++        "BUG",
++        "ROCK",
++        "GHOST",
++        "DRAGON",
++        "DARK",
++        "STEEL",
++        "FAIRY",
+     ]
+ 
+     for pokemon in team.values():
+@@ -642,12 +718,8 @@ def get_team_analysis(side: str = "player") -> str:
+         "alive": alive_count,
+         "fainted": fainted_count,
+         "members": members,
+-        "shared_weaknesses": {
+-            k: v for k, v in all_weaknesses.items() if len(v) >= 2
+-        },
+-        "shared_resistances": {
+-            k: v for k, v in all_resistances.items() if len(v) >= 2
+-        },
++        "shared_weaknesses": {k: v for k, v in all_weaknesses.items() if len(v) >= 2},
++        "shared_resistances": {k: v for k, v in all_resistances.items() if len(v) >= 2},
+     }
+     return json.dumps(result, ensure_ascii=False)
+ 
+@@ -676,9 +748,7 @@ def predict_opponent_moves(species: Optional[str] = None) -> str:
+     try:
+         # Get confirmed + predicted moves via LocalSim
+         if ctx.sim:
+-            moves = ctx.sim.get_opponent_current_moves(
+-                mon=target, return_separate=True
+-            )
++            moves = ctx.sim.get_opponent_current_moves(mon=target, return_separate=True)
+             if isinstance(moves, tuple) and len(moves) == 2:
+                 confirmed, predicted = moves
+             else:
+@@ -732,18 +802,14 @@ def simulate_turn(player_move: str, estimated_opponent_move: str) -> str:
+         # yardstick (player and opponent). Each move's power is reflected via
+         # the hp_lost correction below (not overridden on the move — EXP-035
+         # double-correction guard). Falls back to the base move on any failure.
+-        player_outcome = _resolve_move_outcome_via_oracle(
+-            ctx, player_m, mon, mon_opp
+-        )
++        player_outcome = _resolve_move_outcome_via_oracle(ctx, player_m, mon, mon_opp)
+         player_resolved_type = player_outcome["type"] if player_outcome else None
+         if player_resolved_type:
+             player_m = _clone_move_with_type(player_m, player_resolved_type)
+ 
+         # Opponent's estimated move — attacker is the opponent active, target
+         # is the player active (argument order drives payload actor mapping).
+-        opp_outcome = _resolve_move_outcome_via_oracle(
+-            ctx, opp_m, mon_opp, mon
+-        )
++        opp_outcome = _resolve_move_outcome_via_oracle(ctx, opp_m, mon_opp, mon)
+         opp_resolved_type = opp_outcome["type"] if opp_outcome else None
+         if opp_resolved_type:
+             opp_m = _clone_move_with_type(opp_m, opp_resolved_type)
+@@ -802,7 +868,7 @@ def simulate_turn(player_move: str, estimated_opponent_move: str) -> str:
+ 
+ 
+ @tool(parse_docstring=True)
+-def get_move_details(move_name: str) -> str:
++def get_move_details(move_name: str, source_species: Optional[str] = None) -> str:
+     """Get detailed information about a move including dynamic properties.
+ 
+     Resolves the move's type, base power, and priority based on current
+@@ -810,15 +876,20 @@ def get_move_details(move_name: str) -> str:
+ 
+     Args:
+         move_name: The move name to look up (e.g. "thunderbolt").
++        source_species: Attacker species — a SWITCH-IN (bench) Pokemon you
++            are considering. Defaults to your current active Pokemon. Dynamic
++            type/power/priority resolve against this Pokemon's context. Bench
++            Pokemon are treated as NOT terastallized (tera is only active for
++            the live active Pokemon).
+ 
+     Returns:
+         JSON with move stats, type, dynamic properties, and effect.
+     """
+     ctx = get_battle_context()
+-    mon = ctx.active_pokemon
++    mon = _find_player_pokemon(source_species, ctx) or ctx.active_pokemon
+ 
+     try:
+-        move = _find_move(move_name, ctx)
++        move = _find_move(move_name, ctx, mon=mon)
+     except Exception:
+         return json.dumps({"error": f"Move '{move_name}' not found"})
+ 
+@@ -836,11 +907,21 @@ def get_move_details(move_name: str) -> str:
+     # Dynamic type resolution
+     if mon is not None:
+         try:
++            # Bench (switch-in) Pokemon are NOT terastallized — guard the
++            # tera type so a stale ``_terastallized_type`` (left on a mon
++            # that previously tera'd then switched out) doesn't mis-resolve
++            # Tera Blast for a bench candidate. Only the live active mon
++            # can be terastallized this turn.
++            tera_type = (
++                getattr(mon, "_terastallized_type", None)
++                if getattr(mon, "terastallized", False)
++                else None
++            )
+             dyn_type = resolve_dynamic_type(
+                 move.id,
+                 weather=ctx.weather,
+                 user=mon,
+-                tera_type=getattr(mon, "_terastallized_type", None),
++                tera_type=tera_type,
+                 user_species=mon.species,
+             )
+             if dyn_type:
+@@ -1012,16 +1093,19 @@ def get_strategy_insight(species: str, aspect: str = "overview") -> str:
+         strategies = get_cached_smogon_strategies()
+         entry = strategies.get(key)
+         if not entry:
+-            return json.dumps({
+-                "species": species,
+-                "no_data": True,
+-                "note": (
+-                    f"No Smogon strategy data for '{species}' — this Pokemon has no Smogon "
+-                    "C&C analysis (비경쟁/하위 티어/사전진화/폼으로 공식 전략 가이드가 없음). "
+-                    "This is a data limitation, not a tool error. Use calculate_damage or "
+-                    "check_type_effectiveness instead."
+-                ),
+-            }, ensure_ascii=False)
++            return json.dumps(
++                {
++                    "species": species,
++                    "no_data": True,
++                    "note": (
++                        f"No Smogon strategy data for '{species}' — this Pokemon has no Smogon "
++                        "C&C analysis (비경쟁/하위 티어/사전진화/폼으로 공식 전략 가이드가 없음). "
++                        "This is a data limitation, not a tool error. Use calculate_damage or "
++                        "check_type_effectiveness instead."
++                    ),
++                },
++                ensure_ascii=False,
++            )
+ 
+         result = {
+             "species": entry.get("display_name", species),
+diff --git a/pokechamp/langchain_backend.py b/pokechamp/langchain_backend.py
+index 6adb43f..d580d49 100644
+--- a/pokechamp/langchain_backend.py
++++ b/pokechamp/langchain_backend.py
+@@ -207,6 +207,12 @@ class OllamaChatModel(BaseChatModel):
+         if hasattr(response, "message"):
+             if hasattr(response.message, "content"):
+                 content = response.message.content or ""
++            # EXP-064 / problem-01: capture the thinking trace surfaced by
++            # OllamaChatModel when think=True, so reasoning is observable.
++            # Empty when think=False — pure observability, no behaviour change.
++            thinking = ""
++            if hasattr(response.message, "thinking"):
++                thinking = response.message.thinking or ""
+             # Extract tool calls if present
+             if hasattr(response.message, "tool_calls") and response.message.tool_calls:
+                 for tc in response.message.tool_calls:
+@@ -251,6 +257,10 @@ class OllamaChatModel(BaseChatModel):
+             content=content,
+             tool_calls=tool_calls,
+             usage_metadata=usage_metadata if usage_metadata else None,
++            # EXP-064 / problem-01: surface the thinking trace on the message so
++            # LLMLoggingCallback can log it. Empty dict (not None) when thinking
++            # is off — langchain_core requires response_metadata to be a dict.
++            response_metadata={"thinking": thinking} if thinking else {},
+         )
+ 
+         return ChatResult(generations=[ChatGeneration(message=ai_message)])
+@@ -315,7 +325,7 @@ class LangChainBackend:
+ 
+         if _is_ollama_spec(model_spec):
+             # Extract model name after "ollama:" prefix
+-            model_name = model_spec[len("ollama:"):]
++            model_name = model_spec[len("ollama:") :]
+             self.chat_model = OllamaChatModel(
+                 model=model_name,
+                 temperature=temperature,
+@@ -369,7 +379,8 @@ class LangChainBackend:
+                 "LangChainBackend.get_LLM_action ignores model=%r and always "
+                 "uses this backend's own chat_model; pass a SEPARATE "
+                 "LangChainBackend instance for a different model "
+-                "(EXP-059 no-op trap).", model,
++                "(EXP-059 no-op trap).",
++                model,
+             )
+             self._model_arg_warned = True
+         if stop is None:
+diff --git a/pokechamp/prompts.py b/pokechamp/prompts.py
+index 6f40749..4a250bd 100644
+--- a/pokechamp/prompts.py
++++ b/pokechamp/prompts.py
+@@ -934,8 +934,109 @@ def get_micro_strat(sim: LocalSim, battle: Battle) -> str:
+     return micro_prompt
+ 
+ 
++_STATUS_STRATEGIC_LABEL: Dict[str, str] = {
++    # --- Setup counters: force out / lock / remove boosts ---
++    "roar": "PHAZE — forces opponent to switch (breaks a setup sweeper)",
++    "whirlwind": "PHAZE — forces opponent to switch (breaks a setup sweeper)",
++    "circlethrow": "PHAZE — forces opponent to switch (breaks a setup sweeper)",
++    "dragontail": "PHAZE — forces opponent to switch (breaks a setup sweeper)",
++    "haze": "HAZE — removes ALL stat boosts both sides (hard counter to setup)",
++    "clearsmog": "CLEAR SMOG — removes opponent's stat boosts (counters setup)",
++    "encore": "ENCORE — locks opponent into their last move 3 turns (punishes setup)",
++    "taunt": "TAUNT — opponent cannot use status moves 3 turns (blocks setup/recovery)",
++    # --- Status infliction ---
++    "willowisp": "BURN — halves opponent's physical damage (counters physical sweepers)",
++    "scorchingsands": "BURN chance — may halve opponent's physical damage",
++    "toxic": "BAD POISON — escalating chip damage each turn (stall vs walls/tanks)",
++    "toxicspikes": "POISON SPIKES — poisons incoming grounded foes (chip)",
++    "thunderwave": "PARALYSIS — halves foe speed + ~25% skip chance (speed control)",
++    "nuzzle": "PARALYSIS — paralyzes foe + tiny damage (speed control)",
++    "stunspore": "PARALYSIS — paralyzes foe (speed control)",
++    "glare": "PARALYSIS — paralyzes foe (speed control)",
++    "spore": "SLEEP — foe skips turns (100% acc; strong disruption)",
++    "sleeppowder": "SLEEP — foe skips turns (disruption)",
++    "hypnosis": "SLEEP — foe skips turns (disruption)",
++    "yawn": "SLEEP — foe falls asleep next turn (forces a switch)",
++    # --- Self setup (win-condition enabler) ---
++    "swordsdance": "SETUP — +2 Attack (sweep setup)",
++    "dragondance": "SETUP — +1 Atk/+1 Spe (sweep setup)",
++    "calmmind": "SETUP — +1 SpA/+1 SpD (special sweep/tank setup)",
++    "nastyplot": "SETUP — +2 SpA (special sweep setup)",
++    "bulkup": "SETUP — +1 Atk/+1 Def (physical sweep/tank setup)",
++    "quiverdance": "SETUP — +1 SpA/+1 SpD/+1 Spe (special sweep setup)",
++    "shellsmash": "SETUP — +2 Atk/SpA/Spe, −1 Def/SpD (high-risk sweep setup)",
++    "growth": "SETUP — +Atk/SpA (+2 in sun)",
++    "stockpile": "SETUP — +Def/+SpD (tank setup)",
++    "irondefense": "SETUP — +2 Def (wall setup)",
++    "amnesia": "SETUP — +2 SpD (special wall setup)",
++    "storedpower": "ATTACK — power scales with YOUR stat boosts (sweep finisher)",
++    # --- Entry hazards / hazard control ---
++    "stealthrock": "HAZARD — sets Stealth Rock (chip on every switch-in)",
++    "spikes": "HAZARD — sets Spikes (chip on grounded switch-ins)",
++    "stickyweb": "HAZARD — sets Sticky Web (lowers foe Speed on switch-in)",
++    "rapidspin": "HAZARD CLEAR — removes entry hazards + +1 Spe",
++    "defog": "HAZARD CLEAR — removes hazards both sides",
++    # --- Recovery / sustain ---
++    "recover": "RECOVER — restores 50% HP (sustain)",
++    "softboiled": "RECOVER — restores 50% HP (sustain)",
++    "slackoff": "RECOVER — restores 50% HP (sustain)",
++    "roost": "RECOVER — restores 50% HP (sustain; briefly drops Flying typing)",
++    "rest": "RECOVER — full HP + cures status, sleeps 2 turns",
++    "wish": "RECOVER — heals self or next switch-in next turn",
++    "healpulse": "RECOVER — heals target (doubles support)",
++    "healingwish": "SACRIFICE — faints self, full-heals next switch-in",
++    "milkdrink": "RECOVER — restores 50% HP (sustain)",
++    # --- Drain / leech (chip + sustain) ---
++    "drainingkiss": "DRAIN — damages and heals ~75% of damage dealt",
++    "gigadrain": "DRAIN — damages and heals ~50% of damage dealt",
++    "hornleech": "DRAIN — damages and heals ~50% of damage dealt",
++    "leechseed": "LEECH — drains foe HP each turn (stall)",
++    # --- Pivot (preserve momentum / scouting) ---
++    "uturn": "PIVOT — attacks then switches (preserves momentum)",
++    "voltswitch": "PIVOT — attacks then switches (preserves momentum)",
++    "flipturn": "PIVOT — attacks then switches (preserves momentum)",
++    "partingsot": "PIVOT — lowers foe Atk then switches",
++    "chillyreception": "PIVOT — sets Snow then switches",
++    "shedtail": "PIVOT — creates Substitute then switches",
++    "teleport": "PIVOT — slow switch (brings in a teammate safely)",
++    # --- Disruption / item / protect ---
++    "knockoff": "ITEM REMOVAL — removes foe's item (−damage/utility)",
++    "trick": "ITEM SWAP — trades items (can cripple a choiced/setup foe)",
++    "substitute": "DECOY — blocks status/one hit (stall/scout)",
++    "protect": "PROTECT — blocks all hits one turn (scout/stall/Stall damage)",
++    "detect": "PROTECT — blocks all hits one turn (scout/stall)",
++    "kingsshield": "PROTECT — blocks hits, lowers foe Atk on contact",
++    "burningbulwark": "PROTECT — blocks hits + burns contact attackers",
++    "banefulbunker": "PROTECT — blocks hits + poisons contact attackers",
++    "spikyshield": "PROTECT — blocks hits + damages contact attackers",
++    # --- Stat-lowering on opponent ---
++    "mysticalfire": "STAT DROP — lowers foe SpA (softens special threat)",
++    "snarl": "STAT DROP — lowers foe SpA",
++    "featherdance": "STAT DROP — −2 foe Atk",
++    "growl": "STAT DROP — −1 foe Atk",
++    "intimidate": "ABILITY — −1 foe Atk on entry",
++    "faketears": "STAT DROP — −2 foe SpD",
++    "leer": "STAT DROP — −1 foe Def",
++    # --- Other utility ---
++    "tidyup": "SETUP+CLEAR — +1 Atk/Spe, removes hazards",
++    "courtchange": "UTILITY — swaps hazards/screens between sides",
++    "destinybond": "REVENGE — if user faints next turn, foe also faints",
++    "perishsong": "STALL — both active faint in 3 turns (forces switches)",
++    "trickroom": "FIELD — reverses turn order for 5 turns (slow team enabler)",
++}
++
++
++def _labeled_move_choices(battle) -> list:
++    out = []
++    for move in battle.available_moves:
++        mid = str(move.id).lower().replace(" ", "")
++        label = _STATUS_STRATEGIC_LABEL.get(mid)
++        out.append(f"{move.id} [{label}]" if label else move.id)
++    return out
++
++
+ def get_avail_actions(sim: LocalSim, battle: Battle) -> str:
+-    move_choices = [move.id for move in battle.available_moves]
++    move_choices = _labeled_move_choices(battle)
+ 
+     # add gimmick action to available actions
+     # if battle._data.gen == 8:
+@@ -1550,7 +1651,7 @@ def state_translate(
+             move_prompt += f",Dynamic:{dynamic_info}"
+         move_prompt += "\n"
+ 
+-    move_choices = [move.id for move in battle.available_moves]
++    move_choices = _labeled_move_choices(battle)
+     action_prompt = f" Your current Pokemon: {battle.active_pokemon.species}.\nChoose only from the following action choices:\n"
+     action_prompt_move = ""
+     if len(move_choices) > 0:
+@@ -2398,7 +2499,7 @@ def state_translate2(
+             move_prompt += f",Dynamic:{dynamic_info}"
+         move_prompt += "\n"
+ 
+-    move_choices = [move.id for move in battle.available_moves]
++    move_choices = _labeled_move_choices(battle)
+     action_prompt = f" Your current Pokemon: {battle.active_pokemon.species}.\nChoose only from the following action choices:\n"
+     action_prompt_move = ""
+     if len(move_choices) > 0:
+diff --git a/scripts/battles/local_1v1_langchain.py b/scripts/battles/local_1v1_langchain.py
+index e4d7da0..7abecb3 100644
+--- a/scripts/battles/local_1v1_langchain.py
++++ b/scripts/battles/local_1v1_langchain.py
+@@ -90,9 +90,7 @@ parser.add_argument(
+     help="Opponent always uses the standard LLMPlayer; only standard algos allowed.",
+ )
+ parser.add_argument("--opponent_backend", type=str, default="gemini-2.5-pro")
+-parser.add_argument(
+-    "--opponent_name", type=str, default="abyssal", choices=bot_choices
+-)
++parser.add_argument("--opponent_name", type=str, default="abyssal", choices=bot_choices)
+ parser.add_argument("--opponent_device", type=int, default=0)
+ 
+ # Shared arguments
+@@ -294,6 +292,26 @@ def _get_langchain_player(
+         return f"openrouter:{b}"
+ 
+     server_config = None
++    # Port isolation (infra, not an experiment variable): when SHOWDOWN_PORT is
++    # set, connect to a Showdown instance on that port instead of the default
++    # 8000 — used to run an experiment on a second server (e.g. alongside
++    # another running experiment) without contention.
++    _showdown_port = os.environ.get("SHOWDOWN_PORT")
++    if _showdown_port:
++        from poke_env.ps_client.server_configuration import ServerConfiguration
++
++        server_config = ServerConfiguration(
++            f"localhost:{_showdown_port}",
++            "https://play.pokemonshowdown.com/action.php?",
++        )
++        # Opponent path: get_llm_player (online=False) passes
++        # server_configuration=None, so LLMPlayer falls back to
++        # LocalhostServerConfiguration (player.py:119). Patch the module
++        # global so BOTH player (explicit server_config) and opponent
++        # (fallback) land on the isolated port.
++        import poke_env.player.player as _player_mod
++
++        _player_mod.LocalhostServerConfiguration = server_config
+     USERNAME = name
+     PASSWORD = ""
+ 
+@@ -422,7 +440,9 @@ async def main():
+     else:
+         try:
+             player_teamloader = get_metamon_teams(args.battle_format, "competitive")
+-            opponent_teamloader = get_metamon_teams(args.battle_format, "modern_replays")
++            opponent_teamloader = get_metamon_teams(
++                args.battle_format, "modern_replays"
++            )
+         except (ValueError, Exception) as e:
+             print(f"Metamon teams not available: {e}")
+             print("Falling back to static teams...")
+@@ -637,7 +657,9 @@ async def main():
+             "avg_prompt_tokens": round(avg_prompt),
+             "avg_completion_tokens": round(avg_completion),
+             "avg_time_per_battle_seconds": round(avg_elapsed, 1),
+-            "total_time_seconds": round(sum(m["elapsed_seconds"] for m in battle_metrics), 1),
++            "total_time_seconds": round(
++                sum(m["elapsed_seconds"] for m in battle_metrics), 1
++            ),
+         },
+         "battles": battle_metrics,
+         "meta": build_meta(REPO, patch_file),
+diff --git a/tools/battle_viewer.py b/tools/battle_viewer.py
+index 797de3d..7283455 100644
+--- a/tools/battle_viewer.py
++++ b/tools/battle_viewer.py
+@@ -1,13 +1,52 @@
+ #!/usr/bin/env python3
+ """
+-Battle Replay + LLM Log Viewer Generator
++Battle Replay + LLM Log Viewer Generator.
+ 
+ Parses Pokemon battle HTML replays and run.log files from experiments,
+ matches LLM reasoning entries to battle turns, and generates enhanced
+ HTML viewer files with side-by-side replay + LLM reasoning display.
+ 
+ Also supports LangGraph ReAct agent logs (langgraph_llm_log.jsonl +
+-langgraph_tool_log.jsonl), rendering tool-use chains alongside battle state.
++langgraph_tool_log.jsonl + preview_llm_log.jsonl), rendering tool-use chains,
++thinking traces, node labels, and team-preview decisions alongside battle state.
++
++Observability contract (experiment-context.md §11)
++---------------------------------------------------
++This module CONSUMES the log schema below. Logging code (llm_logging.py,
++langchain_player.py) PRODUCES it. The two are a contract — fixing only one
++side silently breaks observation. When an experiment adds a new observation
++signal, complete all three of (1) logging field, (2) parser here, (3) render
++block — *before* smoke.
++
++[Standard path — io/minimax, LLMPlayer]
++  run.log                 : Message content blocks -> reasoning
++                          : === THINKING === regex -> thinking (Ollama)
++  llm_log.jsonl           : system_prompt, user_prompt, llm_response,
++                            tool_calls, token_usage, battle_tag, turn
++
++[LangGraph ReAct path — react/io_langchain/cot_langchain, LangChainPlayer]
++  langgraph_llm_log.jsonl : battle_tag, turn, decision_index, llm_call_in_turn,
++                            system_prompt (currently EMPTY — on_chat_model_start
++                              unimplemented; §11.6 follow-up), user_prompt,
++                            llm_response, tool_calls, token_usage,
++                            thinking (optional — EXP-064 capture when think=True),
++                            node (optional — future; if absent a heuristic label
++                              with '?' is shown)
++  langgraph_tool_log.jsonl: battle_tag, turn, tool, result, is_error
++                            (llm_call_in_turn/decision_index absent — matched by
++                             name; §11.6 follow-up adds join keys)
++  preview_llm_log.jsonl   : battle_tag, status, order, seed.my_plan,
++                            seed.opp_win_condition, response, user_prompt,
++                            critic, preview_backend, preview_think,
++                            critic_enabled (1 record/battle — teampreview runs
++                            outside the graph)
++
++Forward-compatible fields (read if present, fall back if absent):
++  thinking  -> thinking block; empty when think=False
++  node      -> node badge (authoritative); else heuristic from tool_calls/final
++
++Currently NOT consumed (§11.6 follow-ups): plan_status/my_plan flow export,
++garbage-JSON final-action flag, system_prompt restoration (on_chat_model_start).
+ 
+ Usage:
+     python tools/battle_viewer.py .temp/experiments/EXP-011-io-baseline-glm51
+@@ -98,6 +137,8 @@ class ReActStep:
+     token_usage: dict = field(default_factory=dict)
+     timestamp: str = ""
+     duration_ms: float = 0.0
++    thinking: str = ""  # EXP-064 thinking trace (observability contract §11)
++    node_label: str = ""  # node name (forward-compat) or heuristic label
+ 
+ 
+ @dataclass
+@@ -114,6 +155,28 @@ class ReActTurn:
+     decision_label: str = ""  # Human-readable label, e.g. "Decision 2 of 3"
+ 
+ 
++@dataclass
++class PreviewEntry:
++    """A team-preview decision record from preview_llm_log.jsonl.
++
++    teampreview() runs OUTSIDE the LangGraph (it is a player method), so its
++    oneshot LLM call (lead order + win-plan seed + optional critic) is logged
++    to a separate file. All fields optional — older logs lack critic/trace
++    extras. Observability contract §11.
++    """
++
++    battle_tag: str = ""
++    status: str = ""
++    order: str = ""
++    my_plan: str = ""
++    opp_win_condition: str = ""
++    response: str = ""
++    critic: object = None
++    preview_backend: str = ""
++    preview_think: bool = False
++    critic_enabled: bool = False
++
++
+ @dataclass
+ class LangGraphBattle:
+     """Combined data for a single LangGraph ReAct battle."""
+@@ -126,6 +189,7 @@ class LangGraphBattle:
+     winner: str = ""
+     player_name: str = ""
+     opponent_name: str = ""
++    preview: Optional[PreviewEntry] = None  # teampreview record (§11)
+ 
+ 
+ # ---------------------------------------------------------------------------
+@@ -324,6 +388,45 @@ def _extract_reasoning(message_content: str) -> str:
+ # ---------------------------------------------------------------------------
+ 
+ 
++def parse_preview_log(jsonl_path: Optional[str]) -> dict[str, PreviewEntry]:
++    """Parse preview_llm_log.jsonl — teampreview oneshot decisions (1/battle).
++
++    teampreview() runs outside the LangGraph, so its lead-order + win-plan seed
++    (+ optional critic) is logged separately (langchain_player._log_preview).
++    Returns battle_tag -> PreviewEntry. All fields optional for backward
++    compatibility with older logs (no critic/trace extras).
++    """
++    entries: dict[str, PreviewEntry] = {}
++    if not jsonl_path or not os.path.exists(jsonl_path):
++        return entries
++    with open(jsonl_path, "r", encoding="utf-8") as f:
++        for line in f:
++            line = line.strip()
++            if not line:
++                continue
++            try:
++                d = json.loads(line)
++            except json.JSONDecodeError:
++                continue
++            btag = d.get("battle_tag", "")
++            if not btag:
++                continue
++            seed = d.get("seed") if isinstance(d.get("seed"), dict) else {}
++            entries[btag] = PreviewEntry(
++                battle_tag=btag,
++                status=str(d.get("status", "") or ""),
++                order=str(d.get("order", "") or ""),
++                my_plan=str(seed.get("my_plan", "") or ""),
++                opp_win_condition=str(seed.get("opp_win_condition", "") or ""),
++                response=str(d.get("response", "") or ""),
++                critic=d.get("critic"),
++                preview_backend=str(d.get("preview_backend", "") or ""),
++                preview_think=bool(d.get("preview_think", False)),
++                critic_enabled=bool(d.get("critic_enabled", False)),
++            )
++    return entries
++
++
+ def parse_langgraph_logs(
+     llm_log_path: str, tool_log_path: Optional[str] = None
+ ) -> dict[str, LangGraphBattle]:
+@@ -533,6 +636,23 @@ def parse_langgraph_logs(
+                 if is_final:
+                     final_action = _extract_final_action(raw_response)
+ 
++                # Thinking trace (EXP-064, observability §11). None when off.
++                thinking_text = entry.get("thinking") or ""
++
++                # Node label — forward-compatible (§11): use explicit `node`
++                # field if present (future logging), else heuristic from
++                # tool_calls/final. Heuristic labels carry '?' to flag they
++                # are estimates (not authoritative node identity).
++                node_field = entry.get("node")
++                if node_field:
++                    node_label = str(node_field)
++                elif tool_calls:
++                    node_label = "tool_agent"
++                elif is_final:
++                    node_label = "synthesis/reconcile?"
++                else:
++                    node_label = ""
++
+                 step = ReActStep(
+                     call_index=step_num,  # Renumbered within decision
+                     reasoning=raw_response,
+@@ -542,6 +662,8 @@ def parse_langgraph_logs(
+                     token_usage=entry.get("token_usage", {}),
+                     timestamp=timestamp,
+                     duration_ms=duration_ms,
++                    thinking=thinking_text,
++                    node_label=node_label,
+                 )
+                 react_turn.steps.append(step)
+ 
+@@ -1442,6 +1564,22 @@ REACT_VIEWER_CSS = """
+     font-weight: 600;
+     font-size: 12px;
+   }
++
++  /* Thinking trace (EXP-064, §11) — collapsible, distinct from reasoning */
++  .thinking-text { background: #1a1a2e; border-left: 3px solid #f39c12; padding: 8px 12px; margin-bottom: 8px; font-size: 12px; color: #d4a017; white-space: pre-wrap; }
++
++  /* Node label badge (§11) — authoritative (from `node` field) vs heuristic (?) */
++  .node-badge { display: inline-block; margin-left: 6px; padding: 1px 6px; border-radius: 3px; font-size: 10px; font-weight: 600; }
++  .node-badge.authoritative { background: #0f3460; color: #7ec8e3; }
++  .node-badge.heuristic { background: #3a2a1a; color: #d4a017; }
++
++  /* Team-preview section (§11) */
++  .preview-card { background: #1a2a1a; border: 1px solid #27ae60; border-radius: 8px; margin-bottom: 12px; overflow: hidden; }
++  .preview-card-header { padding: 6px 12px; background: #0f3460; }
++  .preview-card-header h3 { font-size: 13px; color: #27ae60; }
++  .preview-card-body { padding: 10px 12px; font-size: 12px; line-height: 1.6; color: #c0c0d0; }
++  .preview-field { margin-bottom: 6px; }
++  .preview-field-label { color: #27ae60; font-weight: 600; font-size: 11px; }
+ </style>
+ """
+ 
+@@ -1670,16 +1808,35 @@ def generate_react_viewer(
+                 step_label = (
+                     "🏁 Final" if step.is_final else f"Step {step.call_index}"
+                 )
++                # Node label badge (§11): authoritative if from `node` field,
++                # heuristic ('?') otherwise.
++                node_badge = ""
++                if step.node_label:
++                    badge_cls = (
++                        "heuristic" if "?" in step.node_label else "authoritative"
++                    )
++                    node_badge = (
++                        f'<span class="node-badge {badge_cls}">'
++                        f"{_html_escape(step.node_label)}</span>"
++                    )
++
++                # Thinking block (EXP-064 trace, §11) — collapsible like reasoning
++                thinking_html = ""
++                if step.thinking:
++                    thinking_html = _collapsible_text(
++                        step.thinking, 500, "thinking-text"
++                    )
+ 
+                 turn_steps_html += f"""
+           <div class="{card_cls}">
+             <div class="step-card-header">
+-              <span class="step-num">{step_label}</span>
++              <span class="step-num">{step_label}{node_badge}</span>
+               <span class="step-tokens">{token_str}</span>
+               <span class="step-time">{duration_str}</span>
+             </div>
+             <div class="step-card-body">
+               {_collapsible_text(step.reasoning, 500, "reasoning-text")}
++              {thinking_html}
+               {f'<div class="tool-section">{tools_html}</div>' if tools_html else ''}
+               {final_html}
+             </div>
+@@ -1735,6 +1892,43 @@ def generate_react_viewer(
+     unique_turns = len(turn_groups)
+ 
+     replay_indicator = " · Replay" if replay_relative_path else ""
++
++    # Team-preview section (§11) — teampreview oneshot decision (lead order +
++    # win-plan + optional critic), shown once at the top of the agent panel.
++    preview_section_html = ""
++    if battle.preview:
++        p = battle.preview
++        fields = []
++        if p.order:
++            fields.append(
++                f'<div class="preview-field"><span class="preview-field-label">'
++                f'Lead Order:</span> {_html_escape(p.order)}</div>'
++            )
++        if p.my_plan:
++            fields.append(
++                f'<div class="preview-field"><span class="preview-field-label">'
++                f'My Plan:</span> '
++                f'{_collapsible_text(p.my_plan, 300)}</div>'
++            )
++        if p.opp_win_condition:
++            fields.append(
++                f'<div class="preview-field"><span class="preview-field-label">'
++                f'Opp Win Condition:</span> {_html_escape(p.opp_win_condition)}</div>'
++            )
++        critic_flag = ""
++        if p.critic_enabled or p.critic:
++            critic_flag = ' · <span style="color:#bb86fc">⚑ critic</span>'
++        status_flag = (
++            f' · <span style="color:#888">{_html_escape(p.status)}</span>'
++            if p.status
++            else ""
++        )
++        preview_section_html = f"""
++    <div class="preview-card">
++      <div class="preview-card-header"><h3>🎯 Team Preview{status_flag}{critic_flag}</h3></div>
++      <div class="preview-card-body">{"".join(fields)}</div>
++    </div>"""
++
+     # Build left panel: iframe replay if available, otherwise text battle state
+     if replay_relative_path:
+         left_panel_html = f"""
+@@ -1772,6 +1966,7 @@ def generate_react_viewer(
+         {turn_buttons}
+       </div>
+       <div class="agent-scroll" id="agentScroll">
++        {preview_section_html}
+         {step_cards}
+         <div id="agentPlaceholder" style="text-align:center;padding:40px;color:#555;font-style:italic;">
+           Click a turn number to view agent reasoning chain
+@@ -1932,9 +2127,24 @@ def generate_react_index(
+         else:
+             result = '<span class="badge badge-tie">?</span>'
+ 
++        # Preview summary cell (§11): my_plan snippet + critic flag under the tag
++        preview_cell = ""
++        if b.preview and (b.preview.my_plan or b.preview.critic_enabled):
++            plan = b.preview.my_plan or "(no plan)"
++            plan_short = plan[:50] + ("..." if len(plan) > 50 else "")
++            critic_flag = (
++                " ⚑critic"
++                if (b.preview.critic_enabled or b.preview.critic)
++                else ""
++            )
++            preview_cell = (
++                f'<div style="font-size:10px;color:#a0a0b0;margin-top:2px;">'
++                f"{_html_escape(plan_short)}{_html_escape(critic_flag)}</div>"
++            )
++
+         rows += f"""
+       <tr>
+-        <td><a href="{b.battle_tag}.html">{b.battle_tag}</a></td>
++        <td><a href="{b.battle_tag}.html">{b.battle_tag}</a>{preview_cell}</td>
+         <td>{unique_turns}</td>
+         <td>{b.total_llm_calls} (avg {avg_steps}/turn)</td>
+         <td>{total_tool_calls} ({tool_errors} errors)</td>
+@@ -2144,6 +2354,20 @@ def _process_langgraph_experiment(
+     battles = parse_langgraph_logs(str(langgraph_llm), tool_log_str)
+     print(f"  Found {len(battles)} battles")
+ 
++    # Parse team-preview log (teampreview oneshot runs outside the LangGraph,
++    # logged to preview_llm_log.jsonl — observability contract §11).
++    preview_path = exp_path / "preview_llm_log.jsonl"
++    if not preview_path.exists():
++        preview_path = battle_log_dir / "preview_llm_log.jsonl"
++    if preview_path.exists():
++        print(f"  Parsing {preview_path.name}...")
++        preview_entries = parse_preview_log(str(preview_path))
++        for btag, battle in battles.items():
++            if btag in preview_entries:
++                battle.preview = preview_entries[btag]
++        attached = sum(1 for b in battles.values() if b.preview)
++        print(f"    Attached preview records to {attached} battle(s)")
++
+     # --- Discover HTML replay files ---
+     replay_map: dict[str, str] = {}  # battle_tag -> relative path from output_dir
+     replay_abs_map: dict[str, str] = {}  # battle_tag -> absolute path for parsing

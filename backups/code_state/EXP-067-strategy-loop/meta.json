@@ -1,0 +1,2 @@
+{"exp":"EXP-067-strategy-loop","base":"7b037f2","change":"전략 루프(propose⇄checklist-critique)가 도구 루프 대체. pre-compute(damage+status라벨 63종) + status 라벨 + 자기검증 critique. thinking 無·도구 無.","smoke":"N=2: WIN 1/2(노이즈), 38호출/판, parse_fail 0, 108s/판(baseline 242s의 45%). propose가 전략적(switch/pivot, 비데미지편향), critique는 좋은 제안 승인(포착력은 setup시나리오 필요).","status":"mechanism_verified_ready_for_screen"}
+echo "보존 완료: $(wc -l < /workspace/backups/code_state/EXP-067-strategy-loop/strategy_loop.patch) 라인"

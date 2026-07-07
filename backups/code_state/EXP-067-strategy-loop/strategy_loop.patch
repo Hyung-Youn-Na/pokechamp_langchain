@@ -1,0 +1,533 @@
+diff --git a/pokechamp/agents/react_agent.py b/pokechamp/agents/react_agent.py
+index 821aaf0..f3a598e 100644
+--- a/pokechamp/agents/react_agent.py
++++ b/pokechamp/agents/react_agent.py
+@@ -102,8 +102,7 @@ def _format_memory_brief(state: BattleAgentState) -> str:
+     if role_balance:
+         items = sorted(role_balance.items(), key=lambda kv: -kv[1])
+         parts.append(
+-            "Opponent team roles: "
+-            + ", ".join(f"{cat} x{n}" for cat, n in items)
++            "Opponent team roles: " + ", ".join(f"{cat} x{n}" for cat, n in items)
+         )
+ 
+     revealed = state.get("opp_revealed") or {}
+@@ -142,10 +141,7 @@ def _format_memory_brief(state: BattleAgentState) -> str:
+ 
+     if not parts:
+         return ""
+-    return (
+-        "\n\n## Battle Memory (accumulated across turns)\n"
+-        + "\n".join(parts)
+-    )
++    return "\n\n## Battle Memory (accumulated across turns)\n" + "\n".join(parts)
+ 
+ 
+ # ---------------------------------------------------------------------------
+@@ -308,9 +304,8 @@ def _make_strategy_synthesis(max_tool_calls: int):
+         if memory_brief:
+             user_content += memory_brief
+         if tool_results:
+-            user_content += (
+-                "\n\n## Tool Results:\n"
+-                + "\n".join(f"- {r}" for r in tool_results)
++            user_content += "\n\n## Tool Results:\n" + "\n".join(
++                f"- {r}" for r in tool_results
+             )
+         if last_ai_reasoning:
+             user_content += f"\n\n## Tool-Agent Reasoning:\n{last_ai_reasoning}"
+@@ -380,7 +375,7 @@ def tool_execution(
+                 # Check if this tool_call has a matching ToolMessage
+                 has_response = any(
+                     isinstance(m, ToolMessage) and m.tool_call_id == tc_id
+-                    for m in msgs[i + 1:]
++                    for m in msgs[i + 1 :]
+                 )
+                 if has_response:
+                     sig = (tc["name"], json.dumps(tc["args"], sort_keys=True))
+@@ -659,3 +654,328 @@ def _bind(fn, **kwargs):
+ 
+     wrapped.__name__ = fn.__name__
+     return wrapped
++
++
++# ===========================================================================
++# EXP-067: Strategy loop — replace the tool-data loop with a strategy
++# deliberation loop (propose ⇄ checklist-critique). No tool calls, no thinking
++# mode. Pre-computed damage + status labels feed a self-verifying loop that
++# catches damage bias and setup-sweeper neglect. See
++# docs/analysis/exp-066-status-framing-analysis.md (the damage-bias root cause)
++# and exp-064-thinking-trace-analysis.md (the "reasoning≠decision" gap).
++# ===========================================================================
++
++# Strategic labels for status/utility moves. The damage-calc backend cannot
++# quantify these, so a label surfaces their value against raw damage (fixes
++# the damage bias). General gen9ou framing (§0-1).
++_STATUS_STRATEGIC_LABEL: Dict[str, str] = {
++    "roar": "PHAZE — forces foe to switch (breaks a setup sweeper)",
++    "whirlwind": "PHAZE — forces foe to switch (breaks a setup sweeper)",
++    "circlethrow": "PHAZE — forces foe to switch (breaks a setup sweeper)",
++    "dragontail": "PHAZE — forces foe to switch (breaks a setup sweeper)",
++    "haze": "HAZE — removes ALL stat boosts (hard counter to setup)",
++    "clearsmog": "CLEAR SMOG — removes foe's stat boosts (counters setup)",
++    "encore": "ENCORE — locks foe into last move 3 turns (punishes setup)",
++    "taunt": "TAUNT — foe cannot use status moves 3 turns (blocks setup/recovery)",
++    "willowisp": "BURN — halves foe's physical damage (counters physical sweepers)",
++    "scorchingsands": "BURN chance — may halve foe's physical damage",
++    "toxic": "BAD POISON — escalating chip each turn (stall vs walls/tanks)",
++    "thunderwave": "PARALYSIS — halves foe speed + ~25% skip (speed control)",
++    "nuzzle": "PARALYSIS — paralyzes foe + tiny damage (speed control)",
++    "glare": "PARALYSIS — paralyzes foe (speed control)",
++    "spore": "SLEEP — foe skips turns (100% acc; strong disruption)",
++    "sleeppowder": "SLEEP — foe skips turns (disruption)",
++    "yawn": "SLEEP — foe sleeps next turn (forces a switch)",
++    "swordsdance": "SETUP — +2 Atk (sweep setup)",
++    "dragondance": "SETUP — +1 Atk/+1 Spe (sweep setup)",
++    "calmmind": "SETUP — +1 SpA/+1 SpD (special sweep/tank setup)",
++    "nastyplot": "SETUP — +2 SpA (special sweep setup)",
++    "bulkup": "SETUP — +1 Atk/+1 Def (physical sweep/tank setup)",
++    "quiverdance": "SETUP — +1 SpA/+1 SpD/+1 Spe (special sweep setup)",
++    "shellsmash": "SETUP — +2 Atk/SpA/Spe, −1 Def/SpD (high-risk sweep setup)",
++    "irondefense": "SETUP — +2 Def (wall setup)",
++    "growth": "SETUP — +Atk/SpA (+2 in sun)",
++    "stealthrock": "HAZARD — sets Stealth Rock (chip on every switch-in)",
++    "spikes": "HAZARD — sets Spikes (chip on grounded switch-ins)",
++    "stickyweb": "HAZARD — sets Sticky Web (lowers foe Speed on switch-in)",
++    "rapidspin": "HAZARD CLEAR — removes entry hazards + +1 Spe",
++    "defog": "HAZARD CLEAR — removes hazards both sides",
++    "recover": "RECOVER — restores 50% HP (sustain)",
++    "softboiled": "RECOVER — restores 50% HP (sustain)",
++    "slackoff": "RECOVER — restores 50% HP (sustain)",
++    "roost": "RECOVER — restores 50% HP (sustain; briefly drops Flying typing)",
++    "rest": "RECOVER — full HP + cures status, sleeps 2 turns",
++    "wish": "RECOVER — heals self/next switch-in next turn",
++    "healingwish": "SACRIFICE — faints self, full-heals next switch-in",
++    "drainingkiss": "DRAIN — damages and heals ~75% of damage dealt",
++    "gigadrain": "DRAIN — damages and heals ~50% of damage dealt",
++    "hornleech": "DRAIN — damages and heals ~50% of damage dealt",
++    "leechseed": "LEECH — drains foe HP each turn (stall)",
++    "uturn": "PIVOT — attacks then switches (preserves momentum)",
++    "voltswitch": "PIVOT — attacks then switches (preserves momentum)",
++    "flipturn": "PIVOT — attacks then switches (preserves momentum)",
++    "partingshot": "PIVOT — lowers foe Atk then switches",
++    "teleport": "PIVOT — slow switch (brings in a teammate safely)",
++    "knockoff": "ITEM REMOVAL — removes foe's item (−damage/utility)",
++    "trick": "ITEM SWAP — trades items (can cripple a choiced/setup foe)",
++    "substitute": "DECOY — blocks status/one hit (stall/scout)",
++    "protect": "PROTECT — blocks all hits one turn (scout/stall)",
++    "detect": "PROTECT — blocks all hits one turn (scout/stall)",
++    "kingsshield": "PROTECT — blocks hits, lowers foe Atk on contact",
++    "burningbulwark": "PROTECT — blocks hits + burns contact attackers",
++    "mysticalfire": "STAT DROP — lowers foe SpA (softens special threat)",
++    "snarl": "STAT DROP — lowers foe SpA",
++    "featherdance": "STAT DROP — −2 foe Atk",
++    "destinybond": "REVENGE — if user faints next turn, foe also faints",
++    "perishsong": "STALL — both active faint in 3 turns (forces switches)",
++    "trickroom": "FIELD — reverses turn order 5 turns (slow team enabler)",
++    "tidyup": "SETUP+CLEAR — +1 Atk/Spe, removes hazards",
++    "courtchange": "UTILITY — swaps hazards/screens between sides",
++    "storedpower": "ATTACK — power scales with YOUR stat boosts (sweep finisher)",
++}
++
++
++def _build_precomputed_data_block(state: BattleAgentState) -> str:
++    """Pre-compute damage + status labels for the current turn (EXP-063/066).
++
++    Reuses ``calculate_damage`` / ``analyze_matchup`` via ``.invoke()``. Status
++    moves get a strategic label so non-damage play is weighed vs raw damage.
++    Returns ``""`` on any failure so the graph never breaks.
++    """
++    try:
++        from pokechamp.battle_tools import (
++            analyze_matchup,
++            calculate_damage,
++            get_battle_context,
++        )
++
++        get_battle_context()
++        lines: list[str] = []
++        utility_lines: list[str] = []
++        for m in state.get("available_moves", []):
++            cat = (m.get("category") or "").upper()
++            move_id = str(m.get("id", "")).lower().replace(" ", "")
++            is_status = "STATUS" in cat or not m.get("base_power")
++            if is_status:
++                label = _STATUS_STRATEGIC_LABEL.get(move_id)
++                if label:
++                    utility_lines.append(f"- {m['id']}: {label}")
++                continue
++            try:
++                raw = calculate_damage.invoke({"move_name": m["id"]})
++                d = json.loads(raw) if isinstance(raw, str) else raw
++                if not isinstance(d, dict):
++                    continue
++                hp_lost = d.get("hp_lost", "?")
++                tko = d.get("turns_to_ko")
++                rng = ""
++                if d.get("hp_lost_min") and d.get("hp_lost_max"):
++                    rng = f", range {d['hp_lost_min']}-{d['hp_lost_max']}"
++                tko_s = f", KO in {tko} turn(s)" if tko else ""
++                util_tag = _STATUS_STRATEGIC_LABEL.get(move_id)
++                util_s = f"  [{util_tag}]" if util_tag else ""
++                lines.append(f"- {m['id']}: {hp_lost} dmg{tko_s}{rng}{util_s}")
++            except Exception:
++                continue
++        block_parts: list[str] = []
++        if lines:
++            opp = state.get("opponent_pokemon") or {}
++            opp_name = opp.get("species", "active opponent")
++            block_parts.append(f"My damaging moves vs {opp_name}:\n" + "\n".join(lines))
++        if utility_lines:
++            block_parts.append(
++                "My utility/status options (weigh vs damage; use to check "
++                "setup sweepers, wear down walls, preserve win-cons):\n"
++                + "\n".join(utility_lines)
++            )
++        try:
++            raw_m = analyze_matchup.invoke({})
++            mu = json.loads(raw_m) if isinstance(raw_m, str) else raw_m
++            if isinstance(mu, dict):
++                tlines: list[str] = []
++                spd = mu.get("speed") or {}
++                if spd.get("outspeed") is True:
++                    tlines.append("I OUTSPEED the opponent")
++                elif spd.get("outspeed") is False:
++                    tlines.append("Opponent OUTSPEEDS me")
++                best = mu.get("best_move")
++                if best:
++                    btko = mu.get("best_move_turns_to_ko")
++                    btko_s = f" (≈{btko}t to KO me)" if btko else ""
++                    tlines.append(f"opp best vs me: {best}{btko_s}")
++                if tlines:
++                    block_parts.append("Opponent threat:\n" + "\n".join(tlines))
++        except Exception:
++            pass
++        if not block_parts:
++            return ""
++        return "\n\n## Pre-computed Battle Data (this turn)\n" + "\n\n".join(
++            block_parts
++        )
++    except Exception:
++        return ""
++
++
++STRATEGY_LOOP_BUILD_PROMPT = """You are a competitive Pokémon battle AI using a STRATEGY DELIBERATION LOOP.
++
++## Your process (this turn)
++You will (1) PROPOSE a move + reasoning, then a CRITIC will verify it against a checklist, and you may REVISE. Reason strategically, not just for max damage.
++
++## Pre-computed Battle Data
++A "## Pre-computed Battle Data" section is provided: damage for your attacking moves AND strategic labels for your status/utility options (setup counters like Encore/Roar/Haze/Burn, recovery, phazing, hazards, pivots). Weigh these FIRST-CLASS against raw damage. To check a setup sweeper, Encore/Roar/Burn are often correct OVER damage. To wear down a wall, Toxic/Burn/chip beats attacking into a resist.
++
++## Output (each proposal MUST be a raw JSON object, no prose, no code fences)
++{{"move": "<move_name>"}}  OR  {{"switch": "<species>"}}
++plus optional {{"reasoning": "<one line>", "my_plan": "<long-term win path>"}}.
++"""
++
++STRATEGY_PROPOSE_PROMPT = """You are the STRATEGY PROPOSER. Propose the best move/switch for THIS turn as a raw JSON object.
++
++Ground your choice in the Pre-computed Battle Data + battle state + your long-term plan. Do NOT default to max damage — if a status/setup-counter/recovery/phazing play better advances your win path (especially vs a setup threat), choose it.
++
++Output ONLY: {{"move": "..."}} or {{"switch": "..."}}, optionally with "reasoning" (one line) and "my_plan".
++"""
++
++STRATEGY_CRITIQUE_PROMPT = """You are the STRATEGY CRITIC — an ADVERSARIAL reviewer. Default to skepticism: most first proposals are damage-biased or miss a better strategic play. Your job is to find the improvement, not to rubber-stamp. If you cannot articulate a concrete improvement, THEN approve.
++
++Checklist (disapprove if ANY fails):
++1. SETUP THREAT: Is the opponent a setup sweeper / boosting / could they set up (Calm Mind, Swords Dance, Dragon Dance, Quiver Dance, Nasty Plot, Shell Smash, Bulk Up)? If so, the proposal MUST either use a counter (Encore/Roar/Whirlwind/Haze/Taunt/Burn/Toxic), switch to a hard answer, or KO this turn. Attacking into a setup that you cannot OHKO = FAIL.
++2. DAMAGE BIAS: Is the proposal the highest-damage move but NOT the best play? (e.g. attacking into a resist/wall; ignoring that a status/recovery/phazing/hazard play advances the win path more; tanking a hit you didn't need to.)
++3. PLAN ALIGNMENT: Does the move serve the long-term win path (Battle Memory), preserving win-condition mons?
++4. RISK: Will the active mon survive the opponent's best move? Is there a safer / higher-EV line (e.g. switch to preserve a key mon, or a priority KO)?
++
++If a check fails, you MUST set approved=false and give a concrete alternative move/switch.
++
++Output ONLY JSON: {{"approved": true/false, "failed_check": "<1-4 or none>", "issue": "<one concrete line if not approved>", "alternative": "<move or switch species if not approved, else null>"}}
++"""
++
++
++def _make_strategy_build_context():
++    def build_context(state: BattleAgentState) -> dict:
++        user_content = (
++            state.get("state_prompt", "")
++            + state.get("state_action_prompt", "")
++            + state.get("constraint_prompt", "")
++        )
++        memory_brief = _format_memory_brief(state)
++        if memory_brief:
++            user_content += memory_brief
++        precomputed = _build_precomputed_data_block(state)
++        if precomputed:
++            user_content += precomputed
++        messages = [
++            SystemMessage(content=STRATEGY_LOOP_BUILD_PROMPT),
++            HumanMessage(content=user_content),
++        ]
++        result: Dict[str, Any] = {
++            "messages": messages,
++            "strategy_iteration": 0,
++        }
++        if precomputed:
++            result["precomputed_data"] = precomputed
++        return result
++
++    return build_context
++
++
++def _make_strategy_propose():
++    def strategy_propose(state: BattleAgentState, *, llm: BaseChatModel) -> dict:
++        from pokechamp.agents.common import extract_llm_usage
++
++        messages = list(state["messages"])
++        messages.append(SystemMessage(content=STRATEGY_PROPOSE_PROMPT))
++        json_llm = llm.bind(response_format={"type": "json_object"})
++        response = json_llm.invoke(messages)
++        result: Dict[str, Any] = {"messages": [response]}
++        result.update(extract_llm_usage(response))
++        return result
++
++    return strategy_propose
++
++
++def _make_strategy_critique():
++    def strategy_critique(state: BattleAgentState, *, llm: BaseChatModel) -> dict:
++        from pokechamp.agents.common import extract_llm_usage, parse_action_json
++
++        messages = list(state["messages"])
++        messages.append(SystemMessage(content=STRATEGY_CRITIQUE_PROMPT))
++        json_llm = llm.bind(response_format={"type": "json_object"})
++        response = json_llm.invoke(messages)
++        result: Dict[str, Any] = {
++            "messages": [response],
++            "strategy_iteration": state.get("strategy_iteration", 0) + 1,
++        }
++        result.update(extract_llm_usage(response))
++        # record whether the critique approved (for routing + analysis)
++        parsed = parse_action_json(response.content, None) if response.content else None
++        if isinstance(parsed, dict):
++            result["critique_approved"] = bool(parsed.get("approved"))
++        else:
++            result["critique_approved"] = True  # unparseable critique → don't loop
++        return result
++
++    return strategy_critique
++
++
++def _make_should_revise(max_iterations: int):
++    def should_revise(state: BattleAgentState) -> str:
++        it = state.get("strategy_iteration", 0)
++        if it >= max_iterations:
++            return "done"
++        if not state.get("critique_approved", True):
++            return "revise"
++        return "done"
++
++    return should_revise
++
++
++def strategy_final(state: BattleAgentState) -> dict:
++    """Pick the final move from the last PROPOSAL (the proposer owns the move;
++    the critic only flags issues that the proposer incorporates on revise)."""
++    from pokechamp.agents.common import parse_action_json
++
++    last_move_json = None
++    # scan messages in reverse for the most recent proposer output (an
++    # AIMessage whose content parses to a move/switch dict). Critique outputs
++    # have an "approved" key and are skipped.
++    for m in reversed(state["messages"]):
++        if not isinstance(m, AIMessage) or not m.content:
++            continue
++        parsed = parse_action_json(m.content, None)
++        if isinstance(parsed, dict) and ("approved" not in parsed):
++            last_move_json = parsed
++            break
++    if last_move_json is None:
++        last_move_json = {"move": "struggle"}
++    return {"messages": [AIMessage(content=json.dumps(last_move_json))]}
++
++
++def create_strategy_loop_agent(
++    llm: BaseChatModel,
++    max_iterations: int = 2,
++) -> CompiledStateGraph:
++    """Compile a strategy-deliberation-loop agent (EXP-067).
++
++    Flow: build_context → strategy_propose ⇄ strategy_critique → strategy_final
++    → parse_action. No tool calls, no thinking mode. Pre-computed data + status
++    labels feed a self-verifying loop (checklist critique) that catches damage
++    bias and setup-sweeper neglect.
++    """
++    graph = StateGraph(BattleAgentState)
++    graph.add_node("build_context", _make_strategy_build_context())
++    graph.add_node("strategy_propose", _bind(_make_strategy_propose(), llm=llm))
++    graph.add_node("strategy_critique", _bind(_make_strategy_critique(), llm=llm))
++    graph.add_node("strategy_final", strategy_final)
++    graph.add_node("parse_action", parse_action)
++
++    graph.set_entry_point("build_context")
++    graph.add_edge("build_context", "strategy_propose")
++    graph.add_edge("strategy_propose", "strategy_critique")
++    graph.add_conditional_edges(
++        "strategy_critique",
++        _make_should_revise(max_iterations),
++        {"revise": "strategy_propose", "done": "strategy_final"},
++    )
++    graph.add_edge("strategy_final", "parse_action")
++    graph.add_edge("parse_action", END)
++    return graph.compile()
+diff --git a/pokechamp/agents/state.py b/pokechamp/agents/state.py
+index 0876d95..50e88df 100644
+--- a/pokechamp/agents/state.py
++++ b/pokechamp/agents/state.py
+@@ -84,3 +84,11 @@ class BattleAgentState(TypedDict):
+     chosen_action: Optional[Dict[str, Any]]
+     chosen_dynamax: bool
+     chosen_tera: bool
++
++    # -- Strategy loop (EXP-067) --
++    # precomputed_data: damage + status-label block built once by build_context.
++    # strategy_iteration: how many propose⇄critique rounds have run.
++    # critique_approved: last critique's verdict (routes revise vs done).
++    precomputed_data: str
++    strategy_iteration: int
++    critique_approved: bool
+diff --git a/pokechamp/langchain_player.py b/pokechamp/langchain_player.py
+index afc2002..77bbcc1 100644
+--- a/pokechamp/langchain_player.py
++++ b/pokechamp/langchain_player.py
+@@ -40,7 +40,7 @@ from pokechamp.agents.common import (
+ from pokechamp.agents.cot_agent import create_cot_agent
+ from pokechamp.agents.io_agent import create_io_agent
+ from pokechamp.agents.llm_logging import LLMLoggingCallback
+-from pokechamp.agents.react_agent import create_react_agent
++from pokechamp.agents.react_agent import create_react_agent, create_strategy_loop_agent
+ from pokechamp.battle_memory import (
+     BattleMemory,
+     detect_plan_disruption,
+@@ -74,6 +74,9 @@ class LangChainPlayer(LLMPlayer):
+     def __init__(self, *args, **kwargs):
+         self._max_tokens = kwargs.pop("max_tokens", 8192)
+         self._max_tool_calls = kwargs.pop("max_tool_calls", 5)
++        # EXP-067: strategy deliberation loop (propose⇄checklist-critique) in
++        # place of the tool loop. No tools, no thinking mode.
++        self._strategy_loop = kwargs.pop("strategy_loop", False)
+         super().__init__(*args, **kwargs)
+         self._agent_graphs = {}
+         self._chat_model: Optional[BaseChatModel] = None
+@@ -129,7 +132,10 @@ class LangChainPlayer(LLMPlayer):
+         llm = self._get_chat_model()
+ 
+         if algo == "react":
+-            graph = create_react_agent(llm, max_tool_calls=self._max_tool_calls)
++            if self._strategy_loop:
++                graph = create_strategy_loop_agent(llm)
++            else:
++                graph = create_react_agent(llm, max_tool_calls=self._max_tool_calls)
+         elif algo == "io_langchain":
+             graph = create_io_agent(llm)
+         elif algo == "cot_langchain":
+@@ -168,10 +174,10 @@ class LangChainPlayer(LLMPlayer):
+         "species, types, base stats, and possible abilities, but NOT their "
+         "exact moves, items, or abilities.\n\n"
+         "my_plan must describe how you win the WHOLE battle, NOT the first "
+-        "turn. GOOD: \"Set Stealth Rock with Ting-Lu early, then sweep with "
++        'turn. GOOD: "Set Stealth Rock with Ting-Lu early, then sweep with '
+         "Gholdengo once the opponent's special wall is removed.\" "
+-        "BAD (this is one turn, not a plan): \"Lead with Ting-Lu and use "
+-        "Stealth Rock.\"\n\n"
++        'BAD (this is one turn, not a plan): "Lead with Ting-Lu and use '
++        'Stealth Rock."\n\n'
+         "Respond with ONLY a JSON object, no prose, no code fences:\n"
+         '{"team_order": "<6-digit order, FIRST digit is your lead>", '
+         '"my_plan": "<your long-term win path>", '
+@@ -302,6 +308,7 @@ class LangChainPlayer(LLMPlayer):
+                 return f"/team {order}"
+         except Exception as e:
+             import traceback
++
+             tb = traceback.format_exc()
+             print(f"[teampreview 050a] Error: {e}\n{tb}")
+             self._log_preview(battle, status="exception_fallback", error=tb)
+@@ -429,9 +436,7 @@ class LangChainPlayer(LLMPlayer):
+         lines = ["## Preview Analysis (structured — ground your win plan here)"]
+ 
+         if opp_leads:
+-            lines.append(
+-                "\nLikely opponent leads (speed tier + role + type threat):"
+-            )
++            lines.append("\nLikely opponent leads (speed tier + role + type threat):")
+             for d in opp_leads:
+                 roles = ", ".join(d.get("roles") or []) or "n/a"
+                 lines.append(
+@@ -650,9 +655,7 @@ class LangChainPlayer(LLMPlayer):
+                 self._last_decision_turn[btag] = current_turn
+             else:
+                 # Same turn — another decision (e.g. after Volt Switch)
+-                self._decision_counts[btag] = (
+-                    self._decision_counts.get(btag, 0) + 1
+-                )
++                self._decision_counts[btag] = self._decision_counts.get(btag, 0) + 1
+ 
+             decision_index = self._decision_counts.get(btag, 0)
+ 
+diff --git a/scripts/battles/local_1v1_langchain.py b/scripts/battles/local_1v1_langchain.py
+index 73571b4..edf2d96 100644
+--- a/scripts/battles/local_1v1_langchain.py
++++ b/scripts/battles/local_1v1_langchain.py
+@@ -90,9 +90,7 @@ parser.add_argument(
+     help="Opponent always uses the standard LLMPlayer; only standard algos allowed.",
+ )
+ parser.add_argument("--opponent_backend", type=str, default="gemini-2.5-pro")
+-parser.add_argument(
+-    "--opponent_name", type=str, default="abyssal", choices=bot_choices
+-)
++parser.add_argument("--opponent_name", type=str, default="abyssal", choices=bot_choices)
+ parser.add_argument("--opponent_device", type=int, default=0)
+ 
+ # Shared arguments
+@@ -142,6 +140,16 @@ parser.add_argument(
+     ),
+ )
+ parser.add_argument("--enable_llm_lead_selection", action="store_true", default=False)
++# EXP-067: strategy deliberation loop (propose⇄checklist-critique) replaces the
++# tool loop. Pre-computes damage + status labels; self-verifies moves vs damage
++# bias / setup-sweeper neglect. No tools, no thinking mode.
++parser.add_argument(
++    "--strategy_loop",
++    action="store_true",
++    default=False,
++    help="Use the strategy deliberation loop (propose ⇄ checklist-critique) "
++    "instead of the tool loop (EXP-067).",
++)
+ 
+ # Team composition mode. "fixed" isolates matchups across ablations so a metric
+ # delta reflects the code change, not team composition noise (see
+@@ -284,6 +292,7 @@ def _get_langchain_player(
+         enable_showdown_oracle=enable_showdown_oracle,
+         enable_llm_lead_selection=enable_llm_lead_selection,
+         max_tool_calls=max_tool_calls,
++        strategy_loop=args.strategy_loop,
+     )
+     return player
+ 
+@@ -363,7 +372,9 @@ async def main():
+     else:
+         try:
+             player_teamloader = get_metamon_teams(args.battle_format, "competitive")
+-            opponent_teamloader = get_metamon_teams(args.battle_format, "modern_replays")
++            opponent_teamloader = get_metamon_teams(
++                args.battle_format, "modern_replays"
++            )
+         except (ValueError, Exception) as e:
+             print(f"Metamon teams not available: {e}")
+             print("Falling back to static teams...")
+@@ -575,7 +586,9 @@ async def main():
+             "avg_prompt_tokens": round(avg_prompt),
+             "avg_completion_tokens": round(avg_completion),
+             "avg_time_per_battle_seconds": round(avg_elapsed, 1),
+-            "total_time_seconds": round(sum(m["elapsed_seconds"] for m in battle_metrics), 1),
++            "total_time_seconds": round(
++                sum(m["elapsed_seconds"] for m in battle_metrics), 1
++            ),
+         },
+         "battles": battle_metrics,
+         "meta": build_meta(REPO, patch_file),

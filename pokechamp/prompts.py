@@ -108,6 +108,73 @@ def _is_user_grounded(user):
     return True
 
 
+# ---------------------------------------------------------------------------
+# Field-state label (weather / terrain) for the turn context — EXP-058
+# ---------------------------------------------------------------------------
+# state_translate otherwise consumes weather/terrain only as a *damage-calc
+# input* (see ``_apply_dynamic_calcs_to_move``); the current field state never
+# appears as a readable fact in the prompt. So the model cannot connect a
+# mon's ability (e.g. Swift Swim) to "it is active right now" — which is the
+# root cause of weather-team mis-sequencing (Pelipper rain overwritten by
+# Tyranitar sand). These mappings distil ``rules/`` Gen9OU guide §8 (weather)
+# / §9 (terrain) into one-line strategic summaries, surfaced via
+# ``_format_field_state``. Only strategically-load-bearing facts (type
+# modifiers, speed-boost abilities that define weather-sweeper win-cons) are
+# kept, to guard against prompt bloat (EXP-002~004 lesson).
+
+# WeatherStatus enum name → (effect summary). See rules/ §8.
+_WEATHER_LABEL: Dict[str, str] = {
+    "RAINDANCE": "Rain (Water moves ×1.5, Fire ×0.5; Swift Swim / Hydration / Rain Dish abilities active; Thunder never misses)",
+    "SUNNYDAY": "Sun (Fire moves ×1.5, Water ×0.5; Chlorophyll / Solar Power / Harvest abilities active; Solar Blade/Beam fire instantly)",
+    "SANDSTORM": "Sandstorm (Rock types' Special Defense ×1.5; Sand Rush / Sand Force / Sand Veil abilities active; non-Rock/Ground/Steel lose 1/16 HP per turn)",
+    "SNOW": "Snow (Ice types' Defense ×1.5; Blizzard is 100% accurate; Snow Cloak / Ice Body abilities active; no chip damage in Gen 9)",
+    "SNOWSCAPE": "Snow (Ice types' Defense ×1.5; Blizzard is 100% accurate; Snow Cloak / Ice Body abilities active; no chip damage in Gen 9)",
+    "HAIL": "Hail (non-Ice types lose 1/16 HP per turn; Ice Body / Snow Cloak abilities active)",
+    "DESOLATELAND": "Harsh Sun (Water moves fail; Fire moves ×1.5) — Primal weather, only overwritten by other Primal weather",
+    "PRIMORDIALSEA": "Heavy Rain (Fire moves fail; Water moves ×1.5) — Primal weather, only overwritten by other Primal weather",
+    "DELTASTREAM": "Strong Winds (Flying types' weaknesses become ×1) — Primal weather",
+}
+
+# Field enum terrain names (from _normalize_terrain, e.g. ELECTRIC_TERRAIN)
+# → (effect summary). See rules/ §9; grounded-only effects are flagged.
+_TERRAIN_LABEL: Dict[str, str] = {
+    "ELECTRIC_TERRAIN": "Electric Terrain (grounded Pokémon: Electric moves ×1.3, immune to sleep)",
+    "GRASSY_TERRAIN": "Grassy Terrain (grounded Pokémon: Grass moves ×1.3, heal 1/16 HP per turn; Earthquake/Bulldoze ×0.5)",
+    "PSYCHIC_TERRAIN": "Psychic Terrain (grounded Pokémon: Psychic moves ×1.3, immune to opposing priority moves)",
+    "MISTY_TERRAIN": "Misty Terrain (grounded Pokémon: immune to non-volatile status; Dragon moves against them ×0.5)",
+}
+
+
+def _format_field_state(battle) -> str:
+    """Build a one-line field-state label (weather + terrain), or "" if neither
+    is active.
+
+    Effects are distilled from the rules/ Gen9OU guide §8 (weather) / §9
+    (terrain). The "only one weather/terrain; a new setter overwrites it"
+    rule is appended once when weather is active — it is the strategic rule
+    weather-team sequencing depends on (and the fact the model was missing).
+    """
+    weather_name = ""
+    w = getattr(battle, "weather", None)
+    if w is not None and hasattr(w, "name"):
+        weather_name = w.name
+
+    terrain_name = _normalize_terrain(getattr(battle, "fields", None))
+
+    parts: List[str] = []
+    if weather_name in _WEATHER_LABEL:
+        parts.append(f"weather={_WEATHER_LABEL[weather_name]}")
+    if terrain_name in _TERRAIN_LABEL:
+        parts.append(f"terrain={_TERRAIN_LABEL[terrain_name]}")
+    if not parts:
+        return ""
+
+    label = "Field: " + "; ".join(parts) + "."
+    if weather_name in _WEATHER_LABEL:
+        label += " Only one weather/terrain at a time; a new setter overwrites the current one."
+    return label
+
+
 def _apply_dynamic_calcs_to_move(
     move: Move,
     battle: Battle,
@@ -867,8 +934,109 @@ def get_micro_strat(sim: LocalSim, battle: Battle) -> str:
     return micro_prompt
 
 
+_STATUS_STRATEGIC_LABEL: Dict[str, str] = {
+    # --- Setup counters: force out / lock / remove boosts ---
+    "roar": "PHAZE — forces opponent to switch (breaks a setup sweeper)",
+    "whirlwind": "PHAZE — forces opponent to switch (breaks a setup sweeper)",
+    "circlethrow": "PHAZE — forces opponent to switch (breaks a setup sweeper)",
+    "dragontail": "PHAZE — forces opponent to switch (breaks a setup sweeper)",
+    "haze": "HAZE — removes ALL stat boosts both sides (hard counter to setup)",
+    "clearsmog": "CLEAR SMOG — removes opponent's stat boosts (counters setup)",
+    "encore": "ENCORE — locks opponent into their last move 3 turns (punishes setup)",
+    "taunt": "TAUNT — opponent cannot use status moves 3 turns (blocks setup/recovery)",
+    # --- Status infliction ---
+    "willowisp": "BURN — halves opponent's physical damage (counters physical sweepers)",
+    "scorchingsands": "BURN chance — may halve opponent's physical damage",
+    "toxic": "BAD POISON — escalating chip damage each turn (stall vs walls/tanks)",
+    "toxicspikes": "POISON SPIKES — poisons incoming grounded foes (chip)",
+    "thunderwave": "PARALYSIS — halves foe speed + ~25% skip chance (speed control)",
+    "nuzzle": "PARALYSIS — paralyzes foe + tiny damage (speed control)",
+    "stunspore": "PARALYSIS — paralyzes foe (speed control)",
+    "glare": "PARALYSIS — paralyzes foe (speed control)",
+    "spore": "SLEEP — foe skips turns (100% acc; strong disruption)",
+    "sleeppowder": "SLEEP — foe skips turns (disruption)",
+    "hypnosis": "SLEEP — foe skips turns (disruption)",
+    "yawn": "SLEEP — foe falls asleep next turn (forces a switch)",
+    # --- Self setup (win-condition enabler) ---
+    "swordsdance": "SETUP — +2 Attack (sweep setup)",
+    "dragondance": "SETUP — +1 Atk/+1 Spe (sweep setup)",
+    "calmmind": "SETUP — +1 SpA/+1 SpD (special sweep/tank setup)",
+    "nastyplot": "SETUP — +2 SpA (special sweep setup)",
+    "bulkup": "SETUP — +1 Atk/+1 Def (physical sweep/tank setup)",
+    "quiverdance": "SETUP — +1 SpA/+1 SpD/+1 Spe (special sweep setup)",
+    "shellsmash": "SETUP — +2 Atk/SpA/Spe, −1 Def/SpD (high-risk sweep setup)",
+    "growth": "SETUP — +Atk/SpA (+2 in sun)",
+    "stockpile": "SETUP — +Def/+SpD (tank setup)",
+    "irondefense": "SETUP — +2 Def (wall setup)",
+    "amnesia": "SETUP — +2 SpD (special wall setup)",
+    "storedpower": "ATTACK — power scales with YOUR stat boosts (sweep finisher)",
+    # --- Entry hazards / hazard control ---
+    "stealthrock": "HAZARD — sets Stealth Rock (chip on every switch-in)",
+    "spikes": "HAZARD — sets Spikes (chip on grounded switch-ins)",
+    "stickyweb": "HAZARD — sets Sticky Web (lowers foe Speed on switch-in)",
+    "rapidspin": "HAZARD CLEAR — removes entry hazards + +1 Spe",
+    "defog": "HAZARD CLEAR — removes hazards both sides",
+    # --- Recovery / sustain ---
+    "recover": "RECOVER — restores 50% HP (sustain)",
+    "softboiled": "RECOVER — restores 50% HP (sustain)",
+    "slackoff": "RECOVER — restores 50% HP (sustain)",
+    "roost": "RECOVER — restores 50% HP (sustain; briefly drops Flying typing)",
+    "rest": "RECOVER — full HP + cures status, sleeps 2 turns",
+    "wish": "RECOVER — heals self or next switch-in next turn",
+    "healpulse": "RECOVER — heals target (doubles support)",
+    "healingwish": "SACRIFICE — faints self, full-heals next switch-in",
+    "milkdrink": "RECOVER — restores 50% HP (sustain)",
+    # --- Drain / leech (chip + sustain) ---
+    "drainingkiss": "DRAIN — damages and heals ~75% of damage dealt",
+    "gigadrain": "DRAIN — damages and heals ~50% of damage dealt",
+    "hornleech": "DRAIN — damages and heals ~50% of damage dealt",
+    "leechseed": "LEECH — drains foe HP each turn (stall)",
+    # --- Pivot (preserve momentum / scouting) ---
+    "uturn": "PIVOT — attacks then switches (preserves momentum)",
+    "voltswitch": "PIVOT — attacks then switches (preserves momentum)",
+    "flipturn": "PIVOT — attacks then switches (preserves momentum)",
+    "partingsot": "PIVOT — lowers foe Atk then switches",
+    "chillyreception": "PIVOT — sets Snow then switches",
+    "shedtail": "PIVOT — creates Substitute then switches",
+    "teleport": "PIVOT — slow switch (brings in a teammate safely)",
+    # --- Disruption / item / protect ---
+    "knockoff": "ITEM REMOVAL — removes foe's item (−damage/utility)",
+    "trick": "ITEM SWAP — trades items (can cripple a choiced/setup foe)",
+    "substitute": "DECOY — blocks status/one hit (stall/scout)",
+    "protect": "PROTECT — blocks all hits one turn (scout/stall/Stall damage)",
+    "detect": "PROTECT — blocks all hits one turn (scout/stall)",
+    "kingsshield": "PROTECT — blocks hits, lowers foe Atk on contact",
+    "burningbulwark": "PROTECT — blocks hits + burns contact attackers",
+    "banefulbunker": "PROTECT — blocks hits + poisons contact attackers",
+    "spikyshield": "PROTECT — blocks hits + damages contact attackers",
+    # --- Stat-lowering on opponent ---
+    "mysticalfire": "STAT DROP — lowers foe SpA (softens special threat)",
+    "snarl": "STAT DROP — lowers foe SpA",
+    "featherdance": "STAT DROP — −2 foe Atk",
+    "growl": "STAT DROP — −1 foe Atk",
+    "intimidate": "ABILITY — −1 foe Atk on entry",
+    "faketears": "STAT DROP — −2 foe SpD",
+    "leer": "STAT DROP — −1 foe Def",
+    # --- Other utility ---
+    "tidyup": "SETUP+CLEAR — +1 Atk/Spe, removes hazards",
+    "courtchange": "UTILITY — swaps hazards/screens between sides",
+    "destinybond": "REVENGE — if user faints next turn, foe also faints",
+    "perishsong": "STALL — both active faint in 3 turns (forces switches)",
+    "trickroom": "FIELD — reverses turn order for 5 turns (slow team enabler)",
+}
+
+
+def _labeled_move_choices(battle) -> list:
+    out = []
+    for move in battle.available_moves:
+        mid = str(move.id).lower().replace(" ", "")
+        label = _STATUS_STRATEGIC_LABEL.get(mid)
+        out.append(f"{move.id} [{label}]" if label else move.id)
+    return out
+
+
 def get_avail_actions(sim: LocalSim, battle: Battle) -> str:
-    move_choices = [move.id for move in battle.available_moves]
+    move_choices = _labeled_move_choices(battle)
 
     # add gimmick action to available actions
     # if battle._data.gen == 8:
@@ -1072,6 +1240,14 @@ def state_translate(
         )
 
     battle_prompt = context_prompt + " Current battle state:\n"
+
+    # EXP-058: surface the current weather/terrain as a readable fact so the
+    # model can apply its pretrained rules to this battle. Without this the
+    # field state is only a damage-calc input (_apply_dynamic_calcs_to_move),
+    # so e.g. a Swift Swim mon and "it is raining now" never get connected.
+    field_label = _format_field_state(battle)
+    if field_label:
+        battle_prompt += field_label + "\n"
 
     # number of fainted pokemon
     opponent_fainted_num = 0
@@ -1475,7 +1651,7 @@ def state_translate(
             move_prompt += f",Dynamic:{dynamic_info}"
         move_prompt += "\n"
 
-    move_choices = [move.id for move in battle.available_moves]
+    move_choices = _labeled_move_choices(battle)
     action_prompt = f" Your current Pokemon: {battle.active_pokemon.species}.\nChoose only from the following action choices:\n"
     action_prompt_move = ""
     if len(move_choices) > 0:
@@ -2323,7 +2499,7 @@ def state_translate2(
             move_prompt += f",Dynamic:{dynamic_info}"
         move_prompt += "\n"
 
-    move_choices = [move.id for move in battle.available_moves]
+    move_choices = _labeled_move_choices(battle)
     action_prompt = f" Your current Pokemon: {battle.active_pokemon.species}.\nChoose only from the following action choices:\n"
     action_prompt_move = ""
     if len(move_choices) > 0:

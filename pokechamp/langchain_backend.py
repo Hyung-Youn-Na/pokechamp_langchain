@@ -22,6 +22,7 @@ Usage::
 """
 
 import json
+import logging
 import os
 import uuid
 from typing import Any, Dict, List, Optional, Sequence
@@ -145,6 +146,11 @@ class OllamaChatModel(BaseChatModel):
     temperature: float = 0.7
     num_ctx: int = 8192
     num_predict: int = 8192
+    # EXP-060: ollama thinking mode. glm-5.1:cloud supports it (verified) —
+    # the model reasons over game rules (e.g. Drizzle-before-Swift-Swim) in
+    # the thinking phase, producing a better final answer without injecting
+    # rules into the prompt. Off by default; toggled on for teampreview only.
+    think: bool = False
 
     class Config:
         arbitrary_types_allowed = True
@@ -190,7 +196,7 @@ class OllamaChatModel(BaseChatModel):
             messages=ollama_messages,
             tools=ollama_tools,
             options=options,
-            think=False,
+            think=self.think,
             stream=False,
         )
 
@@ -201,6 +207,12 @@ class OllamaChatModel(BaseChatModel):
         if hasattr(response, "message"):
             if hasattr(response.message, "content"):
                 content = response.message.content or ""
+            # EXP-064 / problem-01: capture the thinking trace surfaced by
+            # OllamaChatModel when think=True, so reasoning is observable.
+            # Empty when think=False — pure observability, no behaviour change.
+            thinking = ""
+            if hasattr(response.message, "thinking"):
+                thinking = response.message.thinking or ""
             # Extract tool calls if present
             if hasattr(response.message, "tool_calls") and response.message.tool_calls:
                 for tc in response.message.tool_calls:
@@ -245,6 +257,10 @@ class OllamaChatModel(BaseChatModel):
             content=content,
             tool_calls=tool_calls,
             usage_metadata=usage_metadata if usage_metadata else None,
+            # EXP-064 / problem-01: surface the thinking trace on the message so
+            # LLMLoggingCallback can log it. Empty dict (not None) when thinking
+            # is off — langchain_core requires response_metadata to be a dict.
+            response_metadata={"thinking": thinking} if thinking else {},
         )
 
         return ChatResult(generations=[ChatGeneration(message=ai_message)])
@@ -281,6 +297,7 @@ class LangChainBackend:
         model_spec: str,
         temperature: float = 0.3,
         max_tokens: int = 8192,
+        think: bool = False,
         **kwargs,
     ):
         """Initialize with a LangChain model specifier.
@@ -292,22 +309,31 @@ class LangChainBackend:
                 model.  Defaults to 0.3.
             max_tokens: Maximum number of tokens the model may generate.
                 Defaults to 8192.
+            think: Ollama thinking-mode flag (EXP-060). Exposed at the
+                backend level (EXP-060 feedback A1) so a caller can build a
+                SEPARATE ``think=True`` backend instance (teampreview) next
+                to a ``think=False`` one (in-turn graph), instead of mutating
+                a shared ``chat_model.think`` at runtime. No-op for non-Ollama
+                providers (LangChain standard models do not expose it).
             **kwargs: Extra keyword arguments forwarded to
                 ``init_chat_model`` (non-Ollama providers only).
         """
         self.model_spec = model_spec
         self.temperature = temperature
         self.max_tokens = max_tokens
+        self.think = think
 
         if _is_ollama_spec(model_spec):
             # Extract model name after "ollama:" prefix
-            model_name = model_spec[len("ollama:"):]
+            model_name = model_spec[len("ollama:") :]
             self.chat_model = OllamaChatModel(
                 model=model_name,
                 temperature=temperature,
                 num_predict=max_tokens,
+                think=think,
             )
         else:
+            # non-Ollama: ``think`` is a no-op (standard models do not expose it)
             self.chat_model = init_chat_model(
                 model_spec,
                 temperature=temperature,
@@ -338,7 +364,25 @@ class LangChainBackend:
         ``GPTPlayer.get_LLM_action()``, ensuring drop-in compatibility with
         ``LLMPlayer.get_LLM_action()`` which unpacks exactly these three
         values.
+
+        .. warning::
+            ``model`` is IGNORED — this backend always invokes the
+            ``chat_model`` pinned at construction. This signature exists only
+            for drop-in compatibility with ``LLMPlayer``. To call a DIFFERENT
+            model (e.g. a teampreview critic), build a separate
+            ``LangChainBackend`` instance instead of passing ``model=``
+            (EXP-059 self-criticism trap). A one-shot warning is logged on the
+            first non-default ``model`` to surface accidental misuse.
         """
+        if model != "gpt-4o" and not getattr(self, "_model_arg_warned", False):
+            logging.getLogger(__name__).warning(
+                "LangChainBackend.get_LLM_action ignores model=%r and always "
+                "uses this backend's own chat_model; pass a SEPARATE "
+                "LangChainBackend instance for a different model "
+                "(EXP-059 no-op trap).",
+                model,
+            )
+            self._model_arg_warned = True
         if stop is None:
             stop = []
 
@@ -387,7 +431,18 @@ class LangChainBackend:
 
         This mirrors ``GPTPlayer.get_LLM_query()`` for compatibility with
         code paths that use the query interface (e.g. minimax value eval).
+
+        .. warning::
+            ``model`` is IGNORED (see ``get_LLM_action``); build a separate
+            ``LangChainBackend`` for a different model.
         """
+        if model != "gpt-4o" and not getattr(self, "_model_arg_warned", False):
+            logging.getLogger(__name__).warning(
+                "LangChainBackend.get_LLM_query ignores model=%r; pass a "
+                "SEPARATE LangChainBackend instance for a different model.",
+                model,
+            )
+            self._model_arg_warned = True
         if stop is None:
             stop = []
 

@@ -190,11 +190,17 @@ def _build_active_state(
         if raw_tera is not None:
             tera_type = _normalize_id(getattr(raw_tera, "name", str(raw_tera)))
 
+    # NOTE: max_hp is intentionally NOT sent. poke_env reports opponent HP on a
+    # 0-100 Showdown percent scale (opp max_hp == 100, not absolute HP). Sending
+    # it made the oracle worker's applyActiveState() overwrite the dex-based real
+    # maxhp (Ogerpon-Wellspring 301 / Clodsire 401 / Blissey 651) with 100, so
+    # any damage >= 100 became a false is_ohko (EXP-050a 100% OHKO root cause).
+    # Without max_hp, applyActiveState keeps the dex maxhp and scales hp from
+    # hp_pct alone — correct for both own (EV-unknown → dex default) and opp.
     return {
         "species_id": species,
         "level": getattr(pokemon, "level", 100),
         "hp_pct": hp_pct,
-        "max_hp": max_hp,
         "status": _map_status(getattr(pokemon, "status", None)),
         "volatiles": _map_volatiles(getattr(pokemon, "effects", None)),
         "boosts": _map_boosts(getattr(pokemon, "boosts", None)),
@@ -239,10 +245,42 @@ def _pack_pokemon(pokemon: Any) -> str:
         parts.append(",".join(_normalize_id(mid) for mid in moves))
     else:
         parts.append("")
-    # nature (not available in poke_env for opponent Pokémon)
-    parts.append("")
-    # evs (not available — leave empty)
-    parts.append("")
+    # nature / evs / ivs / level — must be EXPLICIT. Leaving them empty makes
+    # the packed string unparseable by Showdown ``Teams.unpack``, which then
+    # silently falls back to a random demo team (Girafarig/Swanna/...) so the
+    # oracle computes damage for the WRONG pokemon (EXP-050a root cause:
+    # oracle returned Pelipper U-turn -> Ogerpon-W OHKO from a random matchup).
+    # NOTE: poke_env does NOT expose evs/nature/ivs for own OR opp — Pokemon has
+    # base_stats/level/max_hp but NO evs/nature/ivs property (verified by full
+    # property list). So getattr below ALWAYS returns None for both → both fall
+    # back to neutral (Serious / 0 EV / perfect IV / level 100). Stats themselves
+    # are NOT zero (Showdown computes them from dex base + Lv100 + IV31 + EV0);
+    # only the EV contribution is missing. This distorts absolute damage BOTH
+    # ways: own attackers hit too soft (no EV), opp walls take too much (no
+    # HP/Def EV). See EXP-050a §2.1 (정정2).
+    # EXP-050d: recover nature/EV/IV from the team pack (_own_pack_set) for OWN
+    # Pokemon — poke_env exposes no evs/nature/ivs property (the EV=0 damage
+    # distortion, EXP-050a §2.1 정정2). Opp has no pack → neutral fallback.
+    pack = getattr(pokemon, "_own_pack_set", None)
+    nature = (getattr(pack, "nature", None) if pack else None) or getattr(
+        pokemon, "nature", None
+    )
+    parts.append(_normalize_id(nature) if nature else "serious")
+    pack_evs = getattr(pack, "evs", None) if pack else None
+    if isinstance(pack_evs, list) and len(pack_evs) >= 6:
+        # TeambuilderPokemon.evs is indexed [hp,atk,def,spa,spd,spe] (STATS_TO_IDX)
+        parts.append(",".join(str(pack_evs[i]) for i in range(6)))
+    else:
+        evs = getattr(pokemon, "evs", None)
+        if isinstance(evs, dict):
+            parts.append(
+                ",".join(
+                    str(evs.get(k, 0))
+                    for k in ("hp", "atk", "def", "spa", "spd", "spe")
+                )
+            )
+        else:
+            parts.append("0,0,0,0,0,0")
     # gender
     gender = getattr(pokemon, "gender", None)
     if gender is not None:
@@ -251,13 +289,26 @@ def _pack_pokemon(pokemon: Any) -> str:
         parts.append(gender_str[0].upper() if gender_str else "")
     else:
         parts.append("")
-    # ivs (not available — leave empty)
-    parts.append("")
+    # ivs — perfect (31) when unknown
+    pack_ivs = getattr(pack, "ivs", None) if pack else None
+    if isinstance(pack_ivs, list) and len(pack_ivs) >= 6:
+        parts.append(",".join(str(pack_ivs[i]) for i in range(6)))
+    else:
+        ivs = getattr(pokemon, "ivs", None)
+        if isinstance(ivs, dict):
+            parts.append(
+                ",".join(
+                    str(ivs.get(k, 31))
+                    for k in ("hp", "atk", "def", "spa", "spd", "spe")
+                )
+            )
+        else:
+            parts.append("31,31,31,31,31,31")
     # shiny
     parts.append("S" if getattr(pokemon, "shiny", False) else "")
-    # level
+    # level — always explicit (empty level contributed to the unpack failure)
     level = getattr(pokemon, "level", 100)
-    parts.append(str(level) if level != 100 else "")
+    parts.append(str(level))
     # happiness (not available)
     parts.append("")
 
@@ -332,26 +383,42 @@ def _determine_sides(
     """
     player_role = getattr(battle, "player_role", "p1")
 
-    # Determine which side the user belongs to
-    user_species = _normalize_id(getattr(user, "species", ""))
+    # Determine the user's side by OBJECT IDENTITY, not species+active.
+    # A bench/switch-in Pokemon is NOT active (active=False), so the old
+    # active-only species match misclassified a bench attacker as an
+    # opponent (falling through to the opponent_team search). The user
+    # object passed from the tools always comes from ctx.battle.team /
+    # active_pokemon, so identity membership is authoritative and works
+    # for both active and bench attackers (EXP-071).
     user_side = player_role  # default: user is on player's side
-
-    # Check if user is in the player's team
     player_team = getattr(battle, "team", {})
-    if isinstance(player_team, dict):
-        for _key, mon in player_team.items():
-            if getattr(mon, "active", False):
-                if _normalize_id(getattr(mon, "species", "")) == user_species:
-                    user_side = player_role
-                    break
+
+    def _team_has_identity(team: Any, obj: Any) -> bool:
+        if isinstance(team, dict):
+            return any(mon is obj for mon in team.values())
+        return False
+
+    def _team_has_species(team: Any, species: str) -> bool:
+        if isinstance(team, dict):
+            return any(
+                _normalize_id(getattr(mon, "species", "")) == species
+                for mon in team.values()
+            )
+        return False
+
+    if user is not None:
+        if _team_has_identity(player_team, user):
+            user_side = player_role
         else:
-            # Not found in player team — check opponent team
+            # Not a player-team object by identity (e.g. an opponent mon
+            # passed as the user to estimate incoming damage). Fall back to
+            # a species match across both teams to place it correctly.
+            user_species = _normalize_id(getattr(user, "species", ""))
             opp_team = getattr(battle, "opponent_team", {})
-            if isinstance(opp_team, dict):
-                for _key, mon in opp_team.items():
-                    if _normalize_id(getattr(mon, "species", "")) == user_species:
-                        user_side = "p2" if player_role == "p1" else "p1"
-                        break
+            if _team_has_species(opp_team, user_species) and not _team_has_species(
+                player_team, user_species
+            ):
+                user_side = "p2" if player_role == "p1" else "p1"
 
     target_side = "p2" if user_side == "p1" else "p1"
 

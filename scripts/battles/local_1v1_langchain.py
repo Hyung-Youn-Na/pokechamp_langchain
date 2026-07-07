@@ -130,7 +130,50 @@ parser.add_argument("--opponent_api_key", type=str, default="")
 parser.add_argument("--enable_dynamic_flags", action="store_true", default=False)
 parser.add_argument("--enable_dynamic_calcs", action="store_true", default=False)
 parser.add_argument("--enable_showdown_oracle", action="store_true", default=False)
+parser.add_argument(
+    "--oracle_backend",
+    choices=["damagecalc", "showdown", "compare"],
+    default="damagecalc",
+    help=(
+        "damage backend used when --enable_showdown_oracle is on: "
+        "damagecalc (default, @smogon/calc) | showdown (재현/compare용) | compare (both, log diff)"
+    ),
+)
 parser.add_argument("--enable_llm_lead_selection", action="store_true", default=False)
+parser.add_argument(
+    "--critic_backend",
+    type=str,
+    default="",
+    help=(
+        "EXP-059 / EXP-060 feedback A2: second LLM that reviews the teampreview "
+        "team_order / my_plan for internal consistency (generic — no hardcoded "
+        "rules). Empty (default) = disabled. A stronger reviewer (e.g. "
+        "gemini-2.5-pro) avoids sharing the lead model's blind spots. Now built "
+        "as a separate LangChainBackend instance (was a model string no-op'd "
+        "by get_LLM_action — the EXP-059 self-criticism trap)."
+    ),
+)
+parser.add_argument(
+    "--preview_backend",
+    type=str,
+    default="",
+    help=(
+        "EXP-060 feedback A1: backend used for the teampreview oneshot. Empty "
+        "(default) = same model as --player_backend but with thinking ON "
+        "(separate instance, isolated from the in-turn graph). Set to a "
+        "different model to run teampreview on a stronger / cheaper model."
+    ),
+)
+parser.add_argument(
+    "--disable_plan_reconcile",
+    action="store_true",
+    default=False,
+    help=(
+        "EXP-060 feedback B2: disable the plan_reconcile node (route the tool "
+        "loop straight to strategy_synthesis). Default OFF → reconcile ON. "
+        "Used to ablate the lever (C1 = refactor only)."
+    ),
+)
 
 # Team composition mode. "fixed" isolates matchups across ablations so a metric
 # delta reflects the code change, not team composition noise (see
@@ -167,6 +210,12 @@ parser.add_argument(
 )
 
 args = parser.parse_args()
+
+# Damage backend selection (effective only when --enable_showdown_oracle is on).
+# compare mode runs both backends, logs the diff, and returns the showdown result.
+from pokechamp.oracle_backend import set_default_backend
+
+set_default_backend(args.oracle_backend)
 
 # Set random seed if provided
 if args.seed is not None:
@@ -240,13 +289,26 @@ def _get_langchain_player(
     enable_dynamic_calcs: bool = False,
     enable_showdown_oracle: bool = False,
     enable_llm_lead_selection: bool = False,
+    critic_backend: str = "",
     max_tool_calls: int = 5,
     memory_mode: str = "off",
     memory_store: str = None,
+    preview_backend: str = "",
+    enable_plan_reconcile: bool = True,
 ):
     """Create a LangChainPlayer for LangGraph-based algorithms."""
     from pokechamp.langchain_backend import LangChainBackend
     from pokechamp.langchain_player import LangChainPlayer
+
+    def _to_spec(b: str) -> str:
+        """Map a backend string to a LangChain provider spec."""
+        if "gpt" in b and not b.startswith("openai/"):
+            return f"openai:{b}"
+        if "gemini" in b:
+            return f"google_genai:{b}"
+        if b.startswith("ollama/"):
+            return f"ollama:{b.replace('ollama/', '')}"
+        return f"openrouter:{b}"
 
     # Bounded-memory (L4/L5) service: None for off, a read-only service for
     # read_only. Telemetry is written to <log_dir>/memory/decisions.jsonl;
@@ -279,25 +341,51 @@ def _get_langchain_player(
             memory_schema_version = None
 
     server_config = None
+    # Port isolation (infra, not an experiment variable): when SHOWDOWN_PORT is
+    # set, connect to a Showdown instance on that port instead of the default
+    # 8000 — used to run an experiment on a second server (e.g. alongside
+    # another running experiment) without contention.
+    _showdown_port = os.environ.get("SHOWDOWN_PORT")
+    if _showdown_port:
+        from poke_env.ps_client.server_configuration import ServerConfiguration
+
+        server_config = ServerConfiguration(
+            f"localhost:{_showdown_port}",
+            "https://play.pokemonshowdown.com/action.php?",
+        )
+        # Opponent path: get_llm_player (online=False) passes
+        # server_configuration=None, so LLMPlayer falls back to
+        # LocalhostServerConfiguration (player.py:119). Patch the module
+        # global so BOTH player (explicit server_config) and opponent
+        # (fallback) land on the isolated port.
+        import poke_env.player.player as _player_mod
+
+        _player_mod.LocalhostServerConfiguration = server_config
     USERNAME = name
     PASSWORD = ""
 
-    # Map backend string to LangChain provider spec
-    if "gpt" in backend and not backend.startswith("openai/"):
-        model_spec = f"openai:{backend}"
-    elif "gemini" in backend:
-        model_spec = f"google_genai:{backend}"
-    elif backend.startswith("ollama/"):
-        model_spec = f"ollama:{backend.replace('ollama/', '')}"
-    else:
-        model_spec = f"openrouter:{backend}"
-
-    # Create LangChainBackend
+    # Create LangChainBackend (in-turn graph, think=False)
+    model_spec = _to_spec(backend)
     lc_backend = LangChainBackend(
         model_spec,
         temperature=args.temperature,
         max_tokens=args.max_tokens,
     )
+
+    # EXP-060 feedback A2: critic as a SEPARATE LangChainBackend instance.
+    # Was a model string that get_LLM_action silently ignored (EXP-059 trap),
+    # so the critic always ran on the player's own model.
+    critic_obj = None
+    if critic_backend:
+        critic_obj = LangChainBackend(
+            _to_spec(critic_backend),
+            temperature=args.temperature,
+            max_tokens=1024,
+        )
+
+    # EXP-060 feedback A1: preview backend spec. Empty → the player builds a
+    # think=True clone of the player backend internally (EXP-060 default).
+    preview_spec = _to_spec(preview_backend) if preview_backend else None
 
     player = LangChainPlayer(
         battle_format=battle_format,
@@ -315,8 +403,11 @@ def _get_langchain_player(
         enable_dynamic_calcs=enable_dynamic_calcs,
         enable_showdown_oracle=enable_showdown_oracle,
         enable_llm_lead_selection=enable_llm_lead_selection,
+        critic_backend=critic_obj,
+        preview_backend=preview_spec,
         max_tool_calls=max_tool_calls,
         memory_service=memory_service,
+        enable_plan_reconcile=enable_plan_reconcile,
     )
     player._memory_snapshot_hash = memory_snapshot_hash
     player._memory_schema_version = memory_schema_version
@@ -352,9 +443,12 @@ async def main():
             enable_dynamic_calcs=args.enable_dynamic_calcs,
             enable_showdown_oracle=args.enable_showdown_oracle,
             enable_llm_lead_selection=args.enable_llm_lead_selection,
+            critic_backend=args.critic_backend,
             max_tool_calls=args.max_tool_calls,
             memory_mode=args.memory_mode,
             memory_store=args.memory_store,
+            preview_backend=args.preview_backend,
+            enable_plan_reconcile=(not args.disable_plan_reconcile),
         )
     else:
         player = get_llm_player(
@@ -411,6 +505,8 @@ async def main():
         if fixed_combo is not None:
             player.update_team(fixed_combo.player_at(0))
             opponent.update_team(fixed_combo.opponent_at(0))
+            if hasattr(player, "set_own_pack"):
+                player.set_own_pack(fixed_combo.player_sets_at(0))
         elif player_teamloader is None or opponent_teamloader is None:
             player.update_team(load_random_team(id=None, vgc=False))
             opponent.update_team(load_random_team(id=None, vgc=False))
@@ -502,6 +598,8 @@ async def main():
                 # Battle 0 was staged before the loop; here we stage battle i+1.
                 player.update_team(fixed_combo.player_at(i + 1))
                 opponent.update_team(fixed_combo.opponent_at(i + 1))
+                if hasattr(player, "set_own_pack"):
+                    player.set_own_pack(fixed_combo.player_sets_at(i + 1))
             elif "vgc" in args.battle_format:
                 player.update_team(load_random_team(id=None, vgc=True))
                 opponent.update_team(load_random_team(id=None, vgc=True))
@@ -620,6 +718,9 @@ async def main():
             "enable_dynamic_calcs": args.enable_dynamic_calcs,
             "enable_showdown_oracle": args.enable_showdown_oracle,
             "enable_llm_lead_selection": args.enable_llm_lead_selection,
+            "critic_backend": args.critic_backend,
+            "preview_backend": args.preview_backend,
+            "plan_reconcile": (not args.disable_plan_reconcile),
             "team_mode": args.team_mode,
             "team_manifest": args.team_manifest,
             "team_manifest_hash": (
