@@ -1,0 +1,740 @@
+diff --git a/AGENTS.md b/AGENTS.md
+index 1363038..1f24a62 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -1,62 +1,123 @@
+ # Repository Guidelines
+ 
+-## Project Structure & Module Organization
++This is a **LangChain/LangGraph fork of PokéChamp** layered on top of the original ICML '25 battle-agent codebase. It keeps the original battle engine and LLM/minimax layer intact and adds a new `LangChainPlayer`/`LangGraph` agent layer.
+ 
++## Project Structure
++
++```
++pokechamp/           # LLM player layer: prompts, backends, minimax, data cache
++  agents/            # LangGraph workflows: react, io_langchain, cot_langchain
++  langchain_backend.py, langchain_player.py  # new LangChain/LangGraph entry points
++poke_env/            # Battle engine (LLM-independent): Showdown protocol, state, LocalSim
++bayesian/            # Bayesian opponent prediction
++bots/                # Custom bots: <name>_bot.py → bot name <name>, inherits LLMPlayer
++scripts/battles/     # local_1v1.py, local_1v1_langchain.py, human_agent_1v1.py, showdown_ladder.py
++scripts/evaluation/  # Cross-evaluation with WHR
++scripts/training/    # Dataset processing
++tests/               # Pytest suite (markers: bayesian, moves, teamloader, oracle, slow)
++pokemon-showdown/    # Vendored Showdown server (do not modify)
++common.py            # Bot registry, canonical prompt_algos list, random seeds
++```
++
++## Build / Dependency Commands
++
++- Use **uv** (Python 3.10+). Non-interactive shells may not have `~/.local/bin` on `PATH`; add `export PATH="$HOME/.local/bin:$PATH"` if `uv` is missing.
++- `uv sync` prunes extras. To keep all optional groups installed, run them in a single command:
++  ```sh
++  uv sync --extra langchain --extra dev   # base + LangGraph + lint/typecheck
++  ```
++- Running only `uv sync` later will remove the `langchain`/`dev` extras.
++
++## Running Battles
++
++A local Pokémon Showdown server on **port 8000** is required:
++
++```sh
++# clone jakegrigsby/pokemon-showdown, npm install, copy config/config-example.js → config/config.js,
++# then node pokemon-showdown start --no-security
+ ```
+-pokechamp/          # LLM player layer — prompts, backends, minimax search, data caching
+-poke_env/           # Battle engine (LLM-independent) — Showdown protocol, state tracking, LocalSim
+-bayesian/           # Bayesian prediction — opponent team/move/item/EV prediction
+-bots/                # Bot implementations (<name>_bot.py → bot name <name>, inherits LLMLayer)
+-scripts/battles/     # Battle runners (local_1v1, human_agent_1v1, showdown_ladder)
+-scripts/evaluation/  # Cross-evaluation with WHR rating
+-scripts/training/    # Dataset processing for 2M battle replay dataset
+-tests/               # Pytest test suite (markers: bayesian, moves, teamloader, oracle, slow)
+-pokemon-showdown/    # Vendored Pokémon Showdown server (TypeScript/Node.js)
+-resource/            # Static game data and assets
+-common.py            # Shared config: bot registry, prompt algorithms, random seeds
++
++### Legacy entry point (`local_1v1.py` is a symlink to `scripts/battles/local_1v1.py`)
++
++```sh
++uv run python local_1v1.py --player_name pokechamp --opponent_name abyssal
++uv run python local_1v1.py --player_prompt_algo minimax --player_backend gpt-4o --opponent_name abyssal
+ ```
+ 
+-## Build, Test, and Development Commands
++### LangGraph entry point
+ 
+ ```sh
+-uv sync                                                                # Install dependencies
+-uv run python scripts/battles/local_1v1.py --player_name pokechamp --opponent_name abyssal  # Run a battle
+-uv run python run_with_timeout_vgc.py --continuous --max-concurrent 2  # VGC double battles
+-uv run python scripts/evaluation/evaluate_gen9ou.py                    # Evaluation
+-uv run pytest tests/                                                   # All tests
+-uv run pytest tests/ -m bayesian                                       # By marker
+-uv run pytest tests/ -m oracle                                         # Oracle integration tests
+-uv run black . && uv run flake8 . && uv run mypy .                     # Lint & typecheck
++uv run python scripts/battles/local_1v1_langchain.py \
++  --player_prompt_algo react --player_backend gemini-2.5-flash --opponent_name abyssal
+ ```
+ 
+-Requires a local Pokémon Showdown server on port 8000. API keys via env vars: `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `GOOGLE_API_KEY`.
++### Other runners
+ 
+-## Architecture
++```sh
++uv run python run_with_timeout_vgc.py --continuous --max-concurrent 2
++uv run python scripts/evaluation/evaluate_gen9ou.py
++uv run python scripts/battles/showdown_ladder.py --USERNAME $USER --PASSWORD $PASS
++```
+ 
+-Three-layer design: **poke_env** (battle engine, `LocalSim` for minimax search) → **pokechamp** (`LLMPlayer` orchestrates prompt generation via `prompts.py`, LLM backends, minimax via `minimax_optimizer.py`) → **bayesian** (opponent prediction via `pokemon_predictor.py`).
++## Prompt Algorithms
+ 
+-Core flow: `local_1v1.py` → `LLMPlayer(prompt_algo, backend)` → `choose_move()` → text prompt → LLM backend → parsed action → Showdown server.
++- Legacy (`common.prompt_algos`): `io`, `sc`, `cot`, `tot`, `minimax`, `heuristic`, `max_power`, `one_step`, `random`, `mcp`.
++- LangGraph-only (use `local_1v1_langchain.py`): `react`, `io_langchain`, `cot_langchain`.
++- `LangChainPlayer` delegates legacy algos back to `LLMPlayer.choose_move()`, so existing behavior is preserved.
++
++## LLM Backend Dispatch
++
++`--player_backend` string selects both player class and required env var (logic in `pokechamp/llm_player.py`):
++
++- Native (no `provider/` prefix): bare `gpt-*` → `GPTPlayer` (`OPENAI_API_KEY`); any string containing `gemini` → `GeminiPlayer` (`GEMINI_API_KEY`, `google/` prefix ignored); `ollama/*` → `OllamaPlayer` (`OLLAMA_API_KEY` for Ollama Cloud, none for local daemon); `vllm/*`, `featherless/*` → own players.
++- OpenRouter (`provider/` slug, except Gemini): routes to `OpenRouterPlayer` (`OPENROUTER_API_KEY`). Anthropic has no native backend; use `anthropic/claude-*` via OpenRouter.
++- LangChain backend (`local_1v1_langchain.py`): uses **colon** specs `provider:model` (e.g. `openai:gpt-4o`, `google_genai:gemini-2.5-flash`, `ollama:glm-5.1:cloud`, `openrouter:anthropic/claude-sonnet-4-5`) — different from the legacy slash syntax.
++- API keys are loaded from `.env` (see `.env.example`). Never commit `passwords.json`, `passwords_vgc.json`, or `.env`.
++
++## Testing
++
++```sh
++uv run pytest tests/                              # all tests
++uv run pytest tests/ -m bayesian                    # by marker (also: moves, teamloader, oracle, slow)
++uv run pytest tests/test_move_normalization.py::TestClass::test_method   # single test
++```
++
++Important pytest caveats:
++
++- Always pass an explicit test path. Bare `uv run pytest` scans the entire repo, including `backups/` (old experiment snapshots with stray test files), and aborts on collection errors.
++- `pytest.ini` uses `[tool:pytest]`, which `pytest.ini` does not fully parse, so only `slow`, `integration`, `bayesian`, `moves`, `teamloader` actually register; `--strict-markers` and `asyncio_mode=auto` do not apply. Marks like `asyncio` and `oracle` warn but still work for `-m` selection.
++- Async-marked tests currently fail because `pytest-asyncio` is not installed (only `anyio` is present). Sync tests (e.g. `-m moves`) run fine.
++- `oracle` tests additionally require building the Node oracle worker.
++
++## Lint / Typecheck
++
++```sh
++uv run black .
++uv run flake8 .
++uv run mypy .
++```
+ 
+-Prompt algorithms (`--player_prompt_algo`): `io`, `sc`, `cot`, `tot`, `minimax`, `heuristic`, `max_power`, `one_step`, `random`, `mcp`.
++- Black line length is 88 (set in `pyproject.toml`).
++- `mypy .` currently fails on duplicate modules under `backups/code_state/...` unless `backups/` is excluded. Run on specific packages when needed.
+ 
+-## Coding Style & Naming Conventions
++## Coding & Workflow Conventions
+ 
+-- Python 3.10+, managed with **uv**, formatted with **Black** (line-length 88).
+-- Linting: `flake8`. Type checking: `mypy`.
+-- Bot naming: `<name>_bot.py` in `bots/`, class inherits `LLMPlayer`.
+-- LLM backends: follow `pokechamp/gpt_player.py` interface.
++- Format: Black (88), lint flake8, typecheck mypy.
++- New custom bot: create `bots/<name>_bot.py`, inherit `LLMPlayer`; auto-registered via `common.get_available_bots()` and becomes a valid `--player_name`/`--opponent_name`.
++- New LLM backend: follow the `pokechamp/gpt_player.py` interface.
++- `poke_env/` is LLM-independent; do not introduce `pokechamp` imports there.
+ - `pokemon-showdown/` is vendored — do not modify upstream code.
++- Commits: `<type>: <description>` (`feat`, `fix`, `clean`). Keep atomic.
++- This repo has no `.git/` at the workspace root (the vendored `pokemon-showdown/` is itself a git submodule-like checkout). The `local_1v1.py` experiment hooks import `_experiment_meta` from `scripts/battles/` and write per-run patches/JSON into `battle_log/` and `.temp/experiments/`.
+ 
+-## Testing Guidelines
++## Fork-Specific Experiment Features
+ 
+-- Framework: **pytest** 6.0+ with `pytest-asyncio` (auto mode), strict markers and config.
+-- File/class/function naming: `tests/test_*.py`, `Test*`, `test_*`.
+-- Registered markers: `bayesian`, `moves`, `teamloader`, `oracle`, `slow`, `integration`, `unit`, `smoke`, `asyncio`.
+-- Config: `pytest.ini` + `pyproject.toml`. Timeout: 300s.
++`local_1v1.py` records per-battle metrics and writes a per-run dirty patch + JSON metadata. Optional flags:
+ 
+-## Commit & Pull Request Guidelines
++- `--enable_dynamic_flags` — dynamic move flag annotations in prompts.
++- `--enable_dynamic_calcs` — dynamic type/power/priority calculations (requires `--enable_dynamic_flags`).
++- `--enable_showdown_oracle` — Showdown oracle for move-outcome prediction (requires Node.js).
++- `--enable_llm_lead_selection` — LLM-based lead selection during team preview.
++- `--team_mode fixed --team_manifest PATH` — deterministic manifest-driven teams for isolating metric deltas.
+ 
+-- Format: `<type>: <description>` (e.g., `feat: add oracle integration tests`).
+-- Common types: `feat`, `fix`, `clean`.
+-- Keep commits focused and atomic. Link related issues in PR descriptions.
+-- Never commit secrets — `passwords.json`, `passwords_vgc.json`, and `.env` files are gitignored.
++See `CLAUDE.md` and `experiment-context.md` for deeper fork context.
+diff --git a/experiment-context.md b/experiment-context.md
+index e36fac6..235c35b 100644
+--- a/experiment-context.md
++++ b/experiment-context.md
+@@ -60,7 +60,7 @@
+ ### 명령어 안내 (사용자 직접 실행)
+ 
+ ```sh
+-uv run python scripts/battles/local_1v1.py \
++OLLAMA_API_KEY= uv run python scripts/battles/local_1v1.py \
+   --player_name pokechamp \
+   --player_prompt_algo minimax \
+   --player_backend ollama/glm-5.1:cloud \
+@@ -74,10 +74,10 @@ uv run python scripts/battles/local_1v1.py \
+ 
+ **사전 조건**:
+ - Pokémon Showdown 서버가 `localhost:8000`에서 실행 중
+-- Ollama Cloud 인증 설정 완료 (default 모델: `glm-5.1:cloud`, 별도 지정 없으면 이 모델 사용)
++- **로컬 Ollama daemon** (`127.0.0.1:11434`)이 `glm-5.1:cloud`를 서빙 — 로컬 daemon이 Ollama Cloud 원격 모델을 프록시하므로 클라이언트 인증 불필요. 실행 시 **`OLLAMA_API_KEY=` (빈 값) prefix 필수**: `OLLAMA_API_KEY`가 env에 있으면 `langchain_backend`(`pokechamp/langchain_backend.py:56-64`)가 `https://ollama.com` Cloud로 라우팅하고 Cloud 키 만료로 **401 Unauthorized** 발생(2026-07-08 확인). 빈 값이면 `localhost:11434` 로컬 daemon으로 폴백. `ollama list` 로 `glm-5.1:cloud` 모델 확인 가능.
+ - `uv sync` 완료
+ 
+-> **모델 정책**: `--player_backend`는 Ollama Cloud의 자유 모델 중 선택. 별도 지정이 없으면 `ollama/glm-5.1:cloud`를 기본값으로 사용. 다른 Ollama Cloud 모델로 교체해 ablation 가능 (예: `ollama/qwen3-coder:cloud`, `ollama/nemotron-3-super:cloud`, `ollama/deepseek-v4-flash:cloud`).
++> **모델 정책**: `--player_backend`는 로컬 Ollama daemon(`127.0.0.1:11434`, Cloud 원격 모델 프록시)이 서빙하는 모델 중 선택. 별도 지정이 없으면 `ollama/glm-5.1:cloud`를 기본값으로 사용(`ollama list`로 확인). 다른 모델로 교체해 ablation 가능 (예: `ollama/qwen3-coder:cloud`, `ollama/nemotron-3-super:cloud`, `ollama/deepseek-v4-flash:cloud`). 모든 실행 명령은 **`OLLAMA_API_KEY=` (빈) prefix**를 붙여 로컬 daemon으로 라우팅 — env에 `OLLAMA_API_KEY`가 있으면 Cloud 직접 라우팅되어 401(사전조건 참조).
+ 
+ ### 핵심 설정
+ 
+@@ -495,14 +495,15 @@ player 풀에만 반영하고, opponent 풀은 neutral 통제로 둔다.**
+ **0. 고정 팀 baseline 1회 측정**(각 algo, 사용자 실행 — §0-8):
+ 
+ ```sh
+-uv run python scripts/battles/local_1v1_langchain.py \
++OLLAMA_API_KEY= uv run python scripts/battles/local_1v1_langchain.py \
+   --player_name pokechamp --player_prompt_algo minimax \
+   --player_backend ollama/glm-5.1:cloud --opponent_name abyssal \
+   --N 30 --battle_format gen9ou --temperature 0.3 --seed 42 \
+   --team_mode fixed \
+   --team_manifest .temp/experiments/fixed-baselines/manifests/v1.json \
+   --log_dir .temp/experiments/fixed-baselines/minimax-glm51/battle_log
+-# (react/langchain, io/local_1v1 도 동일 — algo·script·log_dir 만 교체)
++# (react/langchain, io/local_1v1 도 동일 — algo·script·log_dir 만 교체;
++#  모두 OLLAMA_API_KEY= 빈 prefix 필수 — 로컬 11434 라우팅, §3 사전조건)
+ ```
+ 
+ **1. ablation 시작**:
+@@ -572,7 +573,7 @@ uv run python scripts/exp/verify_single_change.py EXP-NNN --baseline minimax --z
+ > abyssal 구현 허점 직접 공략이 아닌 **범용 gen9ou 전략 개선**만 허용 (§0-1).
+ 
+ ### 10.1 공통 실험 조건 (fixed-team ablation)
+-- 알고리즘: **react** · 백엔드: `ollama/glm-5.1:cloud` · 상대: **abyssal**
++- 알고리즘: **react** · 백엔드: `ollama/glm-5.1:cloud` (로컬 Ollama daemon `127.0.0.1:11434` 서빙, **`OLLAMA_API_KEY=` 빈 prefix 필수** — §3 사전조건 참조) · 상대: **abyssal**
+ - `gen9ou` · `--temperature 0.3` · `--seed 42` · `--max_tokens 65536`
+ - 팀 모드: **fixed** · manifest: `.temp/experiments/fixed-baselines/manifests/dynamic-v2.json` (sha256 `564353a6`, 050 시리즈 동일 30 매치업 → paired 비교)
+ - Showdown oracle on (`--enable_showdown_oracle`) · LLM lead selection on (`--enable_llm_lead_selection`)
+diff --git a/pokechamp/memory/__init__.py b/pokechamp/memory/__init__.py
+index 72505ce..575300d 100644
+--- a/pokechamp/memory/__init__.py
++++ b/pokechamp/memory/__init__.py
+@@ -86,6 +86,29 @@ from .stores import (
+     TelemetryStore,
+     compute_store_hash,
+ )
++from .validation import (
++    EXTRACTOR_VERSION,
++    assert_episode_compatible,
++    assert_episode_no_oracle_fields,
++    assert_snapshot_no_oracle,
++    episode_hash,
++)
++from .corpus import (
++    CandidateStore,
++    EvalManifest,
++    is_eval_battle,
++    load_eval_pairings,
++)
++from .extractor import (
++    ExtractionResult,
++    RunArtifacts,
++    build_episode,
++    build_episode_provenance,
++    extract_run,
++    find_run_json,
++    join_battles_to_tags,
++    load_run_artifacts,
++)
+ 
+ __all__ = [
+     # config
+@@ -148,4 +171,24 @@ __all__ = [
+     "open_read_only_memory_service",
+     "build_provenance",
+     "build_memory_snapshot",
++    # validation (Phase B)
++    "EXTRACTOR_VERSION",
++    "assert_snapshot_no_oracle",
++    "assert_episode_no_oracle_fields",
++    "assert_episode_compatible",
++    "episode_hash",
++    # corpus (Phase B)
++    "EvalManifest",
++    "load_eval_pairings",
++    "is_eval_battle",
++    "CandidateStore",
++    # extractor (Phase B)
++    "RunArtifacts",
++    "ExtractionResult",
++    "find_run_json",
++    "load_run_artifacts",
++    "join_battles_to_tags",
++    "build_episode_provenance",
++    "build_episode",
++    "extract_run",
+ ]
+diff --git a/pokechamp/memory/models.py b/pokechamp/memory/models.py
+index be0c6ba..c28322c 100644
+--- a/pokechamp/memory/models.py
++++ b/pokechamp/memory/models.py
+@@ -551,6 +551,13 @@ class DecisionTelemetry:
+     failopen: bool = False
+     action_chosen: Optional[str] = None
+     legal_action_count: int = 0
++    # Full per-decision public snapshot (BattleMemorySnapshot.to_dict()), already
++    # oracle-sanitized at build time. Persisted so the Phase-B offline extractor can
++    # reconstruct the legal-action set + public state at decision time without parsing
++    # the replay HTML or the LLM prompt. ``None`` for stale (pre-Phase-B) logs; the
++    # extractor quarantines episodes it cannot rebuild (fail-open). NOT re-validated on
++    # telemetry load (kept cheap) — the extractor re-runs the read contract on read.
++    snapshot: Optional[Dict[str, Any]] = None
+ 
+     def to_dict(self) -> Dict[str, Any]:
+         return _ser(self)
+@@ -574,6 +581,7 @@ class DecisionTelemetry:
+             failopen=bool(d.get("failopen", False)),
+             action_chosen=d.get("action_chosen"),
+             legal_action_count=int(d.get("legal_action_count", 0)),
++            snapshot=d.get("snapshot"),
+         )
+ 
+ 
+diff --git a/pokechamp/memory/service.py b/pokechamp/memory/service.py
+index b772bf1..c6d8ba1 100644
+--- a/pokechamp/memory/service.py
++++ b/pokechamp/memory/service.py
+@@ -356,6 +356,12 @@ class BattleMemoryService:
+                 failopen=context.failopen,
+                 action_chosen=action_chosen,
+                 legal_action_count=legal_action_count,
++                # Persist the already-computed, oracle-sanitized snapshot so the
++                # Phase-B offline extractor can rebuild the legal-action set +
++                # public state at decision time without touching the gameplay
++                # process. Cheap (the snapshot is the retrieval query, in hand)
++                # and fail-open (this whole block is wrapped in try/except: pass).
++                snapshot=snapshot.to_dict(),
+             )
+             self._telemetry.append(record)
+         except Exception:
+diff --git a/pokechamp/memory/stores.py b/pokechamp/memory/stores.py
+index 1d071c3..96180be 100644
+--- a/pokechamp/memory/stores.py
++++ b/pokechamp/memory/stores.py
+@@ -95,9 +95,24 @@ def _read_bytes(path: str) -> Optional[bytes]:
+ class EpisodeStore:
+     """Append-only JSONL store of ``BattleEpisode`` records."""
+ 
+-    def __init__(self, path: str, read_only: bool = True) -> None:
++    def __init__(
++        self,
++        path: str,
++        read_only: bool = True,
++        expected_schema_version: Optional[int] = None,
++    ) -> None:
+         self._path = path
+         self._read_only = read_only
++        # When set, ``all``/``query`` silently drop records whose provenance
++        # schema_version does not match — a soft gate for the future promotion
++        # path (reading a candidate store that may mix schemas). ``None``
++        # (default) accepts everything, so the seed read path is unchanged.
++        self._expected_schema_version = expected_schema_version
++
++    def _passes_schema_gate(self, ep: BattleEpisode) -> bool:
++        if self._expected_schema_version is None:
++            return True
++        return ep.provenance.schema_version == self._expected_schema_version
+ 
+     def all(self) -> List[BattleEpisode]:
+         """All parseable episodes; corrupt lines are skipped (fail-open)."""
+@@ -111,9 +126,12 @@ class EpisodeStore:
+                 continue
+             try:
+                 d = orjson.loads(line)
+-                out.append(BattleEpisode.from_dict(d))
++                ep = BattleEpisode.from_dict(d)
+             except (orjson.JSONDecodeError, KeyError, ValueError, TypeError):
+                 continue  # skip corrupt line
++            if not self._passes_schema_gate(ep):
++                continue  # soft schema gate (future promotion path)
++            out.append(ep)
+         return out
+ 
+     def query(
+diff --git a/scripts/exp/new_experiment.py b/scripts/exp/new_experiment.py
+index ee69e30..a3a9ba0 100644
+--- a/scripts/exp/new_experiment.py
++++ b/scripts/exp/new_experiment.py
+@@ -104,8 +104,13 @@ def build_command(
+             f"  --enable_showdown_oracle \\\n"
+             f"  --enable_llm_lead_selection \\\n"
+         )
++    # OLLAMA_API_KEY= (빈) prefix: 로컬 Ollama daemon(127.0.0.1:11434)이
++    # glm-5.1:cloud(Cloud 원격 모델 프록시)를 서빙. OLLAMA_API_KEY 가 env 에 있으면
++    # langchain_backend.py:56-64 가 https://ollama.com Cloud 로 라우팅해 401
++    # (Cloud 키 만료, 2026-07-08 확인). 빈 값이면 localhost:11434 로컬 daemon 폴백.
++    # experiment-context.md §3 사전조건 참조. 모든 algo(io/minimax/react)에 동일 적용.
+     return (
+-        f"uv run python scripts/battles/{script} \\\n"
++        f"OLLAMA_API_KEY= uv run python scripts/battles/{script} \\\n"
+         f"  --player_name pokechamp \\\n"
+         f"  --player_prompt_algo {algo} \\\n"
+         f"  --player_backend ollama/glm-5.1:cloud \\\n"
+diff --git a/tests/memory_helpers.py b/tests/memory_helpers.py
+index 552781c..c9fde2e 100644
+--- a/tests/memory_helpers.py
++++ b/tests/memory_helpers.py
+@@ -12,7 +12,7 @@ from __future__ import annotations
+ 
+ import os
+ from types import SimpleNamespace
+-from typing import Any, Dict, Optional, Sequence, Tuple
++from typing import Any, Dict, List, Optional, Sequence, Tuple
+ 
+ import orjson
+ 
+@@ -291,6 +291,253 @@ def move_stub(move_id: str) -> SimpleNamespace:
+     return SimpleNamespace(id=move_id)
+ 
+ 
++# --------------------------------------------------------------------------- #
++# synthetic run-dir builders (Phase B extractor tests)
++# --------------------------------------------------------------------------- #
++def make_decision_row(
++    battle_tag: str,
++    turn: int,
++    decision_index: int,
++    *,
++    active_species: str = "dragonite",
++    opp_species: str = "kingambit",
++    revealed_opp: Sequence[str] = ("kingambit",),
++    battle_format: str = "gen9ou",
++    retrieved_skill_ids: Sequence[str] = ("seed-skill-tera-timing",),
++    retrieved_episode_ids: Sequence[str] = (),
++    snapshot_override: Optional[Dict[str, Any]] = None,
++    **extra: Any,
++) -> Dict[str, Any]:
++    """One ``decisions.jsonl`` row with a full embedded ``snapshot`` dict.
++
++    ``snapshot_override`` is merged into the snapshot (after the clean build)
++    so a test can inject a forbidden/oracle field to exercise the leak gate.
++    Extra kwargs extend the row (e.g. to drop ``snapshot`` for off-mode tests).
++    """
++    snap = make_snapshot(
++        battle_tag=battle_tag,
++        turn=turn,
++        decision_index=decision_index,
++        battle_format=battle_format,
++        active_species=active_species,
++        opp_species=opp_species,
++        revealed_opp_species=tuple(revealed_opp),
++    ).to_dict()
++    if snapshot_override:
++        snap = {**snap, **snapshot_override}
++    row: Dict[str, Any] = {
++        "timestamp": 1783427495.0 + turn,
++        "battle_tag": battle_tag,
++        "battle_format": battle_format,
++        "turn": turn,
++        "decision_index": decision_index,
++        "decision_type": "normal_move",
++        "snapshot_id": f"sid-{battle_tag}-{turn}-{decision_index}",
++        "snapshot_fingerprint": "fp-" + battle_tag,
++        "retrieved_skill_ids": list(retrieved_skill_ids),
++        "retrieved_episode_ids": list(retrieved_episode_ids),
++        "guide_id": None,
++        "estimated_tokens": 61,
++        "retrieval_latency_ms": 0.3,
++        "failopen": False,
++        "action_chosen": "move",
++        "legal_action_count": 9,
++        "snapshot": snap,
++    }
++    row.update(extra)
++    return row
++
++
++def make_run_json(
++    battles: Sequence[Dict[str, Any]],
++    *,
++    backend: str = "ollama/glm-5.1:cloud",
++    algo: str = "react",
++    battle_format: str = "gen9ou",
++    seed: int = 42,
++    git_commit: str = "1066ddf17",
++    git_branch: str = "feat/agenticsts-bounded-memory",
++    player_indices: Optional[Sequence[int]] = None,
++    opponent_indices: Optional[Sequence[int]] = None,
++) -> Dict[str, Any]:
++    """An ``experiment_*.json`` payload for *battles* (each a dict with tag /
++    player_idx / opp_idx / won / turns / n_decisions)."""
++    pj = (
++        list(player_indices)
++        if player_indices is not None
++        else [b["player_idx"] for b in battles]
++    )
++    oj = (
++        list(opponent_indices)
++        if opponent_indices is not None
++        else [b["opp_idx"] for b in battles]
++    )
++    config = {
++        "algorithm": algo,
++        "backend": backend,
++        "battle_format": battle_format,
++        "seed": seed,
++        "team_mode": "fixed",
++        "team_manifest": ".temp/experiments/fixed-baselines/manifests/dynamic-v2.json",
++        "team_manifest_hash": "sha256:564353a6",
++        "teams": {"player": {"indices": pj}, "opponent": {"indices": oj}},
++        "memory_mode": "read_only",
++        "memory_snapshot_hash": "x",
++        "memory_schema_version": 1,
++    }
++    bj = [
++        {
++            "won": int(b["won"]),
++            "turns": b["turns"],
++            "prompt_tokens": 1,
++            "completion_tokens": 1,
++            "llm_calls": 1,
++            "json_parse_failures": 0,
++            "elapsed_seconds": 1.0,
++            "player_team_idx": b["player_idx"],
++            "opponent_team_idx": b["opp_idx"],
++            "memory": {"memory_decisions_total": b["n_decisions"]},
++        }
++        for b in battles
++    ]
++    return {
++        "timestamp": "2026-07-07T15:26:24.461999+00:00",
++        "script": "local_1v1_langchain",
++        "config": config,
++        "summary": {},
++        "battles": bj,
++        "meta": {"git_commit": git_commit, "git_branch": git_branch},
++    }
++
++
++def save_run(
++    run_dir: str, run_json: Dict[str, Any], rows: Sequence[Dict[str, Any]]
++) -> None:
++    """Write ``experiment_synthetic.json`` + ``memory/decisions.jsonl``."""
++    os.makedirs(os.path.join(run_dir, "memory"), exist_ok=True)
++    with open(os.path.join(run_dir, "memory", "decisions.jsonl"), "wb") as fh:
++        for r in rows:
++            fh.write(orjson.dumps(r))
++            fh.write(b"\n")
++    with open(os.path.join(run_dir, "experiment_synthetic.json"), "wb") as fh:
++        fh.write(orjson.dumps(run_json))
++
++
++def build_synthetic_run(
++    run_dir: str,
++    battles_spec: Sequence[Tuple[Any, ...]],
++) -> Tuple[str, Dict[str, Any], List[Dict[str, Any]]]:
++    """Build a full synthetic run dir from a compact battle spec.
++
++    ``battles_spec`` is a list of tuples::
++
++        (tag, player_idx, opp_idx, won, turns,
++         [(turn, decision_index, active, opp, [revealed_opp...]), ...])
++
++    Returns ``(run_dir, run_json, rows)`` so a test can mutate and re-save.
++    """
++    rows: List[Dict[str, Any]] = []
++    battles: List[Dict[str, Any]] = []
++    for spec in battles_spec:
++        tag, pidx, oidx, won, turns, decisions = spec
++        for t, di, active, opp, rev in decisions:
++            rows.append(
++                make_decision_row(
++                    tag, t, di, active_species=active, opp_species=opp, revealed_opp=rev
++                )
++            )
++        battles.append(
++            {
++                "tag": tag,
++                "player_idx": pidx,
++                "opp_idx": oidx,
++                "won": won,
++                "turns": turns,
++                "n_decisions": len(decisions),
++            }
++        )
++    run_json = make_run_json(battles)
++    save_run(run_dir, run_json, rows)
++    return run_dir, run_json, rows
++
++
++def make_live_episode(
++    episode_id: str = "ep-live-1",
++    *,
++    model: str = "ollama/glm-5.1:cloud",
++    schema_version: int = SCHEMA_VERSION,
++    fmt: str = MEMORY_FORMAT,
++    battle_format: str = "gen9ou",
++    battle_tag: str = "battle-gen9ou-1",
++    matchup_key_str: str = "dragonite|kingambit@gen9ou",
++    won: bool = True,
++) -> BattleEpisode:
++    """A ``BattleEpisode`` with a live provenance the caller can mismatch.
++
++    Used by the schema/model/format-mix guard tests to build an episode whose
++    provenance deliberately disagrees with a candidate store's envelope.
++    """
++    return BattleEpisode(
++        episode_id=episode_id,
++        battle_tag=battle_tag,
++        battle_format=battle_format,
++        matchup_key=matchup_key_str,
++        opponent_team_key="team:kingambit@gen9ou",
++        decision_count=5,
++        turns=10,
++        won=won,
++        terminal_reason="win" if won else "loss",
++        public_snapshot_summary={
++            "final_active": "dragonite",
++            "opp_revealed_species": ["kingambit"],
++        },
++        timestamp=1754294400.0,
++        provenance=Provenance(
++            schema_version=schema_version,
++            format=fmt,
++            model=model,
++            prompt_algo="react",
++            git_commit="1066ddf17",
++            experiment_id="langchain-react",
++            source_battle_tag=battle_tag,
++            source="live",
++        ),
++    )
++
++
++def write_eval_manifest(
++    path: str,
++    player_indices: Sequence[int],
++    opponent_indices: Sequence[int],
++    *,
++    battle_format: str = "gen9ou",
++) -> str:
++    """Write a tiny fixed-team eval manifest (hermetic — ``.temp/`` is gitignored)."""
++    data = {
++        "version": 2,
++        "mode": "fixed",
++        "battle_format": battle_format,
++        "description": "synthetic eval manifest for tests",
++        "player": {
++            "set": "modern_replays",
++            "indices": list(player_indices),
++            "selection": "x",
++        },
++        "opponent": {
++            "set": "modern_replays",
++            "indices": list(opponent_indices),
++            "selection": "neutral_random",
++            "seed": 42,
++        },
++        "n_battles": len(player_indices),
++        "custom_purpose": "test",
++    }
++    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
++    with open(path, "wb") as fh:
++        fh.write(orjson.dumps(data, option=orjson.OPT_INDENT_2 | orjson.OPT_SORT_KEYS))
++    return path
++
++
+ # --------------------------------------------------------------------------- #
+ # store writers (write the three files into a directory)
+ # --------------------------------------------------------------------------- #
+diff --git a/tests/test_memory_roundtrip.py b/tests/test_memory_roundtrip.py
+index ca6f44f..af67e62 100644
+--- a/tests/test_memory_roundtrip.py
++++ b/tests/test_memory_roundtrip.py
+@@ -117,6 +117,44 @@ def test_decision_telemetry_roundtrip():
+     )
+     assert DecisionTelemetry.from_dict(dt.to_dict()) == dt
+     assert DecisionTelemetry.from_dict(dt.to_dict()).guide_id == "g1"
++    # snapshot defaults to None (a pre-Phase-B / stale row).
++    assert DecisionTelemetry.from_dict(dt.to_dict()).snapshot is None
++
++
++def test_decision_telemetry_snapshot_roundtrip():
++    # B1: the full embedded snapshot survives a round-trip intact.
++    snap = make_snapshot().to_dict()
++    dt = DecisionTelemetry(
++        timestamp=1.0,
++        battle_tag="b",
++        battle_format="gen9ou",
++        turn=5,
++        decision_index=0,
++        decision_type="normal_move",
++        snapshot_id="s",
++        snapshot_fingerprint="abc",
++        estimated_tokens=42,
++        snapshot=snap,
++    )
++    rt = DecisionTelemetry.from_dict(dt.to_dict())
++    assert rt.snapshot == snap
++    assert rt.snapshot["available_actions"] == ["earthquake", "extremespeed"]
++
++
++def test_decision_telemetry_none_snapshot_roundtrip():
++    # An explicitly-None snapshot (stale pre-Phase-B log) round-trips to None.
++    dt = DecisionTelemetry(
++        timestamp=1.0,
++        battle_tag="b",
++        battle_format="gen9ou",
++        turn=5,
++        decision_index=0,
++        decision_type="normal_move",
++        snapshot_id="s",
++        snapshot_fingerprint="abc",
++        snapshot=None,
++    )
++    assert DecisionTelemetry.from_dict(dt.to_dict()).snapshot is None
+ 
+ 
+ def test_snapshot_with_oracle_field_rejected_on_load():
+diff --git a/tests/test_memory_telemetry.py b/tests/test_memory_telemetry.py
+index 4422145..0da2ab3 100644
+--- a/tests/test_memory_telemetry.py
++++ b/tests/test_memory_telemetry.py
+@@ -79,10 +79,32 @@ def test_telemetry_row_has_required_keys(tmp_path):
+         "failopen",
+         "action_chosen",
+         "legal_action_count",
++        "snapshot",
+     ):
+         assert key in d
+ 
+ 
++def test_record_decision_persists_snapshot(tmp_path):
++    # B1: the already-computed oracle-sanitized snapshot is persisted so the
++    # offline extractor can rebuild the legal-action set + public state.
++    service = _populated_service(tmp_path)
++    snap = make_snapshot()
++    ctx = service.retrieve(snap)
++    service.record_decision(snap, ctx, action_chosen="earthquake", legal_action_count=3)
++    path = os.path.join(str(tmp_path / "tel"), "decisions.jsonl")
++    r = TelemetryStore(path).read_all()[0]
++    assert r.snapshot is not None
++    assert isinstance(r.snapshot, dict)
++    assert r.snapshot["available_actions"] == list(snap.available_actions)
++    assert r.snapshot["active_species"] == snap.active_species
++    # The persisted snapshot is oracle-clean (re-runs the read contract).
++    from pokechamp.memory import BattleMemorySnapshot
++
++    assert (
++        BattleMemorySnapshot.from_dict(r.snapshot).fingerprint() == snap.fingerprint()
++    )
++
++
+ def test_per_battle_summary_aggregation(tmp_path):
+     service = _populated_service(tmp_path)
+     service.per_battle_telemetry_reset()
