@@ -104,8 +104,13 @@ def build_command(
             f"  --enable_showdown_oracle \\\n"
             f"  --enable_llm_lead_selection \\\n"
         )
+    # OLLAMA_API_KEY= (빈) prefix: 로컬 Ollama daemon(127.0.0.1:11434)이
+    # glm-5.1:cloud(Cloud 원격 모델 프록시)를 서빙. OLLAMA_API_KEY 가 env 에 있으면
+    # langchain_backend.py:56-64 가 https://ollama.com Cloud 로 라우팅해 401
+    # (Cloud 키 만료, 2026-07-08 확인). 빈 값이면 localhost:11434 로컬 daemon 폴백.
+    # experiment-context.md §3 사전조건 참조. 모든 algo(io/minimax/react)에 동일 적용.
     return (
-        f"uv run python scripts/battles/{script} \\\n"
+        f"OLLAMA_API_KEY= uv run python scripts/battles/{script} \\\n"
         f"  --player_name pokechamp \\\n"
         f"  --player_prompt_algo {algo} \\\n"
         f"  --player_backend ollama/glm-5.1:cloud \\\n"

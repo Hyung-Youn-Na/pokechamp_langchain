@@ -60,7 +60,7 @@
 ### 명령어 안내 (사용자 직접 실행)
 
 ```sh
-uv run python scripts/battles/local_1v1.py \
+OLLAMA_API_KEY= uv run python scripts/battles/local_1v1.py \
   --player_name pokechamp \
   --player_prompt_algo minimax \
   --player_backend ollama/glm-5.1:cloud \
@@ -74,10 +74,10 @@ uv run python scripts/battles/local_1v1.py \
 
 **사전 조건**:
 - Pokémon Showdown 서버가 `localhost:8000`에서 실행 중
-- Ollama Cloud 인증 설정 완료 (default 모델: `glm-5.1:cloud`, 별도 지정 없으면 이 모델 사용)
+- **로컬 Ollama daemon** (`127.0.0.1:11434`)이 `glm-5.1:cloud`를 서빙 — 로컬 daemon이 Ollama Cloud 원격 모델을 프록시하므로 클라이언트 인증 불필요. 실행 시 **`OLLAMA_API_KEY=` (빈 값) prefix 필수**: `OLLAMA_API_KEY`가 env에 있으면 `langchain_backend`(`pokechamp/langchain_backend.py:56-64`)가 `https://ollama.com` Cloud로 라우팅하고 Cloud 키 만료로 **401 Unauthorized** 발생(2026-07-08 확인). 빈 값이면 `localhost:11434` 로컬 daemon으로 폴백. `ollama list` 로 `glm-5.1:cloud` 모델 확인 가능.
 - `uv sync` 완료
 
-> **모델 정책**: `--player_backend`는 Ollama Cloud의 자유 모델 중 선택. 별도 지정이 없으면 `ollama/glm-5.1:cloud`를 기본값으로 사용. 다른 Ollama Cloud 모델로 교체해 ablation 가능 (예: `ollama/qwen3-coder:cloud`, `ollama/nemotron-3-super:cloud`, `ollama/deepseek-v4-flash:cloud`).
+> **모델 정책**: `--player_backend`는 로컬 Ollama daemon(`127.0.0.1:11434`, Cloud 원격 모델 프록시)이 서빙하는 모델 중 선택. 별도 지정이 없으면 `ollama/glm-5.1:cloud`를 기본값으로 사용(`ollama list`로 확인). 다른 모델로 교체해 ablation 가능 (예: `ollama/qwen3-coder:cloud`, `ollama/nemotron-3-super:cloud`, `ollama/deepseek-v4-flash:cloud`). 모든 실행 명령은 **`OLLAMA_API_KEY=` (빈) prefix**를 붙여 로컬 daemon으로 라우팅 — env에 `OLLAMA_API_KEY`가 있으면 Cloud 직접 라우팅되어 401(사전조건 참조).
 
 ### 핵심 설정
 
@@ -495,14 +495,15 @@ player 풀에만 반영하고, opponent 풀은 neutral 통제로 둔다.**
 **0. 고정 팀 baseline 1회 측정**(각 algo, 사용자 실행 — §0-8):
 
 ```sh
-uv run python scripts/battles/local_1v1_langchain.py \
+OLLAMA_API_KEY= uv run python scripts/battles/local_1v1_langchain.py \
   --player_name pokechamp --player_prompt_algo minimax \
   --player_backend ollama/glm-5.1:cloud --opponent_name abyssal \
   --N 30 --battle_format gen9ou --temperature 0.3 --seed 42 \
   --team_mode fixed \
   --team_manifest .temp/experiments/fixed-baselines/manifests/v1.json \
   --log_dir .temp/experiments/fixed-baselines/minimax-glm51/battle_log
-# (react/langchain, io/local_1v1 도 동일 — algo·script·log_dir 만 교체)
+# (react/langchain, io/local_1v1 도 동일 — algo·script·log_dir 만 교체;
+#  모두 OLLAMA_API_KEY= 빈 prefix 필수 — 로컬 11434 라우팅, §3 사전조건)
 ```
 
 **1. ablation 시작**:
@@ -572,7 +573,7 @@ uv run python scripts/exp/verify_single_change.py EXP-NNN --baseline minimax --z
 > abyssal 구현 허점 직접 공략이 아닌 **범용 gen9ou 전략 개선**만 허용 (§0-1).
 
 ### 10.1 공통 실험 조건 (fixed-team ablation)
-- 알고리즘: **react** · 백엔드: `ollama/glm-5.1:cloud` · 상대: **abyssal**
+- 알고리즘: **react** · 백엔드: `ollama/glm-5.1:cloud` (로컬 Ollama daemon `127.0.0.1:11434` 서빙, **`OLLAMA_API_KEY=` 빈 prefix 필수** — §3 사전조건 참조) · 상대: **abyssal**
 - `gen9ou` · `--temperature 0.3` · `--seed 42` · `--max_tokens 65536`
 - 팀 모드: **fixed** · manifest: `.temp/experiments/fixed-baselines/manifests/dynamic-v2.json` (sha256 `564353a6`, 050 시리즈 동일 30 매치업 → paired 비교)
 - Showdown oracle on (`--enable_showdown_oracle`) · LLM lead selection on (`--enable_llm_lead_selection`)
