@@ -356,6 +356,12 @@ class BattleMemoryService:
                 failopen=context.failopen,
                 action_chosen=action_chosen,
                 legal_action_count=legal_action_count,
+                # Persist the already-computed, oracle-sanitized snapshot so the
+                # Phase-B offline extractor can rebuild the legal-action set +
+                # public state at decision time without touching the gameplay
+                # process. Cheap (the snapshot is the retrieval query, in hand)
+                # and fail-open (this whole block is wrapped in try/except: pass).
+                snapshot=snapshot.to_dict(),
             )
             self._telemetry.append(record)
         except Exception:

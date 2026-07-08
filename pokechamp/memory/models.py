@@ -551,6 +551,13 @@ class DecisionTelemetry:
     failopen: bool = False
     action_chosen: Optional[str] = None
     legal_action_count: int = 0
+    # Full per-decision public snapshot (BattleMemorySnapshot.to_dict()), already
+    # oracle-sanitized at build time. Persisted so the Phase-B offline extractor can
+    # reconstruct the legal-action set + public state at decision time without parsing
+    # the replay HTML or the LLM prompt. ``None`` for stale (pre-Phase-B) logs; the
+    # extractor quarantines episodes it cannot rebuild (fail-open). NOT re-validated on
+    # telemetry load (kept cheap) — the extractor re-runs the read contract on read.
+    snapshot: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return _ser(self)
@@ -574,6 +581,7 @@ class DecisionTelemetry:
             failopen=bool(d.get("failopen", False)),
             action_chosen=d.get("action_chosen"),
             legal_action_count=int(d.get("legal_action_count", 0)),
+            snapshot=d.get("snapshot"),
         )
 
 

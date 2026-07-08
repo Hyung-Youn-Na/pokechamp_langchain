@@ -117,6 +117,44 @@ def test_decision_telemetry_roundtrip():
     )
     assert DecisionTelemetry.from_dict(dt.to_dict()) == dt
     assert DecisionTelemetry.from_dict(dt.to_dict()).guide_id == "g1"
+    # snapshot defaults to None (a pre-Phase-B / stale row).
+    assert DecisionTelemetry.from_dict(dt.to_dict()).snapshot is None
+
+
+def test_decision_telemetry_snapshot_roundtrip():
+    # B1: the full embedded snapshot survives a round-trip intact.
+    snap = make_snapshot().to_dict()
+    dt = DecisionTelemetry(
+        timestamp=1.0,
+        battle_tag="b",
+        battle_format="gen9ou",
+        turn=5,
+        decision_index=0,
+        decision_type="normal_move",
+        snapshot_id="s",
+        snapshot_fingerprint="abc",
+        estimated_tokens=42,
+        snapshot=snap,
+    )
+    rt = DecisionTelemetry.from_dict(dt.to_dict())
+    assert rt.snapshot == snap
+    assert rt.snapshot["available_actions"] == ["earthquake", "extremespeed"]
+
+
+def test_decision_telemetry_none_snapshot_roundtrip():
+    # An explicitly-None snapshot (stale pre-Phase-B log) round-trips to None.
+    dt = DecisionTelemetry(
+        timestamp=1.0,
+        battle_tag="b",
+        battle_format="gen9ou",
+        turn=5,
+        decision_index=0,
+        decision_type="normal_move",
+        snapshot_id="s",
+        snapshot_fingerprint="abc",
+        snapshot=None,
+    )
+    assert DecisionTelemetry.from_dict(dt.to_dict()).snapshot is None
 
 
 def test_snapshot_with_oracle_field_rejected_on_load():

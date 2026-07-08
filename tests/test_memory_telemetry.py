@@ -79,8 +79,30 @@ def test_telemetry_row_has_required_keys(tmp_path):
         "failopen",
         "action_chosen",
         "legal_action_count",
+        "snapshot",
     ):
         assert key in d
+
+
+def test_record_decision_persists_snapshot(tmp_path):
+    # B1: the already-computed oracle-sanitized snapshot is persisted so the
+    # offline extractor can rebuild the legal-action set + public state.
+    service = _populated_service(tmp_path)
+    snap = make_snapshot()
+    ctx = service.retrieve(snap)
+    service.record_decision(snap, ctx, action_chosen="earthquake", legal_action_count=3)
+    path = os.path.join(str(tmp_path / "tel"), "decisions.jsonl")
+    r = TelemetryStore(path).read_all()[0]
+    assert r.snapshot is not None
+    assert isinstance(r.snapshot, dict)
+    assert r.snapshot["available_actions"] == list(snap.available_actions)
+    assert r.snapshot["active_species"] == snap.active_species
+    # The persisted snapshot is oracle-clean (re-runs the read contract).
+    from pokechamp.memory import BattleMemorySnapshot
+
+    assert (
+        BattleMemorySnapshot.from_dict(r.snapshot).fingerprint() == snap.fingerprint()
+    )
 
 
 def test_per_battle_summary_aggregation(tmp_path):

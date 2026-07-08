@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import os
 from types import SimpleNamespace
-from typing import Any, Dict, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import orjson
 
@@ -289,6 +289,253 @@ class MockBattle:
 
 def move_stub(move_id: str) -> SimpleNamespace:
     return SimpleNamespace(id=move_id)
+
+
+# --------------------------------------------------------------------------- #
+# synthetic run-dir builders (Phase B extractor tests)
+# --------------------------------------------------------------------------- #
+def make_decision_row(
+    battle_tag: str,
+    turn: int,
+    decision_index: int,
+    *,
+    active_species: str = "dragonite",
+    opp_species: str = "kingambit",
+    revealed_opp: Sequence[str] = ("kingambit",),
+    battle_format: str = "gen9ou",
+    retrieved_skill_ids: Sequence[str] = ("seed-skill-tera-timing",),
+    retrieved_episode_ids: Sequence[str] = (),
+    snapshot_override: Optional[Dict[str, Any]] = None,
+    **extra: Any,
+) -> Dict[str, Any]:
+    """One ``decisions.jsonl`` row with a full embedded ``snapshot`` dict.
+
+    ``snapshot_override`` is merged into the snapshot (after the clean build)
+    so a test can inject a forbidden/oracle field to exercise the leak gate.
+    Extra kwargs extend the row (e.g. to drop ``snapshot`` for off-mode tests).
+    """
+    snap = make_snapshot(
+        battle_tag=battle_tag,
+        turn=turn,
+        decision_index=decision_index,
+        battle_format=battle_format,
+        active_species=active_species,
+        opp_species=opp_species,
+        revealed_opp_species=tuple(revealed_opp),
+    ).to_dict()
+    if snapshot_override:
+        snap = {**snap, **snapshot_override}
+    row: Dict[str, Any] = {
+        "timestamp": 1783427495.0 + turn,
+        "battle_tag": battle_tag,
+        "battle_format": battle_format,
+        "turn": turn,
+        "decision_index": decision_index,
+        "decision_type": "normal_move",
+        "snapshot_id": f"sid-{battle_tag}-{turn}-{decision_index}",
+        "snapshot_fingerprint": "fp-" + battle_tag,
+        "retrieved_skill_ids": list(retrieved_skill_ids),
+        "retrieved_episode_ids": list(retrieved_episode_ids),
+        "guide_id": None,
+        "estimated_tokens": 61,
+        "retrieval_latency_ms": 0.3,
+        "failopen": False,
+        "action_chosen": "move",
+        "legal_action_count": 9,
+        "snapshot": snap,
+    }
+    row.update(extra)
+    return row
+
+
+def make_run_json(
+    battles: Sequence[Dict[str, Any]],
+    *,
+    backend: str = "ollama/glm-5.1:cloud",
+    algo: str = "react",
+    battle_format: str = "gen9ou",
+    seed: int = 42,
+    git_commit: str = "1066ddf17",
+    git_branch: str = "feat/agenticsts-bounded-memory",
+    player_indices: Optional[Sequence[int]] = None,
+    opponent_indices: Optional[Sequence[int]] = None,
+) -> Dict[str, Any]:
+    """An ``experiment_*.json`` payload for *battles* (each a dict with tag /
+    player_idx / opp_idx / won / turns / n_decisions)."""
+    pj = (
+        list(player_indices)
+        if player_indices is not None
+        else [b["player_idx"] for b in battles]
+    )
+    oj = (
+        list(opponent_indices)
+        if opponent_indices is not None
+        else [b["opp_idx"] for b in battles]
+    )
+    config = {
+        "algorithm": algo,
+        "backend": backend,
+        "battle_format": battle_format,
+        "seed": seed,
+        "team_mode": "fixed",
+        "team_manifest": ".temp/experiments/fixed-baselines/manifests/dynamic-v2.json",
+        "team_manifest_hash": "sha256:564353a6",
+        "teams": {"player": {"indices": pj}, "opponent": {"indices": oj}},
+        "memory_mode": "read_only",
+        "memory_snapshot_hash": "x",
+        "memory_schema_version": 1,
+    }
+    bj = [
+        {
+            "won": int(b["won"]),
+            "turns": b["turns"],
+            "prompt_tokens": 1,
+            "completion_tokens": 1,
+            "llm_calls": 1,
+            "json_parse_failures": 0,
+            "elapsed_seconds": 1.0,
+            "player_team_idx": b["player_idx"],
+            "opponent_team_idx": b["opp_idx"],
+            "memory": {"memory_decisions_total": b["n_decisions"]},
+        }
+        for b in battles
+    ]
+    return {
+        "timestamp": "2026-07-07T15:26:24.461999+00:00",
+        "script": "local_1v1_langchain",
+        "config": config,
+        "summary": {},
+        "battles": bj,
+        "meta": {"git_commit": git_commit, "git_branch": git_branch},
+    }
+
+
+def save_run(
+    run_dir: str, run_json: Dict[str, Any], rows: Sequence[Dict[str, Any]]
+) -> None:
+    """Write ``experiment_synthetic.json`` + ``memory/decisions.jsonl``."""
+    os.makedirs(os.path.join(run_dir, "memory"), exist_ok=True)
+    with open(os.path.join(run_dir, "memory", "decisions.jsonl"), "wb") as fh:
+        for r in rows:
+            fh.write(orjson.dumps(r))
+            fh.write(b"\n")
+    with open(os.path.join(run_dir, "experiment_synthetic.json"), "wb") as fh:
+        fh.write(orjson.dumps(run_json))
+
+
+def build_synthetic_run(
+    run_dir: str,
+    battles_spec: Sequence[Tuple[Any, ...]],
+) -> Tuple[str, Dict[str, Any], List[Dict[str, Any]]]:
+    """Build a full synthetic run dir from a compact battle spec.
+
+    ``battles_spec`` is a list of tuples::
+
+        (tag, player_idx, opp_idx, won, turns,
+         [(turn, decision_index, active, opp, [revealed_opp...]), ...])
+
+    Returns ``(run_dir, run_json, rows)`` so a test can mutate and re-save.
+    """
+    rows: List[Dict[str, Any]] = []
+    battles: List[Dict[str, Any]] = []
+    for spec in battles_spec:
+        tag, pidx, oidx, won, turns, decisions = spec
+        for t, di, active, opp, rev in decisions:
+            rows.append(
+                make_decision_row(
+                    tag, t, di, active_species=active, opp_species=opp, revealed_opp=rev
+                )
+            )
+        battles.append(
+            {
+                "tag": tag,
+                "player_idx": pidx,
+                "opp_idx": oidx,
+                "won": won,
+                "turns": turns,
+                "n_decisions": len(decisions),
+            }
+        )
+    run_json = make_run_json(battles)
+    save_run(run_dir, run_json, rows)
+    return run_dir, run_json, rows
+
+
+def make_live_episode(
+    episode_id: str = "ep-live-1",
+    *,
+    model: str = "ollama/glm-5.1:cloud",
+    schema_version: int = SCHEMA_VERSION,
+    fmt: str = MEMORY_FORMAT,
+    battle_format: str = "gen9ou",
+    battle_tag: str = "battle-gen9ou-1",
+    matchup_key_str: str = "dragonite|kingambit@gen9ou",
+    won: bool = True,
+) -> BattleEpisode:
+    """A ``BattleEpisode`` with a live provenance the caller can mismatch.
+
+    Used by the schema/model/format-mix guard tests to build an episode whose
+    provenance deliberately disagrees with a candidate store's envelope.
+    """
+    return BattleEpisode(
+        episode_id=episode_id,
+        battle_tag=battle_tag,
+        battle_format=battle_format,
+        matchup_key=matchup_key_str,
+        opponent_team_key="team:kingambit@gen9ou",
+        decision_count=5,
+        turns=10,
+        won=won,
+        terminal_reason="win" if won else "loss",
+        public_snapshot_summary={
+            "final_active": "dragonite",
+            "opp_revealed_species": ["kingambit"],
+        },
+        timestamp=1754294400.0,
+        provenance=Provenance(
+            schema_version=schema_version,
+            format=fmt,
+            model=model,
+            prompt_algo="react",
+            git_commit="1066ddf17",
+            experiment_id="langchain-react",
+            source_battle_tag=battle_tag,
+            source="live",
+        ),
+    )
+
+
+def write_eval_manifest(
+    path: str,
+    player_indices: Sequence[int],
+    opponent_indices: Sequence[int],
+    *,
+    battle_format: str = "gen9ou",
+) -> str:
+    """Write a tiny fixed-team eval manifest (hermetic — ``.temp/`` is gitignored)."""
+    data = {
+        "version": 2,
+        "mode": "fixed",
+        "battle_format": battle_format,
+        "description": "synthetic eval manifest for tests",
+        "player": {
+            "set": "modern_replays",
+            "indices": list(player_indices),
+            "selection": "x",
+        },
+        "opponent": {
+            "set": "modern_replays",
+            "indices": list(opponent_indices),
+            "selection": "neutral_random",
+            "seed": 42,
+        },
+        "n_battles": len(player_indices),
+        "custom_purpose": "test",
+    }
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "wb") as fh:
+        fh.write(orjson.dumps(data, option=orjson.OPT_INDENT_2 | orjson.OPT_SORT_KEYS))
+    return path
 
 
 # --------------------------------------------------------------------------- #

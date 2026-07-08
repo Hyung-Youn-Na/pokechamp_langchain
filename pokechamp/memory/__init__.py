@@ -86,6 +86,29 @@ from .stores import (
     TelemetryStore,
     compute_store_hash,
 )
+from .validation import (
+    EXTRACTOR_VERSION,
+    assert_episode_compatible,
+    assert_episode_no_oracle_fields,
+    assert_snapshot_no_oracle,
+    episode_hash,
+)
+from .corpus import (
+    CandidateStore,
+    EvalManifest,
+    is_eval_battle,
+    load_eval_pairings,
+)
+from .extractor import (
+    ExtractionResult,
+    RunArtifacts,
+    build_episode,
+    build_episode_provenance,
+    extract_run,
+    find_run_json,
+    join_battles_to_tags,
+    load_run_artifacts,
+)
 
 __all__ = [
     # config
@@ -148,4 +171,24 @@ __all__ = [
     "open_read_only_memory_service",
     "build_provenance",
     "build_memory_snapshot",
+    # validation (Phase B)
+    "EXTRACTOR_VERSION",
+    "assert_snapshot_no_oracle",
+    "assert_episode_no_oracle_fields",
+    "assert_episode_compatible",
+    "episode_hash",
+    # corpus (Phase B)
+    "EvalManifest",
+    "load_eval_pairings",
+    "is_eval_battle",
+    "CandidateStore",
+    # extractor (Phase B)
+    "RunArtifacts",
+    "ExtractionResult",
+    "find_run_json",
+    "load_run_artifacts",
+    "join_battles_to_tags",
+    "build_episode_provenance",
+    "build_episode",
+    "extract_run",
 ]

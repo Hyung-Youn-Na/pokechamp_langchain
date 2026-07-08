@@ -95,9 +95,24 @@ def _read_bytes(path: str) -> Optional[bytes]:
 class EpisodeStore:
     """Append-only JSONL store of ``BattleEpisode`` records."""
 
-    def __init__(self, path: str, read_only: bool = True) -> None:
+    def __init__(
+        self,
+        path: str,
+        read_only: bool = True,
+        expected_schema_version: Optional[int] = None,
+    ) -> None:
         self._path = path
         self._read_only = read_only
+        # When set, ``all``/``query`` silently drop records whose provenance
+        # schema_version does not match — a soft gate for the future promotion
+        # path (reading a candidate store that may mix schemas). ``None``
+        # (default) accepts everything, so the seed read path is unchanged.
+        self._expected_schema_version = expected_schema_version
+
+    def _passes_schema_gate(self, ep: BattleEpisode) -> bool:
+        if self._expected_schema_version is None:
+            return True
+        return ep.provenance.schema_version == self._expected_schema_version
 
     def all(self) -> List[BattleEpisode]:
         """All parseable episodes; corrupt lines are skipped (fail-open)."""
@@ -111,9 +126,12 @@ class EpisodeStore:
                 continue
             try:
                 d = orjson.loads(line)
-                out.append(BattleEpisode.from_dict(d))
+                ep = BattleEpisode.from_dict(d)
             except (orjson.JSONDecodeError, KeyError, ValueError, TypeError):
                 continue  # skip corrupt line
+            if not self._passes_schema_gate(ep):
+                continue  # soft schema gate (future promotion path)
+            out.append(ep)
         return out
 
     def query(
