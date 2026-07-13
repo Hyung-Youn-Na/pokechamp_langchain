@@ -2,7 +2,7 @@
 
 > **실행**: 2026-07-07 · 커밋 `1066ddf` (`feat/agenticsts-bounded-memory`) · 경로 `.temp/experiments/dynamic-v2-switch/{n1,n10,n30}/`
 > **대상**: AgenticSTS 차용 bounded-memory(L4/L5 read-only) 레이어를 react + damagecalc oracle + dynamic-v2 고정 manifest 위에 얹어 **처음으로 full N=30** 실행한 결과. 쇼다운 서버 Tera Blast 밴 해제 전환 직후.
-> **추적 상태**: `new_experiment.py`로 스캐폴드되지 않은 수동 단계별 측정(임시 EXP-073 후보). §5 이력표 등록은 사용자 결정 권고(아래 권고 4).
+> **추적 상태**: EXP-073 이전의 Phase A 선행 측정. 이후 공식 EXP-073은 Phase B와 seed 42 `off`/`read_only` paired 비교까지 완료했으므로, 이 문서의 17/30은 EXP-073 결과가 아니다. 공식 결과는 `.temp/experiments/active/EXP-073-phaseb-memory-readonly/README.md`와 `experiment-context.md` §5를 따른다.
 
 ---
 
@@ -218,8 +218,8 @@ Turn 1: Current battle state: ...
 
 #### 3.6.3 구조적 관찰
 
-1. **지배적 단일 신호**: Phase A의 실제 행동 = "공격 결정마다 tera-timing 1줄 prepend". 다양한 상황 지식 검색이 아니라 **지속적 전략 prior 주입**에 가깝다. seed 7개 skill 중 트리거 넓은 것이 압도 발화, 좁은 것은 거의 無.
-2. **L4 거의 비활성**: guide 0.5% — seed guide 3개가 특정 매치업쌍(dragonite|gholdengo, dragonite|kingambit, gholdengo|kingambit)만 커버하는데 dynamic-v2 30 매치업이 그 정확 `active|opp` 쌍을 거의 안 만듦. episode 35%는 부분 겹침. → **"풍부한 L4 경험"은 Phase A에선 얇다**(seed store 작음: guide 3 · skill 7 · episode 소수).
+1. **지배적 단일 신호**: Phase A의 실제 행동 = "공격 결정마다 tera-timing 1줄 prepend". 다양한 상황 지식 검색이 아니라 **지속적 전략 prior 주입**에 가깝다. seed 5개 skill 중 트리거가 넓은 것이 압도 발화하고, 좁은 것은 거의 발화하지 않았다.
+2. **L4 거의 비활성**: guide 0.5% — seed guide 3개가 특정 매치업쌍(dragonite|gholdengo, dragonite|kingambit, gholdengo|kingambit)만 커버하는데 dynamic-v2 30 매치업이 그 정확 `active|opp` 쌍을 거의 안 만듦. episode 35%는 부분 겹침. → **"풍부한 L4 경험"은 Phase A에선 얇다**(seed store 작음: guide 3 · skill 5 · episode 5).
 3. **600 천장은 안전망**: max 201 ≪ 600. 실제 제약은 per-decision 300 예산이나 그것도 p95=148로 느슨. **"bounded"의 bound가 거의 안 걸림** — 작은 타겟 힌트(~95토큰)만 주입.
 4. **결정적·fail-open 검증**: 0 failopen, `(score,priority,id)` tie-break. skill 안 걸리면 `""` 주입 → no-memory와 바이트 동일(`""` 동일성 보존, forced_switch 샘플에서 확인).
 5. **compliance 메트릭 부재 ★**: telemetry는 `action_chosen`를 기록하나, **그 행동이 주입된 skill 조언을 따랐는지 측정 안 함**. "무엇을 주입했나"는 정확, "move를 바꿨나"는 미측정.
@@ -248,10 +248,10 @@ Turn 1: Current battle state: ...
 
 ## 5. 권고
 
-1. **★ paired ablation(최우선)**: 동일 커밋 `1066ddf` · 동일 dynamic-v2 manifest · seed 42 · N=30 · 2-3 seed 반복으로 `--memory_mode off` vs `read_only` 비교. 이것만이 memory 레이어의 승률 효과를 분리·측정. 권장: seed {42, 7, 99} 각 off/read_only → 6 실행. paired net으로 memory 효과의 부호·크기·유의성 판정.
+1. **★ paired ablation(진행 중)**: 공식 EXP-073에서 `--seed 42`의 `off` vs `read_only` N=30 비교를 완료했다(read_only 22/30, off 24/30, exact McNemar p≈0.754). 후속 감사에서 CLI seed가 Python/NumPy만 고정하고 Ollama sampling에는 전달되지 않음을 확인했다. EXP-074는 이를 **application RNG seed**로 명시하고 {42, 7, 99} 각각에서 fresh paired replicate를 AB/BA/AB 순서로 실행한다. 어떤 run도 deterministic model-seed 반복으로 해석하지 않는다.
 2. **Phase A → main 적용 검토**: 인프라 검증(failopen 0, 600토큰 천장, sanitization, `""` 동일성)은 통과 → 메모리 레이어 자체는 main 적용 안전. 단 승률 효과가 권고 1에서 중립/긍정 확인된 후 main 채택. 부정이면 회수 또는 L4/L5 seed 개선.
 3. **screen 게이트 재검토(기존 EXP-070 권고 재강조)**: 승률 레버 탐지 목적이라면 N=10은 노이즈에 취약(본 실행 90%→70% 반전이 증거). full N=30을 기본, screen은 "명백한 회귀/기각" 필터로만.
-4. **공식 EXP 등록(선택)**: 본 실행을 §5 이력표에 EXP-073로 등록하려면 `scripts/exp/new_experiment.py --name agenticsts-memory-phaseA --team_mode fixed --team_manifest .temp/experiments/fixed-baselines/manifests/dynamic-v2.json --baseline react-calc-glm51` 실행 후 §5 행 추가. (할당기는 `.temp/experiments/{active,archive}/`+§5표만 스캔하므로 `docs/analysis/` 파일명만으로는 번호 점유 안 됨 — 등록 원하면 명시적 scaffold 필요.)
+4. **공식 추적(완료)**: 후속 Phase B 실행이 EXP-073으로 등록됐고, 다음 번호는 EXP-074다. 이 선행 실행을 별도 EXP 번호로 재등록하지 않는다.
 
 ---
 

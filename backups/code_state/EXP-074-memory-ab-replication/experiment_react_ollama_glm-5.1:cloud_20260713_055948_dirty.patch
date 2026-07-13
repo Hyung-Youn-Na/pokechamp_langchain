@@ -1,0 +1,566 @@
+diff --git a/docs/analysis/agenticsts-memory-phaseA-dynamic-v2-analysis.md b/docs/analysis/agenticsts-memory-phaseA-dynamic-v2-analysis.md
+index 23f179e..01d263b 100644
+--- a/docs/analysis/agenticsts-memory-phaseA-dynamic-v2-analysis.md
++++ b/docs/analysis/agenticsts-memory-phaseA-dynamic-v2-analysis.md
+@@ -2,7 +2,7 @@
+ 
+ > **실행**: 2026-07-07 · 커밋 `1066ddf` (`feat/agenticsts-bounded-memory`) · 경로 `.temp/experiments/dynamic-v2-switch/{n1,n10,n30}/`
+ > **대상**: AgenticSTS 차용 bounded-memory(L4/L5 read-only) 레이어를 react + damagecalc oracle + dynamic-v2 고정 manifest 위에 얹어 **처음으로 full N=30** 실행한 결과. 쇼다운 서버 Tera Blast 밴 해제 전환 직후.
+-> **추적 상태**: `new_experiment.py`로 스캐폴드되지 않은 수동 단계별 측정(임시 EXP-073 후보). §5 이력표 등록은 사용자 결정 권고(아래 권고 4).
++> **추적 상태**: EXP-073 이전의 Phase A 선행 측정. 이후 공식 EXP-073은 Phase B와 seed 42 `off`/`read_only` paired 비교까지 완료했으므로, 이 문서의 17/30은 EXP-073 결과가 아니다. 공식 결과는 `.temp/experiments/active/EXP-073-phaseb-memory-readonly/README.md`와 `experiment-context.md` §5를 따른다.
+ 
+ ---
+ 
+@@ -218,8 +218,8 @@ Turn 1: Current battle state: ...
+ 
+ #### 3.6.3 구조적 관찰
+ 
+-1. **지배적 단일 신호**: Phase A의 실제 행동 = "공격 결정마다 tera-timing 1줄 prepend". 다양한 상황 지식 검색이 아니라 **지속적 전략 prior 주입**에 가깝다. seed 7개 skill 중 트리거 넓은 것이 압도 발화, 좁은 것은 거의 無.
+-2. **L4 거의 비활성**: guide 0.5% — seed guide 3개가 특정 매치업쌍(dragonite|gholdengo, dragonite|kingambit, gholdengo|kingambit)만 커버하는데 dynamic-v2 30 매치업이 그 정확 `active|opp` 쌍을 거의 안 만듦. episode 35%는 부분 겹침. → **"풍부한 L4 경험"은 Phase A에선 얇다**(seed store 작음: guide 3 · skill 7 · episode 소수).
++1. **지배적 단일 신호**: Phase A의 실제 행동 = "공격 결정마다 tera-timing 1줄 prepend". 다양한 상황 지식 검색이 아니라 **지속적 전략 prior 주입**에 가깝다. seed 5개 skill 중 트리거가 넓은 것이 압도 발화하고, 좁은 것은 거의 발화하지 않았다.
++2. **L4 거의 비활성**: guide 0.5% — seed guide 3개가 특정 매치업쌍(dragonite|gholdengo, dragonite|kingambit, gholdengo|kingambit)만 커버하는데 dynamic-v2 30 매치업이 그 정확 `active|opp` 쌍을 거의 안 만듦. episode 35%는 부분 겹침. → **"풍부한 L4 경험"은 Phase A에선 얇다**(seed store 작음: guide 3 · skill 5 · episode 5).
+ 3. **600 천장은 안전망**: max 201 ≪ 600. 실제 제약은 per-decision 300 예산이나 그것도 p95=148로 느슨. **"bounded"의 bound가 거의 안 걸림** — 작은 타겟 힌트(~95토큰)만 주입.
+ 4. **결정적·fail-open 검증**: 0 failopen, `(score,priority,id)` tie-break. skill 안 걸리면 `""` 주입 → no-memory와 바이트 동일(`""` 동일성 보존, forced_switch 샘플에서 확인).
+ 5. **compliance 메트릭 부재 ★**: telemetry는 `action_chosen`를 기록하나, **그 행동이 주입된 skill 조언을 따랐는지 측정 안 함**. "무엇을 주입했나"는 정확, "move를 바꿨나"는 미측정.
+@@ -248,10 +248,10 @@ Turn 1: Current battle state: ...
+ 
+ ## 5. 권고
+ 
+-1. **★ paired ablation(최우선)**: 동일 커밋 `1066ddf` · 동일 dynamic-v2 manifest · seed 42 · N=30 · 2-3 seed 반복으로 `--memory_mode off` vs `read_only` 비교. 이것만이 memory 레이어의 승률 효과를 분리·측정. 권장: seed {42, 7, 99} 각 off/read_only → 6 실행. paired net으로 memory 효과의 부호·크기·유의성 판정.
++1. **★ paired ablation(진행 중)**: 공식 EXP-073에서 `--seed 42`의 `off` vs `read_only` N=30 비교를 완료했다(read_only 22/30, off 24/30, exact McNemar p≈0.754). 후속 감사에서 CLI seed가 Python/NumPy만 고정하고 Ollama sampling에는 전달되지 않음을 확인했다. EXP-074는 이를 **application RNG seed**로 명시하고 {42, 7, 99} 각각에서 fresh paired replicate를 AB/BA/AB 순서로 실행한다. 어떤 run도 deterministic model-seed 반복으로 해석하지 않는다.
+ 2. **Phase A → main 적용 검토**: 인프라 검증(failopen 0, 600토큰 천장, sanitization, `""` 동일성)은 통과 → 메모리 레이어 자체는 main 적용 안전. 단 승률 효과가 권고 1에서 중립/긍정 확인된 후 main 채택. 부정이면 회수 또는 L4/L5 seed 개선.
+ 3. **screen 게이트 재검토(기존 EXP-070 권고 재강조)**: 승률 레버 탐지 목적이라면 N=10은 노이즈에 취약(본 실행 90%→70% 반전이 증거). full N=30을 기본, screen은 "명백한 회귀/기각" 필터로만.
+-4. **공식 EXP 등록(선택)**: 본 실행을 §5 이력표에 EXP-073로 등록하려면 `scripts/exp/new_experiment.py --name agenticsts-memory-phaseA --team_mode fixed --team_manifest .temp/experiments/fixed-baselines/manifests/dynamic-v2.json --baseline react-calc-glm51` 실행 후 §5 행 추가. (할당기는 `.temp/experiments/{active,archive}/`+§5표만 스캔하므로 `docs/analysis/` 파일명만으로는 번호 점유 안 됨 — 등록 원하면 명시적 scaffold 필요.)
++4. **공식 추적(완료)**: 후속 Phase B 실행이 EXP-073으로 등록됐고, 다음 번호는 EXP-074다. 이 선행 실행을 별도 EXP 번호로 재등록하지 않는다.
+ 
+ ---
+ 
+@@ -264,4 +264,4 @@ Turn 1: Current battle state: ...
+   - [`fixed-baselines-dynamic-baseline-analysis.md`](fixed-baselines-dynamic-baseline-analysis.md) — dynamic-v1 baseline(§9 위반으로 아카이빙, dynamic-v2의 전신).
+   - [`exp-070-status-label-toolloop-analysis.md`](exp-070-status-label-toolloop-analysis.md) — status 라벨 KEEPER + N=10 노이즈 교훈.
+   - `archive/EXP-072-status-bench-combo/README.md` — 80% 달성 콤보(본 실행과 동일 코드 베이스).
+-- **측정 메타**: 총 시간 10,594s(≈2.9h, N=30) · 평균 prompt 338k / completion 15.7k 토큰/배틀 · 평균 353s/배틀.
+\ No newline at end of file
++- **측정 메타**: 총 시간 10,594s(≈2.9h, N=30) · 평균 prompt 338k / completion 15.7k 토큰/배틀 · 평균 353s/배틀.
+diff --git a/experiment-context.md b/experiment-context.md
+index 235c35b..8673b16 100644
+--- a/experiment-context.md
++++ b/experiment-context.md
+@@ -291,6 +291,7 @@ OLLAMA_API_KEY= uv run python scripts/battles/local_1v1.py \
+ | EXP-070 | status-label-toolloop (`_STATUS_STRATEGIC_LABEL`을 도구루프 state_action_prompt에 주입) | 2026-07-06 | **full N=30 완료** | **70.0% (21/30)** | EXP-066 KEEPER(`_STATUS_STRATEGIC_LABEL` 78종)를 도구루프 baseline(7b037f2) 위에 얹어 순수 효과 측정. 헬퍼 `_labeled_move_choices`로 무브 리스트 빌드 4곳(state_translate/2/3 + get_avail_actions) 통일 적용 — **★ 디버깅**: 첫 시도(get_avail_actions만) 라벨 미표시 → 도구루프 실제 경로는 `sim.state_translate`(common.py:41)→prompts.state_translate(1579), get_avail_actions은 legacy. 헬퍼로 4경로 통일 후 knockoff[ITEM REMOVAL]·uturn[PIVOT] 라벨 표시 확인. **★ full N=30 결과: 21/30=70.0%** (baseline 20/30=66.7%, Δ=+3.3pp, **z=+0.28 비유의**). 게이트 24/30=80% **실패**. status/utility 사용 13.2%(93/705). 추세 수렴: 9/30=89%(노이즈/행운)→20/30=65%→30/30=70%. **결론: status 라벨은 승률 레버 아님**(초반 고승률은 노이즈). 단 **회귀 없음(70%≥66.7%) + 행동 개선 + 부작용 無 → KEEPER 확정**. retry fix(no-loop 치명적)와 정반대 — 어느 경로든 안전. main 채택 권장(순수 행동개선) but 90% 목표엔 기여 못 함. 분석 `docs/analysis/exp-070-status-label-toolloop-analysis.md` · `archive/EXP-070-status-label-toolloop/README.md`. |
+ | EXP-071 | bench-damage-attacker (damage 도구 source_species + 교체 비용 가드) | 2026-07-06 | ❌ N=30 기각(60%, net −2) | **18/30 (60.0%)** | 도구 정확성 레버. EXP-065 분석(도구 호출 15%가 벤치 move를 active로 왜곡 계산) 기반. `calculate_damage`/`get_move_details`에 `source_species`(벤치 attacker 지정), `analyze_matchup` 기존 `attacker_species` 활성화, `_find_player_pokemon` 헬퍼; `battle_state_mapper._determine_sides`를 객체 **identity 기반** 수정(종전 active 매칭이 벤치 attacker를 opponent p2로 오분류 → calc/oracle 양쪽 왜곡 치명 원인); `react_agent` `## When to Switch` 섹션 + Decision 5b + `switch_cost_note` 인라인 경고(가드). smoke ✅(source_species 28회·§11.4 viewer 렌더). screen **8/10 net 0**(가드 작동 입증: hard switch 배틀당 13.3→10.5 **−21%**) → 사용자 결정 N=30 확증 → **18/30 (60%) net −2 역행**. **가설 기각**: 벤치 데미지 노출이 교체 과유도, 가드 21% 감소에도 tempo/hazard 비용 못 상쇄 → baseline 66.7% 대비 −6.7pp. **"정보 정확성=승률" 3번째 반례**(EXP-054/056 계열) — 단독 도구 개선은 결정 품질로 전이 안 됨. 코드 회수(실험 변수 3파일); 인프라 fix(`response_metadata` None→{}, `SHOWDOWN_PORT` 포트 격리)는 KEEPER 유지. 분석 `archive/EXP-071-bench-damage-attacker/README.md`. |
+ | EXP-072 | status-bench-combo (EXP-070 status 라벨 + EXP-071 벤치 데미지/가드 **합성**) | 2026-07-07 | ⚠️ N=30 90%게이트 미달(80%) but **사상 최고·KEEPER** | **24/30 (80.0%)** | 합성 레버. EXP-070(78종 라벨, prompts.py) + EXP-071(`source_species` 벤치 데미지/가드, battle_tools 등) — 파일 무충돌. screen **6/10**(N=10 노이즈, net −3 vs EXP-070로 회귀 오독) → 사용자 결정 N=30 → **24/30=80% 역전**(EXP-055 교훈 역방향: N=10 과소평가). paired net: baseline **+4**·EXP-070 **+3**·EXP-071 **+6**. **★ 시너지 입증**: EXP-070 전체 category 라벨(데미지 외 utility 가치 인식)이 EXP-071 벤치 데미지의 교체 과유도를 **상쇄** → hard switch 최저(10.9/배틀) + 정확 벤치 정보 → 균형 결정(평균턴 15.3 최단). **정보 합성→결정 품질 전이 긍정 사례**(EXP-054/056/071 "정보=승률" 반례 3종의 정반대). calc 기반 dynamic-v2 **새 최고**(종전 EXP-070 70%). baseline +13.3pp = 시리즈 사상 최대 delta. 90% 게이트(27/30)엔 3pp 미달. **KEEPER(main 채택 권장)**. 다음: 90% 도달 레버(bloat 최적화·strategy_synthesis 교정). 인프라 fix 2개(`response_metadata`·`SHOWDOWN_PORT`) main 필수. 분석 `archive/EXP-072-status-bench-combo/README.md`. |
++| EXP-073 | phaseb-memory-readonly (AgenticSTS bounded L4/L5 + offline L4 extraction) | 2026-07-08 | ✅ 인프라 통과 · ⚠️ promotion 보류 | **read_only 22/30 (73.3%) vs off 24/30 (80.0%)** | 동일 dynamic-v2 30 pairing·`--seed 42`의 paired 비교. read_only−off **−6.7pp**, discordant 4승/6패, exact McNemar p≈0.754(비유의). snapshot 578/578, failopen 0, oracle leak 0, 추출 30·quarantine 0, eval pairing 30/30 제외, 재추출 byte-identical. **Phase B 인프라는 입증됐지만 memory 승률 이점은 미입증** → 기본 off 유지, Phase C/D 금지. `--seed`는 Python/NumPy만 고정하고 Ollama sampling은 고정하지 않으므로, EXP-074는 이를 명시한 application RNG seed {42, 7, 99}의 fresh paired replicate 3개로 확증. 산물 `.temp/experiments/active/EXP-073-phaseb-memory-readonly/`; 코드 상태 `1066ddf`+보존 patch(현재 runtime과 동일), 백업 `backups/code_state/EXP-073-phaseb-memory-readonly/`. |
+ 
+ > **2026-07-02 기본 데미지 백엔드 전환 (EXP-057 근거)**: `showdown`→**`damagecalc`**(`@smogon/calc`) 기본. `--enable_showdown_oracle` 게이트는 **유지**(이름은 showdown 이지만 의미 = damage backend 활성화; calc 도 같은 게이트). `oracle_backend.DEFAULT_BACKEND="damagecalc"`, CLI `--oracle_backend` 기본값 동일. **050a(showdown) 재현은 `--oracle_backend showdown` 명시**. **★ calc 기반 react baseline 확립 (EXP-061, 2026-07-03)**: `fixed-baselines/react-calc-glm51` = 66.7% (20/30). calc 기반 새 ablation 은 본 baseline 대비 delta 로 평가(050a 대비 단순 비교는 백엔드 차이 섞임). calc vs showdown = z=−0.30 비유의(동일 승률) + calc 가 0-damage 0%(showdown 43.6% 해소)·−14.6% 빠름 → calc 가 올바른 기본. compare/showdown 워커는 빌드 유지 → 명시적 선택 시 즉시 사용.
+ 
+diff --git a/pokechamp/langchain_player.py b/pokechamp/langchain_player.py
+index 81401d6..32466e1 100644
+--- a/pokechamp/langchain_player.py
++++ b/pokechamp/langchain_player.py
+@@ -123,6 +123,13 @@ class LangChainPlayer(LLMPlayer):
+         # battle_tag, persisted across turns so the agent accumulates
+         # opponent team roles, revealed moves/items/tera, and its own plan.
+         self._battle_memory: dict[str, BattleMemory] = {}
++        # Experiment observability only: explicit counters/statuses close
++        # fail-open and preview-fallback false-zero gaps in result JSON.
++        self.graph_invocation_errors = 0
++        self.memory_retrieval_attempts = 0
++        self.memory_retrieval_errors = 0
++        self.memory_telemetry_errors = 0
++        self._preview_status_by_battle: dict[str, str] = {}
+ 
+         # EXP-060 feedback A1: dedicated PREVIEW backend (think=True), a
+         # separate object from the in-turn ``self.llm`` (think=False).
+@@ -667,6 +674,13 @@ class LangChainPlayer(LLMPlayer):
+         ``parse_fail_fallback`` (LLM ran but order unparseable → random),
+         ``exception_fallback`` (error → random).
+         """
++        battle_tag = str(getattr(battle, "battle_tag", "") or "")
++        if battle_tag:
++            statuses = getattr(self, "_preview_status_by_battle", None)
++            if not isinstance(statuses, dict):
++                statuses = {}
++                self._preview_status_by_battle = statuses
++            statuses[battle_tag] = status
+         log_dir = getattr(self, "log_dir", None)
+         if not log_dir:
+             return
+@@ -680,7 +694,7 @@ class LangChainPlayer(LLMPlayer):
+ 
+         entry = {
+             "timestamp": datetime.now().isoformat(),
+-            "battle_tag": getattr(battle, "battle_tag", None),
++            "battle_tag": battle_tag or None,
+             "status": status,
+             "order": order,
+         }
+@@ -823,13 +837,17 @@ class LangChainPlayer(LLMPlayer):
+         if battle.battle_tag != self._last_battle_tag:
+             self.llm_call_count = 0
+             self.json_parse_failures = 0
++            self.graph_invocation_errors = 0
++            self.memory_retrieval_attempts = 0
++            self.memory_retrieval_errors = 0
++            self.memory_telemetry_errors = 0
+             self._last_battle_tag = battle.battle_tag
+             # Reset per-battle memory telemetry aggregate (held by the service).
+             if self._memory_service is not None:
+                 try:
+                     self._memory_service.per_battle_telemetry_reset()
+                 except Exception:
+-                    pass
++                    self.memory_telemetry_errors += 1
+             # New battle → fresh memory (design D, EXP-049a). teampreview()
+             # (EXP-050a) may have already created + seeded memory for this
+             # battle with a win plan; keep it if present so the preview plan
+@@ -856,6 +874,10 @@ class LangChainPlayer(LLMPlayer):
+                 return {}
+         return {}
+ 
++    def preview_status_for_battle(self, battle_tag: str) -> str:
++        """Return the explicit teampreview result used for one battle."""
++        return self._preview_status_by_battle.get(battle_tag, "missing")
++
+     def _run_langgraph_agent(self, battle: AbstractBattle, algo: str) -> BattleOrder:
+         """Run a LangGraph agent and return a BattleOrder."""
+         # Create LocalSim (same as parent choose_move)
+@@ -984,6 +1006,7 @@ class LangChainPlayer(LLMPlayer):
+         snapshot = None
+         mem_ctx = None
+         if self._memory_service is not None:
++            self.memory_retrieval_attempts += 1
+             try:
+                 from pokechamp.memory import build_memory_snapshot
+ 
+@@ -998,6 +1021,7 @@ class LangChainPlayer(LLMPlayer):
+                 state["memory_context"] = mem_ctx.rendered_context
+                 state["memory_telemetry"] = mem_ctx.telemetry()
+             except Exception as e:
++                self.memory_retrieval_errors += 1
+                 print(f"Memory retrieval error: {e}. Continuing without memory.")
+                 state["memory_context"] = ""
+                 state["memory_telemetry"] = {"failopen": True}
+@@ -1021,6 +1045,7 @@ class LangChainPlayer(LLMPlayer):
+         except Exception as e:
+             print(f"LangGraph agent error: {e}. Falling back to max damage.")
+             traceback.print_exc()
++            self.graph_invocation_errors += 1
+             self.json_parse_failures += 1
+             return self.choose_max_damage_move(battle)
+ 
+@@ -1033,15 +1058,17 @@ class LangChainPlayer(LLMPlayer):
+                 legal_count = len(battle.available_moves) + len(
+                     battle.available_switches
+                 )
+-                self._memory_service.record_decision(
++                recorded = self._memory_service.record_decision(
+                     snapshot,
+                     mem_ctx,
+                     action_chosen=str(chosen) if chosen else None,
+                     legal_action_count=legal_count,
+                 )
++                if recorded is False:
++                    self.memory_telemetry_errors += 1
+                 self._memory_service.per_battle_telemetry_accumulate(mem_ctx)
+             except Exception:
+-                pass
++                self.memory_telemetry_errors += 1
+ 
+         # Accumulate LLM usage metrics from the graph result
+         graph_prompt_tokens = result.get("total_prompt_tokens", 0)
+diff --git a/pokechamp/memory/service.py b/pokechamp/memory/service.py
+index c6d8ba1..4d9736e 100644
+--- a/pokechamp/memory/service.py
++++ b/pokechamp/memory/service.py
+@@ -70,7 +70,7 @@ class BattleMemoryServiceProtocol(Protocol):
+         context: BattleMemoryContext,
+         action_chosen: Optional[str] = ...,
+         legal_action_count: int = ...,
+-    ) -> None: ...
++    ) -> bool: ...
+ 
+     def finalize_battle(self, result: BattleResult) -> None: ...
+ 
+@@ -336,7 +336,7 @@ class BattleMemoryService:
+         context: BattleMemoryContext,
+         action_chosen: Optional[str] = None,
+         legal_action_count: int = 0,
+-    ) -> None:
++    ) -> bool:
+         """Append a durable ``decisions.jsonl`` row (fail-open)."""
+         try:
+             record = DecisionTelemetry(
+@@ -363,9 +363,9 @@ class BattleMemoryService:
+                 # and fail-open (this whole block is wrapped in try/except: pass).
+                 snapshot=snapshot.to_dict(),
+             )
+-            self._telemetry.append(record)
++            return self._telemetry.append(record)
+         except Exception:
+-            pass  # telemetry is best-effort
++            return False  # telemetry is best-effort
+ 
+     def finalize_battle(self, result: BattleResult) -> None:
+         """Phase A stub: no write to episode/guide/skill stores."""
+@@ -432,8 +432,8 @@ class NullBattleMemoryService:
+         context: BattleMemoryContext,
+         action_chosen: Optional[str] = None,
+         legal_action_count: int = 0,
+-    ) -> None:
+-        return None
++    ) -> bool:
++        return True
+ 
+     def finalize_battle(self, result: BattleResult) -> None:
+         return None
+diff --git a/pokechamp/memory/stores.py b/pokechamp/memory/stores.py
+index 96180be..c6be7c3 100644
+--- a/pokechamp/memory/stores.py
++++ b/pokechamp/memory/stores.py
+@@ -342,17 +342,18 @@ class TelemetryStore:
+     def is_null(self) -> bool:
+         return self._path is None
+ 
+-    def append(self, record: DecisionTelemetry) -> None:
++    def append(self, record: DecisionTelemetry) -> bool:
+         if self._path is None:
+-            return
++            return True
+         try:
+             os.makedirs(os.path.dirname(self._path) or ".", exist_ok=True)
+             with open(self._path, "ab") as fh:
+                 fh.write(orjson.dumps(record.to_dict()))
+                 fh.write(b"\n")
++            return True
+         except OSError:
+             # Fail-open: telemetry is best-effort; never break a battle.
+-            pass
++            return False
+ 
+     def read_all(self) -> List[DecisionTelemetry]:
+         if self._path is None:
+diff --git a/pokechamp/memory/validation.py b/pokechamp/memory/validation.py
+index 59ebd02..29b0a6c 100644
+--- a/pokechamp/memory/validation.py
++++ b/pokechamp/memory/validation.py
+@@ -69,17 +69,21 @@ def _find_forbidden(d: Any) -> List[str]:
+ def assert_snapshot_no_oracle(snapshot: Optional[Dict[str, Any]]) -> None:
+     """Re-validate a persisted per-decision snapshot via the read contract.
+ 
+-    ``BattleMemorySnapshot.from_dict`` re-runs ``assert_no_oracle_fields``
+-    (rejects ``won`` / ``rating`` / ``oracle_*`` top-level fields). ``None``
+-    passes — a stale (pre-Phase-B) row has no snapshot and is quarantined by
+-    the extractor with reason ``"missing_snapshot"`` separately. A non-dict
+-    value is a hard malformation, surfaced as :class:`OracleLeakError` so the
+-    extractor can route it to ``quarantine.jsonl`` with a clear reason.
++    A recursive scan rejects forbidden or ``oracle_*`` keys anywhere in the
++    persisted structure, then ``BattleMemorySnapshot.from_dict`` re-runs the
++    typed read contract. ``None`` passes — a stale (pre-Phase-B) row has no
++    snapshot and is quarantined by the extractor with reason
++    ``"missing_snapshot"`` separately. A non-dict value is a hard
++    malformation, surfaced as :class:`OracleLeakError` so the extractor can
++    route it to ``quarantine.jsonl`` with a clear reason.
+     """
+     if snapshot is None:
+         return
+     if not isinstance(snapshot, dict):
+         raise OracleLeakError(f"snapshot is not a dict: {type(snapshot).__name__}")
++    bad = _find_forbidden(snapshot)
++    if bad:
++        raise OracleLeakError(f"forbidden fields in snapshot: {sorted(bad)}")
+     # Re-runs assert_no_oracle_fields internally; raises OracleLeakError.
+     BattleMemorySnapshot.from_dict(snapshot)
+ 
+diff --git a/scripts/battles/_experiment_meta.py b/scripts/battles/_experiment_meta.py
+index 3325d8a..dea293f 100644
+--- a/scripts/battles/_experiment_meta.py
++++ b/scripts/battles/_experiment_meta.py
+@@ -17,11 +17,13 @@
+ - **git 호출 전부 방어**. git 이 없거나 비-repo 여도 배틀은 죽지 않는다
+   (실패 시 ``git_error`` 만 채우고 나머지는 null).
+ - **더티(uncommitted) 변경** 은 ``git diff HEAD`` patch 로 log_dir 에 덤프.
+-  untracked(새 파일)는 patch 에 미포함 — ``dirty_files`` 에만 상태와 함께 기록.
++  tracked/untracked 파일 모두 개별 SHA-256을 meta에 기록한다. untracked 파일 본문은
++  patch에 없더라도 run 사이 content drift를 검출할 수 있다.
+ """
+ 
+ from __future__ import annotations
+ 
++import hashlib
+ import subprocess
+ import sys
+ from pathlib import Path
+@@ -54,6 +56,7 @@ def collect_git_state(repo_root: Path) -> dict:
+         "git_branch": None,
+         "git_dirty": False,
+         "git_dirty_files": [],
++        "git_dirty_file_hashes": {},
+         "git_dirty_stat": None,
+         "git_error": None,
+     }
+@@ -75,7 +78,9 @@ def collect_git_state(repo_root: Path) -> dict:
+     rc, out, _ = _run_git(["rev-parse", "--abbrev-ref", "HEAD"], repo_root)
+     state["git_branch"] = out.strip() or "HEAD"
+ 
+-    rc, out, _ = _run_git(["status", "--porcelain=v1"], repo_root)
++    rc, out, _ = _run_git(
++        ["status", "--porcelain=v1", "--untracked-files=all"], repo_root
++    )
+     if rc == 0:
+         files = []
+         for line in out.splitlines():
+@@ -91,6 +96,16 @@ def collect_git_state(repo_root: Path) -> dict:
+             files.append(path)
+         state["git_dirty_files"] = files
+         state["git_dirty"] = len(files) > 0
++        hashes = {}
++        for relative in files:
++            path = repo_root / relative
++            try:
++                hashes[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
++            except (FileNotFoundError, IsADirectoryError, PermissionError, OSError):
++                # Deleted/non-regular files remain auditable via the path and
++                # a null digest rather than disappearing from provenance.
++                hashes[relative] = None
++        state["git_dirty_file_hashes"] = hashes
+ 
+     rc, out, _ = _run_git(["diff", "HEAD", "--stat"], repo_root)
+     if rc == 0:
+@@ -104,7 +119,8 @@ def collect_git_state(repo_root: Path) -> dict:
+ def dump_dirty_patch(repo_root: Path, out_path: Path) -> bool:
+     """``git diff HEAD`` 를 out_path 에 쓴다. 변경이 없으면 False (파일 미생성).
+ 
+-    untracked(새 파일)는 포함되지 않는다 — 그것들은 ``dirty_files`` 에만 기록.
++    untracked(새 파일)는 포함되지 않는다 — 그것들은 ``dirty_files``와
++    ``git_dirty_file_hashes``로 별도 기록된다.
+     """
+     rc, out, _ = _run_git(["diff", "HEAD"], repo_root)
+     if rc != 0 or not out.strip():
+diff --git a/scripts/battles/local_1v1_langchain.py b/scripts/battles/local_1v1_langchain.py
+index 94725c6..0e0d713 100644
+--- a/scripts/battles/local_1v1_langchain.py
++++ b/scripts/battles/local_1v1_langchain.py
+@@ -40,6 +40,10 @@ from pathlib import Path
+ 
+ # §8: git 상태 메타 수집 헬퍼 (같은 디렉토리). 배틀 로그에 코드 상태 자동 기록.
+ from _experiment_meta import build_meta, dump_dirty_patch, REPO  # noqa: E402
++from _experiment_observability import (  # noqa: E402
++    fixed_team_integrity,
++    terminal_outcome,
++)
+ 
+ from common import *
+ from poke_env.ps_client.account_configuration import AccountConfiguration
+@@ -529,13 +533,19 @@ async def main():
+         completion_tokens_before = (
+             getattr(player.llm, "completion_tokens", 0) if hasattr(player, "llm") else 0
+         )
++        player_rejections_before = int(getattr(player, "_team_rejection_count", 0))
++        opponent_rejections_before = int(getattr(opponent, "_team_rejection_count", 0))
++        expected_player_team = fixed_combo.player_at(i) if fixed_combo else ""
++        expected_opponent_team = fixed_combo.opponent_at(i) if fixed_combo else ""
+ 
+         t_start = time.time()
+ 
+         x = np.random.randint(0, 100)
+         if x > 50:
++            initiator = "player"
+             await player.battle_against(opponent, n_battles=1)
+         else:
++            initiator = "opponent"
+             await opponent.battle_against(player, n_battles=1)
+ 
+         elapsed = time.time() - t_start
+@@ -555,8 +565,34 @@ async def main():
+         battles_list = list(player.battles.values())
+         latest_battle = battles_list[-1] if battles_list else None
+ 
+-        won = 1 if (latest_battle and latest_battle.won) else 0
++        outcome = terminal_outcome(latest_battle)
++        won = 1 if outcome == "win" else 0
+         turns = latest_battle.turn if latest_battle else 0
++        player_rejections = int(getattr(player, "_team_rejection_count", 0)) - (
++            player_rejections_before
++        )
++        opponent_rejections = (
++            int(getattr(opponent, "_team_rejection_count", 0))
++            - opponent_rejections_before
++        )
++        team_integrity = (
++            fixed_team_integrity(
++                player,
++                opponent,
++                expected_player_team,
++                expected_opponent_team,
++                player_rejections=player_rejections,
++                opponent_rejections=opponent_rejections,
++            )
++            if fixed_combo is not None
++            else {}
++        )
++        battle_tag = str(getattr(latest_battle, "battle_tag", "") or "")
++        preview_status = (
++            player.preview_status_for_battle(battle_tag)
++            if hasattr(player, "preview_status_for_battle")
++            else "not_available"
++        )
+ 
+         # Explicitly save HTML replay as a safety net.  The replay-write step
+         # inside ``AbstractBattle._finish_battle`` may be skipped when the
+@@ -575,12 +611,34 @@ async def main():
+ 
+         battle_metrics.append(
+             {
++                "battle_index": i,
++                "battle_tag": battle_tag,
++                "outcome": outcome,
++                "tied": outcome == "tie",
++                "finished": bool(
++                    latest_battle and getattr(latest_battle, "finished", False)
++                ),
++                "initiator": initiator,
+                 "won": won,
+                 "turns": turns,
+                 "prompt_tokens": prompt_tokens_after - prompt_tokens_before,
+                 "completion_tokens": completion_tokens_after - completion_tokens_before,
+                 "llm_calls": getattr(player, "llm_call_count", 0),
++                "in_turn_graph_calls": getattr(player, "llm_call_count", 0),
+                 "json_parse_failures": getattr(player, "json_parse_failures", 0),
++                "action_fallbacks": getattr(player, "json_parse_failures", 0),
++                "graph_invocation_errors": getattr(
++                    player, "graph_invocation_errors", 0
++                ),
++                "memory_retrieval_attempts": getattr(
++                    player, "memory_retrieval_attempts", 0
++                ),
++                "memory_retrieval_errors": getattr(
++                    player, "memory_retrieval_errors", 0
++                ),
++                "memory_telemetry_errors": getattr(
++                    player, "memory_telemetry_errors", 0
++                ),
+                 "elapsed_seconds": elapsed,
+                 "player_team_idx": (
+                     fixed_combo.player_index(i) if fixed_combo is not None else None
+@@ -589,6 +647,8 @@ async def main():
+                     fixed_combo.opponent_index(i) if fixed_combo is not None else None
+                 ),
+                 "memory": getattr(player, "last_battle_memory_telemetry", {}),
++                "preview_status": preview_status,
++                **team_integrity,
+             }
+         )
+ 
+@@ -634,6 +694,29 @@ async def main():
+         sum(m["llm_calls"] for m in battle_metrics) / n_battles if n_battles > 0 else 0
+     )
+     total_parse_failures = sum(m["json_parse_failures"] for m in battle_metrics)
++    total_graph_invocation_errors = sum(
++        m["graph_invocation_errors"] for m in battle_metrics
++    )
++    total_memory_retrieval_attempts = sum(
++        m["memory_retrieval_attempts"] for m in battle_metrics
++    )
++    total_memory_retrieval_errors = sum(
++        m["memory_retrieval_errors"] for m in battle_metrics
++    )
++    total_memory_telemetry_errors = sum(
++        m["memory_telemetry_errors"] for m in battle_metrics
++    )
++    ties = sum(m["outcome"] == "tie" for m in battle_metrics)
++    unresolved = sum(m["outcome"] in ("missing", "unresolved") for m in battle_metrics)
++    team_integrity_failures = sum(
++        m.get("team_integrity_verified") is False
++        for m in battle_metrics
++        if fixed_combo is not None
++    )
++    total_team_rejections = sum(
++        m.get("player_team_rejections", 0) + m.get("opponent_team_rejections", 0)
++        for m in battle_metrics
++    )
+     avg_elapsed = (
+         sum(m["elapsed_seconds"] for m in battle_metrics) / n_battles
+         if n_battles > 0
+@@ -699,6 +782,7 @@ async def main():
+     patch_file = dirty_patch_name if dumped else None
+ 
+     experiment_log = {
++        "result_schema_version": 2,
+         "timestamp": datetime.now(timezone.utc).isoformat(),
+         "script": "local_1v1_langchain",
+         "config": {
+@@ -717,6 +801,7 @@ async def main():
+             "enable_dynamic_flags": args.enable_dynamic_flags,
+             "enable_dynamic_calcs": args.enable_dynamic_calcs,
+             "enable_showdown_oracle": args.enable_showdown_oracle,
++            "oracle_backend": args.oracle_backend,
+             "enable_llm_lead_selection": args.enable_llm_lead_selection,
+             "critic_backend": args.critic_backend,
+             "preview_backend": args.preview_backend,
+@@ -731,14 +816,18 @@ async def main():
+             "memory_store": args.memory_store,
+             "memory_snapshot_hash": getattr(player, "_memory_snapshot_hash", None),
+             "memory_schema_version": getattr(player, "_memory_schema_version", None),
++            "llm_call_metric": "in_turn_graph_only_excludes_preview",
+         },
+         "summary": {
+             "win_rate": round(win_rate, 1),
+             "wins": wins,
+             "n_battles": n_battles,
++            "ties": ties,
++            "unresolved": unresolved,
+             "avg_turns": round(avg_turns, 1),
+             "avg_llm_calls": round(avg_calls, 1),
+             "json_parse_failures": total_parse_failures,
++            "graph_invocation_errors": total_graph_invocation_errors,
+             "avg_prompt_tokens": round(avg_prompt),
+             "avg_completion_tokens": round(avg_completion),
+             "avg_time_per_battle_seconds": round(avg_elapsed, 1),
+@@ -750,7 +839,12 @@ async def main():
+             "memory_l4_hit_rate": round(mem_l4_hit_rate, 3),
+             "memory_l5_hit_rate": round(mem_l5_hit_rate, 3),
+             "memory_failopen_count": mem_failopen_total,
++            "memory_retrieval_attempts": total_memory_retrieval_attempts,
++            "memory_retrieval_errors": total_memory_retrieval_errors,
++            "memory_telemetry_errors": total_memory_telemetry_errors,
+             "memory_avg_retrieval_latency_ms": round(mem_avg_latency, 3),
++            "team_integrity_failures": team_integrity_failures,
++            "team_rejections": total_team_rejections,
+         },
+         "battles": battle_metrics,
+         "meta": build_meta(REPO, patch_file),
+diff --git a/tests/test_memory_oracle_leak_rejection.py b/tests/test_memory_oracle_leak_rejection.py
+index e393da1..8ab7781 100644
+--- a/tests/test_memory_oracle_leak_rejection.py
++++ b/tests/test_memory_oracle_leak_rejection.py
+@@ -1,7 +1,7 @@
+ """Phase B completion condition 2: oracle-only values never reach episodes.jsonl.
+ 
+ A per-decision snapshot carrying a forbidden field (``won`` / ``rating`` /
+-``oracle_*``) is caught by the read contract re-run on extraction
++``oracle_*``), including a nested field, is caught by the read contract on extraction
+ (``assert_snapshot_no_oracle`` → ``BattleMemorySnapshot.from_dict`` →
+ ``assert_no_oracle_fields``). The offending battle is routed to
+ ``quarantine.jsonl`` with a reason; ``episodes.jsonl`` stays clean. A clean
+@@ -115,3 +115,10 @@ def test_assert_snapshot_no_oracle_raises_directly():
+         raise AssertionError("expected OracleLeakError")
+     except OracleLeakError:
+         pass
++
++    nested_leak = {**clean, "extra": {"oracle_damage": 42}}
++    try:
++        assert_snapshot_no_oracle(nested_leak)
++        raise AssertionError("expected nested OracleLeakError")
++    except OracleLeakError:
++        pass
+diff --git a/tests/test_memory_telemetry.py b/tests/test_memory_telemetry.py
+index 0da2ab3..6453a19 100644
+--- a/tests/test_memory_telemetry.py
++++ b/tests/test_memory_telemetry.py
+@@ -139,4 +139,4 @@ def test_record_decision_is_fail_open(tmp_path):
+     service = _service(str(tmp_path / "store"), str(tel))
+     snap = make_snapshot()
+     ctx = service.retrieve(snap)
+-    service.record_decision(snap, ctx)  # must not raise
++    assert service.record_decision(snap, ctx) is False  # must not raise

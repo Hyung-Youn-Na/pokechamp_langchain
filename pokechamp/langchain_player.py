@@ -123,6 +123,13 @@ class LangChainPlayer(LLMPlayer):
         # battle_tag, persisted across turns so the agent accumulates
         # opponent team roles, revealed moves/items/tera, and its own plan.
         self._battle_memory: dict[str, BattleMemory] = {}
+        # Experiment observability only: explicit counters/statuses close
+        # fail-open and preview-fallback false-zero gaps in result JSON.
+        self.graph_invocation_errors = 0
+        self.memory_retrieval_attempts = 0
+        self.memory_retrieval_errors = 0
+        self.memory_telemetry_errors = 0
+        self._preview_status_by_battle: dict[str, str] = {}
 
         # EXP-060 feedback A1: dedicated PREVIEW backend (think=True), a
         # separate object from the in-turn ``self.llm`` (think=False).
@@ -667,6 +674,13 @@ class LangChainPlayer(LLMPlayer):
         ``parse_fail_fallback`` (LLM ran but order unparseable → random),
         ``exception_fallback`` (error → random).
         """
+        battle_tag = str(getattr(battle, "battle_tag", "") or "")
+        if battle_tag:
+            statuses = getattr(self, "_preview_status_by_battle", None)
+            if not isinstance(statuses, dict):
+                statuses = {}
+                self._preview_status_by_battle = statuses
+            statuses[battle_tag] = status
         log_dir = getattr(self, "log_dir", None)
         if not log_dir:
             return
@@ -680,7 +694,7 @@ class LangChainPlayer(LLMPlayer):
 
         entry = {
             "timestamp": datetime.now().isoformat(),
-            "battle_tag": getattr(battle, "battle_tag", None),
+            "battle_tag": battle_tag or None,
             "status": status,
             "order": order,
         }
@@ -823,13 +837,17 @@ class LangChainPlayer(LLMPlayer):
         if battle.battle_tag != self._last_battle_tag:
             self.llm_call_count = 0
             self.json_parse_failures = 0
+            self.graph_invocation_errors = 0
+            self.memory_retrieval_attempts = 0
+            self.memory_retrieval_errors = 0
+            self.memory_telemetry_errors = 0
             self._last_battle_tag = battle.battle_tag
             # Reset per-battle memory telemetry aggregate (held by the service).
             if self._memory_service is not None:
                 try:
                     self._memory_service.per_battle_telemetry_reset()
                 except Exception:
-                    pass
+                    self.memory_telemetry_errors += 1
             # New battle → fresh memory (design D, EXP-049a). teampreview()
             # (EXP-050a) may have already created + seeded memory for this
             # battle with a win plan; keep it if present so the preview plan
@@ -855,6 +873,10 @@ class LangChainPlayer(LLMPlayer):
             except Exception:
                 return {}
         return {}
+
+    def preview_status_for_battle(self, battle_tag: str) -> str:
+        """Return the explicit teampreview result used for one battle."""
+        return self._preview_status_by_battle.get(battle_tag, "missing")
 
     def _run_langgraph_agent(self, battle: AbstractBattle, algo: str) -> BattleOrder:
         """Run a LangGraph agent and return a BattleOrder."""
@@ -984,6 +1006,7 @@ class LangChainPlayer(LLMPlayer):
         snapshot = None
         mem_ctx = None
         if self._memory_service is not None:
+            self.memory_retrieval_attempts += 1
             try:
                 from pokechamp.memory import build_memory_snapshot
 
@@ -998,6 +1021,7 @@ class LangChainPlayer(LLMPlayer):
                 state["memory_context"] = mem_ctx.rendered_context
                 state["memory_telemetry"] = mem_ctx.telemetry()
             except Exception as e:
+                self.memory_retrieval_errors += 1
                 print(f"Memory retrieval error: {e}. Continuing without memory.")
                 state["memory_context"] = ""
                 state["memory_telemetry"] = {"failopen": True}
@@ -1021,6 +1045,7 @@ class LangChainPlayer(LLMPlayer):
         except Exception as e:
             print(f"LangGraph agent error: {e}. Falling back to max damage.")
             traceback.print_exc()
+            self.graph_invocation_errors += 1
             self.json_parse_failures += 1
             return self.choose_max_damage_move(battle)
 
@@ -1033,15 +1058,17 @@ class LangChainPlayer(LLMPlayer):
                 legal_count = len(battle.available_moves) + len(
                     battle.available_switches
                 )
-                self._memory_service.record_decision(
+                recorded = self._memory_service.record_decision(
                     snapshot,
                     mem_ctx,
                     action_chosen=str(chosen) if chosen else None,
                     legal_action_count=legal_count,
                 )
+                if recorded is False:
+                    self.memory_telemetry_errors += 1
                 self._memory_service.per_battle_telemetry_accumulate(mem_ctx)
             except Exception:
-                pass
+                self.memory_telemetry_errors += 1
 
         # Accumulate LLM usage metrics from the graph result
         graph_prompt_tokens = result.get("total_prompt_tokens", 0)

@@ -70,7 +70,7 @@ class BattleMemoryServiceProtocol(Protocol):
         context: BattleMemoryContext,
         action_chosen: Optional[str] = ...,
         legal_action_count: int = ...,
-    ) -> None: ...
+    ) -> bool: ...
 
     def finalize_battle(self, result: BattleResult) -> None: ...
 
@@ -336,7 +336,7 @@ class BattleMemoryService:
         context: BattleMemoryContext,
         action_chosen: Optional[str] = None,
         legal_action_count: int = 0,
-    ) -> None:
+    ) -> bool:
         """Append a durable ``decisions.jsonl`` row (fail-open)."""
         try:
             record = DecisionTelemetry(
@@ -363,9 +363,9 @@ class BattleMemoryService:
                 # and fail-open (this whole block is wrapped in try/except: pass).
                 snapshot=snapshot.to_dict(),
             )
-            self._telemetry.append(record)
+            return self._telemetry.append(record)
         except Exception:
-            pass  # telemetry is best-effort
+            return False  # telemetry is best-effort
 
     def finalize_battle(self, result: BattleResult) -> None:
         """Phase A stub: no write to episode/guide/skill stores."""
@@ -432,8 +432,8 @@ class NullBattleMemoryService:
         context: BattleMemoryContext,
         action_chosen: Optional[str] = None,
         legal_action_count: int = 0,
-    ) -> None:
-        return None
+    ) -> bool:
+        return True
 
     def finalize_battle(self, result: BattleResult) -> None:
         return None

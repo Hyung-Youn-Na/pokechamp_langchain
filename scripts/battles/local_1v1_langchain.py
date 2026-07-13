@@ -40,6 +40,10 @@ from pathlib import Path
 
 # §8: git 상태 메타 수집 헬퍼 (같은 디렉토리). 배틀 로그에 코드 상태 자동 기록.
 from _experiment_meta import build_meta, dump_dirty_patch, REPO  # noqa: E402
+from _experiment_observability import (  # noqa: E402
+    fixed_team_integrity,
+    terminal_outcome,
+)
 
 from common import *
 from poke_env.ps_client.account_configuration import AccountConfiguration
@@ -529,13 +533,19 @@ async def main():
         completion_tokens_before = (
             getattr(player.llm, "completion_tokens", 0) if hasattr(player, "llm") else 0
         )
+        player_rejections_before = int(getattr(player, "_team_rejection_count", 0))
+        opponent_rejections_before = int(getattr(opponent, "_team_rejection_count", 0))
+        expected_player_team = fixed_combo.player_at(i) if fixed_combo else ""
+        expected_opponent_team = fixed_combo.opponent_at(i) if fixed_combo else ""
 
         t_start = time.time()
 
         x = np.random.randint(0, 100)
         if x > 50:
+            initiator = "player"
             await player.battle_against(opponent, n_battles=1)
         else:
+            initiator = "opponent"
             await opponent.battle_against(player, n_battles=1)
 
         elapsed = time.time() - t_start
@@ -555,8 +565,34 @@ async def main():
         battles_list = list(player.battles.values())
         latest_battle = battles_list[-1] if battles_list else None
 
-        won = 1 if (latest_battle and latest_battle.won) else 0
+        outcome = terminal_outcome(latest_battle)
+        won = 1 if outcome == "win" else 0
         turns = latest_battle.turn if latest_battle else 0
+        player_rejections = int(getattr(player, "_team_rejection_count", 0)) - (
+            player_rejections_before
+        )
+        opponent_rejections = (
+            int(getattr(opponent, "_team_rejection_count", 0))
+            - opponent_rejections_before
+        )
+        team_integrity = (
+            fixed_team_integrity(
+                player,
+                opponent,
+                expected_player_team,
+                expected_opponent_team,
+                player_rejections=player_rejections,
+                opponent_rejections=opponent_rejections,
+            )
+            if fixed_combo is not None
+            else {}
+        )
+        battle_tag = str(getattr(latest_battle, "battle_tag", "") or "")
+        preview_status = (
+            player.preview_status_for_battle(battle_tag)
+            if hasattr(player, "preview_status_for_battle")
+            else "not_available"
+        )
 
         # Explicitly save HTML replay as a safety net.  The replay-write step
         # inside ``AbstractBattle._finish_battle`` may be skipped when the
@@ -575,12 +611,34 @@ async def main():
 
         battle_metrics.append(
             {
+                "battle_index": i,
+                "battle_tag": battle_tag,
+                "outcome": outcome,
+                "tied": outcome == "tie",
+                "finished": bool(
+                    latest_battle and getattr(latest_battle, "finished", False)
+                ),
+                "initiator": initiator,
                 "won": won,
                 "turns": turns,
                 "prompt_tokens": prompt_tokens_after - prompt_tokens_before,
                 "completion_tokens": completion_tokens_after - completion_tokens_before,
                 "llm_calls": getattr(player, "llm_call_count", 0),
+                "in_turn_graph_calls": getattr(player, "llm_call_count", 0),
                 "json_parse_failures": getattr(player, "json_parse_failures", 0),
+                "action_fallbacks": getattr(player, "json_parse_failures", 0),
+                "graph_invocation_errors": getattr(
+                    player, "graph_invocation_errors", 0
+                ),
+                "memory_retrieval_attempts": getattr(
+                    player, "memory_retrieval_attempts", 0
+                ),
+                "memory_retrieval_errors": getattr(
+                    player, "memory_retrieval_errors", 0
+                ),
+                "memory_telemetry_errors": getattr(
+                    player, "memory_telemetry_errors", 0
+                ),
                 "elapsed_seconds": elapsed,
                 "player_team_idx": (
                     fixed_combo.player_index(i) if fixed_combo is not None else None
@@ -589,6 +647,8 @@ async def main():
                     fixed_combo.opponent_index(i) if fixed_combo is not None else None
                 ),
                 "memory": getattr(player, "last_battle_memory_telemetry", {}),
+                "preview_status": preview_status,
+                **team_integrity,
             }
         )
 
@@ -634,6 +694,29 @@ async def main():
         sum(m["llm_calls"] for m in battle_metrics) / n_battles if n_battles > 0 else 0
     )
     total_parse_failures = sum(m["json_parse_failures"] for m in battle_metrics)
+    total_graph_invocation_errors = sum(
+        m["graph_invocation_errors"] for m in battle_metrics
+    )
+    total_memory_retrieval_attempts = sum(
+        m["memory_retrieval_attempts"] for m in battle_metrics
+    )
+    total_memory_retrieval_errors = sum(
+        m["memory_retrieval_errors"] for m in battle_metrics
+    )
+    total_memory_telemetry_errors = sum(
+        m["memory_telemetry_errors"] for m in battle_metrics
+    )
+    ties = sum(m["outcome"] == "tie" for m in battle_metrics)
+    unresolved = sum(m["outcome"] in ("missing", "unresolved") for m in battle_metrics)
+    team_integrity_failures = sum(
+        m.get("team_integrity_verified") is False
+        for m in battle_metrics
+        if fixed_combo is not None
+    )
+    total_team_rejections = sum(
+        m.get("player_team_rejections", 0) + m.get("opponent_team_rejections", 0)
+        for m in battle_metrics
+    )
     avg_elapsed = (
         sum(m["elapsed_seconds"] for m in battle_metrics) / n_battles
         if n_battles > 0
@@ -699,6 +782,7 @@ async def main():
     patch_file = dirty_patch_name if dumped else None
 
     experiment_log = {
+        "result_schema_version": 2,
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "script": "local_1v1_langchain",
         "config": {
@@ -717,6 +801,7 @@ async def main():
             "enable_dynamic_flags": args.enable_dynamic_flags,
             "enable_dynamic_calcs": args.enable_dynamic_calcs,
             "enable_showdown_oracle": args.enable_showdown_oracle,
+            "oracle_backend": args.oracle_backend,
             "enable_llm_lead_selection": args.enable_llm_lead_selection,
             "critic_backend": args.critic_backend,
             "preview_backend": args.preview_backend,
@@ -731,14 +816,18 @@ async def main():
             "memory_store": args.memory_store,
             "memory_snapshot_hash": getattr(player, "_memory_snapshot_hash", None),
             "memory_schema_version": getattr(player, "_memory_schema_version", None),
+            "llm_call_metric": "in_turn_graph_only_excludes_preview",
         },
         "summary": {
             "win_rate": round(win_rate, 1),
             "wins": wins,
             "n_battles": n_battles,
+            "ties": ties,
+            "unresolved": unresolved,
             "avg_turns": round(avg_turns, 1),
             "avg_llm_calls": round(avg_calls, 1),
             "json_parse_failures": total_parse_failures,
+            "graph_invocation_errors": total_graph_invocation_errors,
             "avg_prompt_tokens": round(avg_prompt),
             "avg_completion_tokens": round(avg_completion),
             "avg_time_per_battle_seconds": round(avg_elapsed, 1),
@@ -750,7 +839,12 @@ async def main():
             "memory_l4_hit_rate": round(mem_l4_hit_rate, 3),
             "memory_l5_hit_rate": round(mem_l5_hit_rate, 3),
             "memory_failopen_count": mem_failopen_total,
+            "memory_retrieval_attempts": total_memory_retrieval_attempts,
+            "memory_retrieval_errors": total_memory_retrieval_errors,
+            "memory_telemetry_errors": total_memory_telemetry_errors,
             "memory_avg_retrieval_latency_ms": round(mem_avg_latency, 3),
+            "team_integrity_failures": team_integrity_failures,
+            "team_rejections": total_team_rejections,
         },
         "battles": battle_metrics,
         "meta": build_meta(REPO, patch_file),

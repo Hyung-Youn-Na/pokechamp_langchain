@@ -17,11 +17,13 @@
 - **git 호출 전부 방어**. git 이 없거나 비-repo 여도 배틀은 죽지 않는다
   (실패 시 ``git_error`` 만 채우고 나머지는 null).
 - **더티(uncommitted) 변경** 은 ``git diff HEAD`` patch 로 log_dir 에 덤프.
-  untracked(새 파일)는 patch 에 미포함 — ``dirty_files`` 에만 상태와 함께 기록.
+  tracked/untracked 파일 모두 개별 SHA-256을 meta에 기록한다. untracked 파일 본문은
+  patch에 없더라도 run 사이 content drift를 검출할 수 있다.
 """
 
 from __future__ import annotations
 
+import hashlib
 import subprocess
 import sys
 from pathlib import Path
@@ -54,6 +56,7 @@ def collect_git_state(repo_root: Path) -> dict:
         "git_branch": None,
         "git_dirty": False,
         "git_dirty_files": [],
+        "git_dirty_file_hashes": {},
         "git_dirty_stat": None,
         "git_error": None,
     }
@@ -75,7 +78,9 @@ def collect_git_state(repo_root: Path) -> dict:
     rc, out, _ = _run_git(["rev-parse", "--abbrev-ref", "HEAD"], repo_root)
     state["git_branch"] = out.strip() or "HEAD"
 
-    rc, out, _ = _run_git(["status", "--porcelain=v1"], repo_root)
+    rc, out, _ = _run_git(
+        ["status", "--porcelain=v1", "--untracked-files=all"], repo_root
+    )
     if rc == 0:
         files = []
         for line in out.splitlines():
@@ -91,6 +96,16 @@ def collect_git_state(repo_root: Path) -> dict:
             files.append(path)
         state["git_dirty_files"] = files
         state["git_dirty"] = len(files) > 0
+        hashes = {}
+        for relative in files:
+            path = repo_root / relative
+            try:
+                hashes[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
+            except (FileNotFoundError, IsADirectoryError, PermissionError, OSError):
+                # Deleted/non-regular files remain auditable via the path and
+                # a null digest rather than disappearing from provenance.
+                hashes[relative] = None
+        state["git_dirty_file_hashes"] = hashes
 
     rc, out, _ = _run_git(["diff", "HEAD", "--stat"], repo_root)
     if rc == 0:
@@ -104,7 +119,8 @@ def collect_git_state(repo_root: Path) -> dict:
 def dump_dirty_patch(repo_root: Path, out_path: Path) -> bool:
     """``git diff HEAD`` 를 out_path 에 쓴다. 변경이 없으면 False (파일 미생성).
 
-    untracked(새 파일)는 포함되지 않는다 — 그것들은 ``dirty_files`` 에만 기록.
+    untracked(새 파일)는 포함되지 않는다 — 그것들은 ``dirty_files``와
+    ``git_dirty_file_hashes``로 별도 기록된다.
     """
     rc, out, _ = _run_git(["diff", "HEAD"], repo_root)
     if rc != 0 or not out.strip():

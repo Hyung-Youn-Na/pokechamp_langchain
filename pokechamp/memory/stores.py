@@ -342,17 +342,18 @@ class TelemetryStore:
     def is_null(self) -> bool:
         return self._path is None
 
-    def append(self, record: DecisionTelemetry) -> None:
+    def append(self, record: DecisionTelemetry) -> bool:
         if self._path is None:
-            return
+            return True
         try:
             os.makedirs(os.path.dirname(self._path) or ".", exist_ok=True)
             with open(self._path, "ab") as fh:
                 fh.write(orjson.dumps(record.to_dict()))
                 fh.write(b"\n")
+            return True
         except OSError:
             # Fail-open: telemetry is best-effort; never break a battle.
-            pass
+            return False
 
     def read_all(self) -> List[DecisionTelemetry]:
         if self._path is None:

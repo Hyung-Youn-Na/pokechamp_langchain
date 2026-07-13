@@ -139,4 +139,4 @@ def test_record_decision_is_fail_open(tmp_path):
     service = _service(str(tmp_path / "store"), str(tel))
     snap = make_snapshot()
     ctx = service.retrieve(snap)
-    service.record_decision(snap, ctx)  # must not raise
+    assert service.record_decision(snap, ctx) is False  # must not raise

@@ -69,17 +69,21 @@ def _find_forbidden(d: Any) -> List[str]:
 def assert_snapshot_no_oracle(snapshot: Optional[Dict[str, Any]]) -> None:
     """Re-validate a persisted per-decision snapshot via the read contract.
 
-    ``BattleMemorySnapshot.from_dict`` re-runs ``assert_no_oracle_fields``
-    (rejects ``won`` / ``rating`` / ``oracle_*`` top-level fields). ``None``
-    passes — a stale (pre-Phase-B) row has no snapshot and is quarantined by
-    the extractor with reason ``"missing_snapshot"`` separately. A non-dict
-    value is a hard malformation, surfaced as :class:`OracleLeakError` so the
-    extractor can route it to ``quarantine.jsonl`` with a clear reason.
+    A recursive scan rejects forbidden or ``oracle_*`` keys anywhere in the
+    persisted structure, then ``BattleMemorySnapshot.from_dict`` re-runs the
+    typed read contract. ``None`` passes — a stale (pre-Phase-B) row has no
+    snapshot and is quarantined by the extractor with reason
+    ``"missing_snapshot"`` separately. A non-dict value is a hard
+    malformation, surfaced as :class:`OracleLeakError` so the extractor can
+    route it to ``quarantine.jsonl`` with a clear reason.
     """
     if snapshot is None:
         return
     if not isinstance(snapshot, dict):
         raise OracleLeakError(f"snapshot is not a dict: {type(snapshot).__name__}")
+    bad = _find_forbidden(snapshot)
+    if bad:
+        raise OracleLeakError(f"forbidden fields in snapshot: {sorted(bad)}")
     # Re-runs assert_no_oracle_fields internally; raises OracleLeakError.
     BattleMemorySnapshot.from_dict(snapshot)
 

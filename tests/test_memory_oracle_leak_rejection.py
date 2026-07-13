@@ -1,7 +1,7 @@
 """Phase B completion condition 2: oracle-only values never reach episodes.jsonl.
 
 A per-decision snapshot carrying a forbidden field (``won`` / ``rating`` /
-``oracle_*``) is caught by the read contract re-run on extraction
+``oracle_*``), including a nested field, is caught by the read contract on extraction
 (``assert_snapshot_no_oracle`` → ``BattleMemorySnapshot.from_dict`` →
 ``assert_no_oracle_fields``). The offending battle is routed to
 ``quarantine.jsonl`` with a reason; ``episodes.jsonl`` stays clean. A clean
@@ -113,5 +113,12 @@ def test_assert_snapshot_no_oracle_raises_directly():
     try:
         assert_snapshot_no_oracle(leaky)
         raise AssertionError("expected OracleLeakError")
+    except OracleLeakError:
+        pass
+
+    nested_leak = {**clean, "extra": {"oracle_damage": 42}}
+    try:
+        assert_snapshot_no_oracle(nested_leak)
+        raise AssertionError("expected nested OracleLeakError")
     except OracleLeakError:
         pass
