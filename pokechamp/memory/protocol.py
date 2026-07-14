@@ -1288,6 +1288,16 @@ class SubprocessProtocolExecutor:
                 ]
             elif label in {"terminal_jsonl", "preview_llm_log"}:
                 identities = [(row.get("battle_tag"),) for row in all_rows]
+            elif label == "langgraph_tool_log":
+                identities = [
+                    (
+                        row.get("battle_tag"),
+                        row.get("turn"),
+                        row.get("decision_index"),
+                        (row.get("tool_call") or {}).get("id"),
+                    )
+                    for row in all_rows
+                ]
             else:
                 identities = [
                     sha256_bytes(canonical_json_bytes(row)) for row in all_rows

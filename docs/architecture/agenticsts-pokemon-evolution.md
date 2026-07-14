@@ -6,10 +6,15 @@ pilot의 구현 계약과 실행 절차를 설명한다. 구현의 진입점은
 [`run_agenticsts_evolution.py`](../../scripts/exp/run_agenticsts_evolution.py)이며,
 일반 배틀 러너의 기본 메모리 모드는 계속 `off`다.
 
-> 현재 상태(2026-07-14): 프로토콜·스냅샷·분할·분석 코드와 synthetic/fake-run
-> 테스트가 구현되어 있다. 저장소에는 326 live battle의 `complete.json`이나 promotion
-> 결과가 포함되어 있지 않으며, 이 문서 작성 과정에서도 live battle을 실행하지 않았다.
-> 아래 명령은 운영자가 Showdown 서버와 모델 자격 증명을 준비한 뒤 수행할 절차다.
+> 현재 상태(2026-07-14): frozen split/P0에서 EXP-075 N=1 + continuous N=10
+> reliability live run을 수행했다. N=1은 1승(27턴), N=10은 5승 5패였지만 Gate 0는
+> 실패했으며 TRAIN은 시작하지 않았다. 원본 실패 artifact는
+> `.temp/experiments/agenticsts-evolution/protocol-local-client`에 보존한다. 실패 감사에서
+> local-client metadata를 direct-API 계약으로 오판한 1,266건, 누락된 tool-resolution/
+> retry-call 결합 15건, 실제 parse/legal action fallback 7건을 분리했다. evaluator 계약,
+> retry call/token accounting, canonical tool-call ID 결합을 교정했으므로 다음 검증은
+> 기존 artifact를 고치지 않고 새 protocol root에서 수행해야 한다. 아직 326 live
+> battle의 `complete.json`이나 promotion 결과는 없다.
 
 > **현재 환경의 LLM transport 계약:** 실험은 Ollama 직접 API가 아니라
 > `http://127.0.0.1:11434`의 로컬 Ollama client를 경유하며, 모델명은
@@ -322,7 +327,7 @@ dry-run과 live 모두 frozen `--authoring-protected-ledger`, `--pool-ledger`,
 경로에 TRAIN journal과 postrun response를 두므로 보통은 옵션을 생략한다.
 
 Gate 0는 terminal outcome, hard-failure counter, parse/action fallback, graph/memory
-오류, preview parse/retry/cloud-gate 상태, preview를 포함한 token accounting을 모두
+오류, preview parse/retry/local-client gate 상태, preview를 포함한 token accounting을 모두
 검사한다. 하나라도 실패하면 `gate0.json`과 `failure.json`을 남기고 TRAIN을 시작하지
 않는다.
 
@@ -344,8 +349,9 @@ Gate 0는 terminal outcome, hard-failure counter, parse/action fallback, graph/m
 gameplay를 다시 실행하지 않고 postrun만 이어간다.
 
 TRAIN postrun을 시작하기 전에 decision/terminal뿐 아니라 LangGraph prompt/response,
-tool, LLM lead-preview descriptor·digest·cardinality·battle identity·cloud provider metadata를
-검증한다. `draft.json`의 atomic install 직후 journal append 전에 중단된 경우에는 같은
+canonical tool-call ID resolution, LLM lead-preview descriptor·digest·cardinality·battle
+identity·local-client provider metadata를 검증한다. `draft.json`의 atomic install 직후
+journal append 전에 중단된 경우에는 같은
 assignment/parent/result artifact에 결박된 정상 draft만 재검증하여 commit event를
 복구하고, author를 다시 호출하지 않는다.
 

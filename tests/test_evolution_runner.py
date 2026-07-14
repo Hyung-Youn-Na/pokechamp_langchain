@@ -182,8 +182,8 @@ def _envelope(tmp_path, parent, assignment, paths, *, rows=None, terminal_rows=N
                 "llm_response": '{"move":"earthquake"}',
                 "tool_calls": None,
                 "provider_metadata": {
-                    "provider_model": "glm-5.1:cloud",
-                    "endpoint_mode": "cloud",
+                    "provider_model": "glm-5.1",
+                    "endpoint_mode": "local_client",
                 },
             }
         ],
@@ -194,6 +194,7 @@ def _envelope(tmp_path, parent, assignment, paths, *, rows=None, terminal_rows=N
         "config": {
             "algorithm": "react",
             "backend": "ollama/glm-5.1:cloud",
+            "llm_endpoint_mode": "local_client",
             "player_name": "pokechamp",
             "opponent_name": "abyssal",
             "temperature": 0.3,
@@ -281,6 +282,66 @@ def test_nested_result_hydrates_rich_transitions_and_command_contract(tmp_path):
     assert command[command.index("--memory_experience_index") + 1] == "1"
 
 
+def test_hydrator_joins_canonical_tool_resolution_by_call_id(tmp_path):
+    parent, assignment, paths, runner = _fixture(tmp_path)
+    envelope, _rows, _terminals = _envelope(tmp_path, parent, assignment, paths)
+    llm_path = paths.log_dir / "langgraph_llm_log.jsonl"
+    tool_path = paths.log_dir / "langgraph_tool_log.jsonl"
+    llm_rows = [json.loads(line) for line in llm_path.read_text().splitlines()]
+    llm_rows[0]["tool_calls"] = [
+        {
+            "id": "call-damage-1",
+            "name": "calculate_damage",
+            "args": {"move_name": "earthquake"},
+        }
+    ]
+    _write_jsonl(llm_path, llm_rows)
+    tool_row = {
+        "schema": "pokechamp-langgraph-tool-resolution-v1",
+        "battle_tag": "battle-1",
+        "turn": 5,
+        "decision_index": 0,
+        "tool_call": {
+            "id": "call-damage-1",
+            "tool": "calculate_damage",
+            "args": {"move_name": "earthquake"},
+        },
+        "tool_result": '{"damage": 42}',
+        "disposition": "executed",
+        "counts_toward_budget": True,
+    }
+    _write_jsonl(tool_path, [tool_row])
+    envelope["artifacts"]["langgraph_llm_log"] = _descriptor(llm_path)
+    envelope["artifacts"]["langgraph_tool_log"] = _descriptor(tool_path)
+    paths.result_path.write_text(json.dumps(envelope), encoding="utf-8")
+
+    assert runner.read_result(paths.result_path, assignment).battle_tag == "battle-1"
+
+    tool_row["tool_call"]["id"] = "call-swapped"
+    _write_jsonl(tool_path, [tool_row])
+    envelope["artifacts"]["langgraph_tool_log"] = _descriptor(tool_path)
+    paths.result_path.write_text(json.dumps(envelope), encoding="utf-8")
+    with pytest.raises(RunnerContractError, match="differs from LLM call"):
+        runner.read_result(paths.result_path, assignment)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "match"),
+    [
+        ("backend", "ollama/glm-5.1", "gameplay configuration mismatch"),
+        ("llm_endpoint_mode", "direct_api", "LLM endpoint mismatch"),
+    ],
+)
+def test_hydrator_rejects_nonlocal_llm_contract(tmp_path, field, value, match):
+    parent, assignment, paths, runner = _fixture(tmp_path)
+    envelope, _rows, _terminals = _envelope(tmp_path, parent, assignment, paths)
+    envelope["config"][field] = value
+    paths.result_path.write_text(json.dumps(envelope), encoding="utf-8")
+
+    with pytest.raises(RunnerContractError, match=match):
+        runner.read_result(paths.result_path, assignment)
+
+
 @pytest.mark.parametrize(
     ("mutation", "match"),
     [
@@ -307,7 +368,7 @@ def test_hydrator_rejects_incomplete_original_prompt_action_telemetry(
     else:
         llm_rows = [json.loads(llm_path.read_text(encoding="utf-8"))]
         if mutation == "provider":
-            llm_rows[0]["provider_metadata"]["endpoint_mode"] = "local"
+            llm_rows[0]["provider_metadata"]["endpoint_mode"] = "direct_api"
         else:
             llm_rows[0]["llm_response"] = '{"move":"protect"}'
         _write_jsonl(llm_path, llm_rows)
@@ -318,7 +379,7 @@ def test_hydrator_rejects_incomplete_original_prompt_action_telemetry(
         runner.read_result(paths.result_path, assignment)
 
 
-def test_hydrator_requires_complete_cloud_preview_before_postrun(tmp_path):
+def test_hydrator_requires_complete_local_preview_before_postrun(tmp_path):
     parent, assignment, paths, runner = _fixture(tmp_path)
     envelope, _rows, _terminals = _envelope(tmp_path, parent, assignment, paths)
     preview_path = paths.log_dir / "preview_llm_log.jsonl"
@@ -329,8 +390,8 @@ def test_hydrator_requires_complete_cloud_preview_before_postrun(tmp_path):
             "completion_tokens": 5,
             "response_empty": False,
             "error_type": None,
-            "provider_model": "glm-5.1:cloud",
-            "endpoint_mode": "cloud",
+            "provider_model": "glm-5.1",
+            "endpoint_mode": "local_client",
         }
     ]
     preview_row = {
@@ -368,7 +429,7 @@ def test_hydrator_requires_complete_cloud_preview_before_postrun(tmp_path):
         "battle-1"
     )
 
-    preview_row["attempt_usage"][0]["endpoint_mode"] = "local"
+    preview_row["attempt_usage"][0]["endpoint_mode"] = "direct_api"
     _write_jsonl(preview_path, [preview_row])
     envelope["battle"]["preview_retry"]["attempt_usage"] = preview_row["attempt_usage"]
     envelope["artifacts"]["preview_llm_log"] = _descriptor(preview_path)

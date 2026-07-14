@@ -7,11 +7,15 @@ import json
 import os
 import subprocess
 import sys
-from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Protocol
 
+from ..evaluation import (
+    REGISTERED_LLM_BACKEND,
+    REGISTERED_LLM_ENDPOINT_MODE,
+    REGISTERED_LLM_PROVIDER_MODEL,
+)
 from .artifacts import fsync_directory, read_json
 from .models import Assignment, BattleArtifact, RunnerPaths
 from .snapshots import SnapshotRepository
@@ -386,7 +390,8 @@ class SubprocessBattleRunner:
 
         by_identity: dict[tuple[str, int, int], list[dict[str, Any]]] = {}
         call_ids: set[tuple[tuple[str, int, int], int]] = set()
-        expected_tools: Counter[str] = Counter()
+        expected_tools: dict[tuple[str, int, int, str], Mapping[str, Any]] = {}
+        seen_tool_call_ids: set[str] = set()
         for row in llm_rows:
             identity = cls._decision_identity(row)
             if identity is None or identity not in nondeterministic:
@@ -394,10 +399,10 @@ class SubprocessBattleRunner:
             call_index = cls._exact_int(
                 row.get("llm_call_in_turn"), "LLM call-in-turn index"
             )
-            key = (identity, call_index)
-            if call_index <= 0 or key in call_ids:
+            llm_call_key = (identity, call_index)
+            if call_index <= 0 or llm_call_key in call_ids:
                 raise RunnerContractError("duplicate/invalid LLM call identity")
-            call_ids.add(key)
+            call_ids.add(llm_call_key)
             by_identity.setdefault(identity, []).append(row)
             system_prompt = row.get("system_prompt")
             user_prompt = row.get("user_prompt")
@@ -412,8 +417,8 @@ class SubprocessBattleRunner:
             provider = row.get("provider_metadata")
             if (
                 not isinstance(provider, Mapping)
-                or provider.get("provider_model") != "glm-5.1:cloud"
-                or provider.get("endpoint_mode") != "cloud"
+                or provider.get("provider_model") != REGISTERED_LLM_PROVIDER_MODEL
+                or provider.get("endpoint_mode") != REGISTERED_LLM_ENDPOINT_MODE
             ):
                 raise RunnerContractError("LLM provider telemetry mismatch")
             tool_calls = row.get("tool_calls")
@@ -422,11 +427,17 @@ class SubprocessBattleRunner:
             for call in tool_calls or ():
                 if (
                     not isinstance(call, Mapping)
+                    or not isinstance(call.get("id"), str)
+                    or not call.get("id")
+                    or call.get("id") in seen_tool_call_ids
                     or not isinstance(call.get("name"), str)
                     or not call.get("name")
+                    or not isinstance(call.get("args"), Mapping)
                 ):
                     raise RunnerContractError("LLM tool call is malformed")
-                expected_tools[str(call["name"])] += 1
+                tool_call_id = str(call["id"])
+                seen_tool_call_ids.add(tool_call_id)
+                expected_tools[(*identity, tool_call_id)] = call
 
         for identity, decision in nondeterministic.items():
             joined = by_identity.get(identity, ())
@@ -463,25 +474,57 @@ class SubprocessBattleRunner:
             required=bool(expected_tools),
         )
         tool_rows = cls._read_jsonl_strict(tool_path) if tool_path is not None else []
-        tool_starts: Counter[str] = Counter()
-        tool_results = 0
+        disposition_budget = {
+            "executed": True,
+            "no_data": False,
+            "duplicate": False,
+            "unknown_tool": False,
+            "budget_exceeded": False,
+            "execution_error": False,
+        }
+        observed_tools: dict[tuple[str, int, int, str], Mapping[str, Any]] = {}
         for row in tool_rows:
+            if row.get("schema") != "pokechamp-langgraph-tool-resolution-v1":
+                raise RunnerContractError("tool resolution schema mismatch")
             identity = cls._decision_identity(row)
             if identity is None or identity not in nondeterministic:
                 raise RunnerContractError("tool telemetry decision identity mismatch")
             call = row.get("tool_call")
-            if isinstance(call, Mapping):
-                name = call.get("tool")
-                if not isinstance(name, str) or not name:
-                    raise RunnerContractError("tool start telemetry is malformed")
-                tool_starts[name] += 1
-            elif "tool_result" in row:
-                tool_results += 1
-            else:
-                raise RunnerContractError("tool telemetry row is malformed")
-        if tool_starts != expected_tools or tool_results != sum(
-            expected_tools.values()
-        ):
+            if not isinstance(call, Mapping):
+                raise RunnerContractError("tool resolution call is malformed")
+            resolution_call_id = call.get("id")
+            name = call.get("tool")
+            args = call.get("args")
+            if (
+                not isinstance(resolution_call_id, str)
+                or not resolution_call_id
+                or not isinstance(name, str)
+                or not name
+                or not isinstance(args, Mapping)
+            ):
+                raise RunnerContractError("tool resolution call is malformed")
+            tool_key = (*identity, resolution_call_id)
+            expected = expected_tools.get(tool_key)
+            if tool_key in observed_tools:
+                raise RunnerContractError("duplicate tool resolution identity")
+            if (
+                expected is None
+                or expected.get("name") != name
+                or expected.get("args") != args
+            ):
+                raise RunnerContractError("tool resolution differs from LLM call")
+            disposition = row.get("disposition")
+            counts_toward_budget = row.get("counts_toward_budget")
+            if (
+                not isinstance(row.get("tool_result"), str)
+                or not row.get("tool_result")
+                or disposition not in disposition_budget
+                or type(counts_toward_budget) is not bool
+                or counts_toward_budget != disposition_budget.get(disposition)
+            ):
+                raise RunnerContractError("tool resolution telemetry is malformed")
+            observed_tools[tool_key] = row
+        if set(observed_tools) != set(expected_tools):
             raise RunnerContractError("tool telemetry cardinality mismatch")
 
         preview_required = config.get("enable_llm_lead_selection") is True
@@ -531,8 +574,8 @@ class SubprocessBattleRunner:
                             "preview token telemetry is malformed"
                         )
                 if attempt.get("error_type") is None and (
-                    attempt.get("provider_model") != "glm-5.1:cloud"
-                    or attempt.get("endpoint_mode") != "cloud"
+                    attempt.get("provider_model") != REGISTERED_LLM_PROVIDER_MODEL
+                    or attempt.get("endpoint_mode") != REGISTERED_LLM_ENDPOINT_MODE
                 ):
                     raise RunnerContractError("preview provider telemetry mismatch")
         if preview_required and (
@@ -563,6 +606,10 @@ class SubprocessBattleRunner:
             raise RunnerContractError("terminal public state was not recorded")
         if config.get("memory_mode") != "read_only":
             raise RunnerContractError("evolution battle did not use read-only memory")
+        if config.get("backend") != REGISTERED_LLM_BACKEND:
+            raise RunnerContractError("evolution battle backend mismatch")
+        if config.get("llm_endpoint_mode") != REGISTERED_LLM_ENDPOINT_MODE:
+            raise RunnerContractError("evolution battle LLM endpoint mismatch")
         if cls._exact_int(config.get("team_offset"), "result team offset") != (
             assignment.team_offset
         ):

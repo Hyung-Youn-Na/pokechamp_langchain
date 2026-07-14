@@ -15,8 +15,9 @@ tool calls) or the maximum number of tool calls is reached.
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, Optional, Sequence
+from typing import Any, Dict, Mapping, Optional, Sequence
 
+from langchain_core.callbacks.manager import dispatch_custom_event
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import BaseTool
@@ -24,10 +25,33 @@ from langgraph.graph import END, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
 from pokechamp.agents.state import BattleAgentState
+from pokechamp.agents.llm_logging import TOOL_RESOLUTION_EVENT_NAME
 from pokechamp.battle_tools import ALL_BATTLE_TOOLS
 
 # Default maximum tool calls per turn to enforce time limits
 DEFAULT_MAX_TOOL_CALLS = 5
+
+
+def _dispatch_tool_resolution(
+    tool_call: Mapping[str, Any],
+    *,
+    result: str,
+    disposition: str,
+    counts_toward_budget: bool,
+) -> None:
+    """Emit one canonical resolution for every model-proposed tool call."""
+
+    dispatch_custom_event(
+        TOOL_RESOLUTION_EVENT_NAME,
+        {
+            "tool_call_id": tool_call.get("id"),
+            "tool_name": tool_call.get("name"),
+            "tool_args": tool_call.get("args"),
+            "tool_result": result,
+            "disposition": disposition,
+            "counts_toward_budget": counts_toward_budget,
+        },
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -614,6 +638,7 @@ def _make_strategy_synthesis(max_tool_calls: int):
         ]
         json_llm = llm.bind(response_format={"type": "json_object"})
         response = json_llm.invoke(clean_messages)
+        completed_responses = [response]
 
         # Retry once if the response isn't parseable JSON.
         if response.content and parse_action_json(response.content, None) is None:
@@ -622,18 +647,30 @@ def _make_strategy_synthesis(max_tool_calls: int):
                     content=system_content
                     + "\n\nIMPORTANT: Output ONLY a raw JSON object, no other text."
                 ),
-                HumanMessage(content="Your JSON:"),
+                HumanMessage(
+                    content=user_content
+                    + "\n\nYour previous answer was not one valid JSON object. "
+                    "Re-evaluate this same battle state and return the corrected "
+                    "JSON object only."
+                ),
             ]
-            try:
-                response = json_llm.invoke(retry_messages)
-            except Exception:
-                pass  # keep original response
+            response = json_llm.invoke(retry_messages)
+            completed_responses.append(response)
 
         result: Dict[str, Any] = {
             "messages": [response],
             "reasoning": response.content or "",
         }
-        result.update(extract_llm_usage(response))
+        total_usage = {
+            "total_prompt_tokens": 0,
+            "total_completion_tokens": 0,
+            "llm_call_count": 0,
+        }
+        for completed in completed_responses:
+            usage = extract_llm_usage(completed)
+            for field in total_usage:
+                total_usage[field] += usage[field]
+        result.update(total_usage)
         return result
 
     return strategy_synthesis
@@ -693,26 +730,40 @@ def tool_execution(
         # Dedup: skip tool calls with identical (name, args) signatures
         sig = (tool_name, json.dumps(tool_call["args"], sort_keys=True))
         if sig in executed_signatures:
+            content = (
+                f"Tool {tool_name} was already called with these "
+                f"arguments.  Use a different approach or output "
+                f"your final JSON decision."
+            )
             tool_messages.append(
                 ToolMessage(
-                    content=(
-                        f"Tool {tool_name} was already called with these "
-                        f"arguments.  Use a different approach or output "
-                        f"your final JSON decision."
-                    ),
+                    content=content,
                     tool_call_id=tool_call["id"],
                 )
+            )
+            _dispatch_tool_resolution(
+                tool_call,
+                result=content,
+                disposition="duplicate",
+                counts_toward_budget=False,
             )
             continue
 
         tool_fn = tools_by_name.get(tool_name)
 
         if tool_fn is None:
+            content = f"Error: Tool '{tool_name}' not found."
             tool_messages.append(
                 ToolMessage(
-                    content=f"Error: Tool '{tool_name}' not found.",
+                    content=content,
                     tool_call_id=tool_call["id"],
                 )
+            )
+            _dispatch_tool_resolution(
+                tool_call,
+                result=content,
+                disposition="unknown_tool",
+                counts_toward_budget=False,
             )
             continue
 
@@ -732,33 +783,53 @@ def tool_execution(
                     budget_free = True
             except (json.JSONDecodeError, TypeError, ValueError):
                 pass
+            _dispatch_tool_resolution(
+                tool_call,
+                result=content,
+                disposition="no_data" if budget_free else "executed",
+                counts_toward_budget=not budget_free,
+            )
             if not budget_free:
                 success_count += 1
         except Exception as e:
+            content = (
+                f"Tool {tool_name} could not complete. "
+                f"Try a different approach or make your decision now. "
+                f"(Detail: {str(e)[:100]})"
+            )
             tool_messages.append(
                 ToolMessage(
-                    content=(
-                        f"Tool {tool_name} could not complete. "
-                        f"Try a different approach or make your decision now. "
-                        f"(Detail: {str(e)[:100]})"
-                    ),
+                    content=content,
                     tool_call_id=tool_call["id"],
                 )
+            )
+            _dispatch_tool_resolution(
+                tool_call,
+                result=content,
+                disposition="execution_error",
+                counts_toward_budget=False,
             )
 
     # Generate "budget exceeded" responses for skipped calls so that
     # every tool_call_id has a matching ToolMessage (prevents dangling
     # tool_calls that cause API 400 errors).
     for tool_call in calls_to_skip:
+        content = (
+            f"Tool call skipped — tool-call budget of "
+            f"{max_tool_calls} has been reached. "
+            f"Output your final JSON decision now."
+        )
         tool_messages.append(
             ToolMessage(
-                content=(
-                    f"Tool call skipped — tool-call budget of "
-                    f"{max_tool_calls} has been reached. "
-                    f"Output your final JSON decision now."
-                ),
+                content=content,
                 tool_call_id=tool_call["id"],
             )
+        )
+        _dispatch_tool_resolution(
+            tool_call,
+            result=content,
+            disposition="budget_exceeded",
+            counts_toward_budget=False,
         )
 
     return {"messages": tool_messages, "tool_call_count": success_count}

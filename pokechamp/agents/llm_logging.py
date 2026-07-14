@@ -25,7 +25,7 @@ import datetime
 import json
 import os
 import threading
-from typing import Any, Dict, List, Optional, Sequence, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import (
@@ -39,6 +39,7 @@ from langchain_core.outputs import LLMResult
 
 
 _LOG_WRITE_LOCK = threading.Lock()
+TOOL_RESOLUTION_EVENT_NAME = "pokechamp_tool_resolution_v1"
 
 
 def _json_fallback(value: Any) -> Dict[str, str]:
@@ -277,7 +278,7 @@ class LLMLoggingCallback(BaseCallbackHandler):
                 "input": input_str if isinstance(input_str, str) else str(input_str),
             },
         }
-        self._write_log(log_entry, file_name="langgraph_tool_log.jsonl")
+        self._write_log(log_entry, file_name="langgraph_tool_callback_log.jsonl")
 
     def on_tool_end(
         self,
@@ -294,6 +295,58 @@ class LLMLoggingCallback(BaseCallbackHandler):
             "turn": self.turn,
             "decision_index": self.decision_index,
             "tool_result": output if isinstance(output, str) else str(output),
+        }
+        self._write_log(log_entry, file_name="langgraph_tool_callback_log.jsonl")
+
+    def on_tool_error(
+        self,
+        error: BaseException,
+        *,
+        run_id: Any = None,
+        parent_run_id: Any = None,
+        **kwargs: Any,
+    ) -> None:
+        """Keep low-level BaseTool errors in the diagnostic callback trace."""
+
+        log_entry = {
+            "timestamp": datetime.datetime.now().isoformat(),
+            "battle_tag": self.battle_tag,
+            "turn": self.turn,
+            "decision_index": self.decision_index,
+            "tool_error": str(error),
+            "error_type": type(error).__name__,
+        }
+        self._write_log(log_entry, file_name="langgraph_tool_callback_log.jsonl")
+
+    def on_custom_event(
+        self,
+        name: str,
+        data: Any,
+        *,
+        run_id: Any,
+        tags: Optional[List[str]] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        **kwargs: Any,
+    ) -> None:
+        """Durably record the canonical resolution of one proposed tool call."""
+
+        if name != TOOL_RESOLUTION_EVENT_NAME:
+            return
+        payload = dict(data) if isinstance(data, Mapping) else {"payload": data}
+        log_entry = {
+            "schema": "pokechamp-langgraph-tool-resolution-v1",
+            "timestamp": datetime.datetime.now().isoformat(),
+            "battle_tag": self.battle_tag,
+            "turn": self.turn,
+            "decision_index": self.decision_index,
+            "tool_call": {
+                "id": payload.get("tool_call_id"),
+                "tool": payload.get("tool_name"),
+                "args": payload.get("tool_args"),
+            },
+            "tool_result": payload.get("tool_result"),
+            "disposition": payload.get("disposition"),
+            "counts_toward_budget": payload.get("counts_toward_budget"),
         }
         self._write_log(log_entry, file_name="langgraph_tool_log.jsonl")
 

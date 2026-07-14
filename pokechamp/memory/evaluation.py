@@ -27,6 +27,12 @@ LINEAGE_SEEDS = (42, 7, 99)
 LINEAGE_ROTATIONS = (0, 10, 20)
 BOOTSTRAP_SAMPLES = 100_000
 BOOTSTRAP_SEED = 20260714
+REGISTERED_LLM_BACKEND = "ollama/glm-5.1:cloud"
+REGISTERED_LLM_ENDPOINT_MODE = "local_client"
+# The local Ollama daemon accepts the ``glm-5.1:cloud`` proxy tag but reports
+# the resolved upstream model name in response metadata.  Prompt telemetry
+# must audit that observed value, not the direct-API/request tag.
+REGISTERED_LLM_PROVIDER_MODEL = "glm-5.1"
 EXPECTED_JOB_COUNTS = {
     "reliability": 11,
     "train": 90,
@@ -770,6 +776,9 @@ def _prompt_telemetry_audit(
     battle: Mapping[str, Any],
     artifacts: Mapping[str, Any],
     decision_rows: Sequence[Mapping[str, Any]],
+    *,
+    provider_model: str,
+    endpoint_mode: str,
 ) -> dict[str, int]:
     """Join durable prompts/responses/tools to every LLM-authored decision."""
     failures = 0
@@ -836,8 +845,8 @@ def _prompt_telemetry_audit(
         provider = row.get("provider_metadata")
         if (
             not isinstance(provider, Mapping)
-            or provider.get("provider_model") != "glm-5.1:cloud"
-            or provider.get("endpoint_mode") != "cloud"
+            or provider.get("provider_model") != provider_model
+            or provider.get("endpoint_mode") != endpoint_mode
         ):
             failures += 1
 
@@ -872,55 +881,102 @@ def _prompt_telemetry_audit(
         elif decision.get("fallback_used") is not True:
             failures += 1
 
-    expected_tool_names = Counter(
-        str(call.get("name", ""))
-        for rows in llm_by_identity.values()
-        for row in rows
-        for call in (row.get("tool_calls") or ())
-        if isinstance(call, Mapping) and call.get("name")
-    )
+    expected_tool_calls: dict[tuple[str, int, int, str], Mapping[str, Any]] = {}
+    seen_tool_call_ids: set[str] = set()
+    for identity, rows in llm_by_identity.items():
+        for row in rows:
+            tool_calls = row.get("tool_calls")
+            if tool_calls is not None and not isinstance(tool_calls, list):
+                failures += 1
+                continue
+            for call in tool_calls or ():
+                if not isinstance(call, Mapping):
+                    failures += 1
+                    continue
+                call_id = call.get("id")
+                name = call.get("name")
+                args = call.get("args")
+                if (
+                    not isinstance(call_id, str)
+                    or not call_id
+                    or call_id in seen_tool_call_ids
+                    or not isinstance(name, str)
+                    or not name
+                    or not isinstance(args, Mapping)
+                ):
+                    failures += 1
+                    continue
+                seen_tool_call_ids.add(call_id)
+                expected_tool_calls[(*identity, call_id)] = call
+
     tool_path = _artifact_path(artifacts, "langgraph_tool_log", required=False)
     tool_rows = (
         _read_jsonl_strict(tool_path, "LangGraph tool telemetry")
         if tool_path is not None
         else []
     )
-    if expected_tool_names and tool_path is None:
+    if expected_tool_calls and tool_path is None:
         failures += 1
-    tool_calls: Counter[str] = Counter()
-    tool_results = 0
-    nondeterministic_by_turn: dict[tuple[str, int], list[tuple[str, int, int]]] = {}
-    for identity in nondeterministic:
-        nondeterministic_by_turn.setdefault(identity[:2], []).append(identity)
+
+    disposition_budget = {
+        "executed": True,
+        "no_data": False,
+        "duplicate": False,
+        "unknown_tool": False,
+        "budget_exceeded": False,
+        "execution_error": False,
+    }
+    observed_tool_calls: dict[tuple[str, int, int, str], Mapping[str, Any]] = {}
     for row in tool_rows:
-        tag = row.get("battle_tag")
-        turn = row.get("turn")
-        index = row.get("decision_index")
-        if not isinstance(tag, str) or tag != battle_tag or not isinstance(turn, int):
+        if row.get("schema") != "pokechamp-langgraph-tool-resolution-v1":
             failures += 1
             continue
-        if isinstance(index, int) and not isinstance(index, bool):
-            if (tag, turn, index) not in nondeterministic:
-                failures += 1
-        elif len(nondeterministic_by_turn.get((tag, turn), ())) != 1:
-            # Legacy tool rows lack decision_index; they are joinable only
-            # when the turn has one non-deterministic decision.
+        identity = _decision_identity(row)
+        if identity is None or identity not in nondeterministic:
             failures += 1
+            continue
         call = row.get("tool_call")
-        has_result = "tool_result" in row
-        if isinstance(call, Mapping):
-            name = call.get("tool")
-            if not isinstance(name, str) or not name:
-                failures += 1
-            else:
-                tool_calls[name] += 1
-        elif has_result:
-            tool_results += 1
-        else:
+        if not isinstance(call, Mapping):
             failures += 1
-    if tool_calls != expected_tool_names or tool_results != sum(
-        expected_tool_names.values()
-    ):
+            continue
+        call_id = call.get("id")
+        name = call.get("tool")
+        args = call.get("args")
+        if (
+            not isinstance(call_id, str)
+            or not call_id
+            or not isinstance(name, str)
+            or not name
+            or not isinstance(args, Mapping)
+        ):
+            failures += 1
+            continue
+        key = (*identity, call_id)
+        if key in observed_tool_calls:
+            failures += 1
+            continue
+        expected = expected_tool_calls.get(key)
+        if (
+            expected is None
+            or expected.get("name") != name
+            or expected.get("args") != args
+        ):
+            failures += 1
+            continue
+        result = row.get("tool_result")
+        disposition = row.get("disposition")
+        counts_toward_budget = row.get("counts_toward_budget")
+        if (
+            not isinstance(result, str)
+            or not result
+            or disposition not in disposition_budget
+            or type(counts_toward_budget) is not bool
+            or counts_toward_budget != disposition_budget.get(disposition)
+        ):
+            failures += 1
+            continue
+        observed_tool_calls[key] = row
+    if set(observed_tool_calls) != set(expected_tool_calls):
         failures += 1
 
     preview_path = _artifact_path(artifacts, "preview_llm_log", required=False)
@@ -972,8 +1028,8 @@ def _prompt_telemetry_audit(
                 if not isinstance(value, int) or isinstance(value, bool) or value < 0:
                     failures += 1
             if attempt.get("error_type") is None and (
-                attempt.get("provider_model") != "glm-5.1:cloud"
-                or attempt.get("endpoint_mode") != "cloud"
+                attempt.get("provider_model") != provider_model
+                or attempt.get("endpoint_mode") != endpoint_mode
             ):
                 failures += 1
             if isinstance(attempt.get("prompt_tokens"), int) and not isinstance(
@@ -1038,6 +1094,15 @@ def normalize_runner_result(
     config = _required_mapping(envelope.get("config"), "config")
     battle = _required_mapping(envelope.get("battle"), "battle")
     artifacts = _required_mapping(envelope.get("artifacts"), "artifacts")
+
+    if config.get("backend") != REGISTERED_LLM_BACKEND:
+        raise EvolutionAnalysisError(
+            "runner backend differs from the registered local-client contract"
+        )
+    if config.get("llm_endpoint_mode") != REGISTERED_LLM_ENDPOINT_MODE:
+        raise EvolutionAnalysisError(
+            "runner LLM endpoint differs from the registered local-client contract"
+        )
 
     for field in ("memory_mode", "memory_layers"):
         if config.get(field) != job.get(field):
@@ -1133,7 +1198,11 @@ def normalize_runner_result(
         memory_failopen += _counter(battle, field)
     telemetry_audit = _decision_telemetry_audit(battle, artifacts)
     prompt_audit = _prompt_telemetry_audit(
-        battle, artifacts, telemetry_audit["decision_rows"]
+        battle,
+        artifacts,
+        telemetry_audit["decision_rows"],
+        provider_model=REGISTERED_LLM_PROVIDER_MODEL,
+        endpoint_mode=REGISTERED_LLM_ENDPOINT_MODE,
     )
 
     explicit_sources = [

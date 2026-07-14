@@ -234,8 +234,8 @@ def _runner_envelope(job, tmp_path):
             "llm_response": ('{"move":"earthquake"}' if index == 8 else "analysis"),
             "tool_calls": None,
             "provider_metadata": {
-                "provider_model": "glm-5.1:cloud",
-                "endpoint_mode": "cloud",
+                "provider_model": "glm-5.1",
+                "endpoint_mode": "local_client",
             },
         }
         for index in range(1, 9)
@@ -259,8 +259,8 @@ def _runner_envelope(job, tmp_path):
                         "completion_tokens": 0,
                         "response_empty": True,
                         "error_type": None,
-                        "provider_model": "glm-5.1:cloud",
-                        "endpoint_mode": "cloud",
+                        "provider_model": "glm-5.1",
+                        "endpoint_mode": "local_client",
                     },
                     {
                         "attempt": 2,
@@ -268,8 +268,8 @@ def _runner_envelope(job, tmp_path):
                         "completion_tokens": 10,
                         "response_empty": False,
                         "error_type": None,
-                        "provider_model": "glm-5.1:cloud",
-                        "endpoint_mode": "cloud",
+                        "provider_model": "glm-5.1",
+                        "endpoint_mode": "local_client",
                     },
                 ],
             }
@@ -284,7 +284,8 @@ def _runner_envelope(job, tmp_path):
         "committed_at": "2026-07-14T00:00:00+00:00",
         "config": {
             "algorithm": "react",
-            "backend": "ollama:glm-5.1:cloud",
+            "backend": "ollama/glm-5.1:cloud",
+            "llm_endpoint_mode": "local_client",
             "battle_format": "gen9ou",
             "seed": job["lineage_seed"],
             "team_offset": job["matchup_index"],
@@ -346,8 +347,8 @@ def _runner_envelope(job, tmp_path):
                         "completion_tokens": 0,
                         "response_empty": True,
                         "error_type": None,
-                        "provider_model": "glm-5.1:cloud",
-                        "endpoint_mode": "cloud",
+                        "provider_model": "glm-5.1",
+                        "endpoint_mode": "local_client",
                     },
                     {
                         "attempt": 2,
@@ -355,8 +356,8 @@ def _runner_envelope(job, tmp_path):
                         "completion_tokens": 10,
                         "response_empty": False,
                         "error_type": None,
-                        "provider_model": "glm-5.1:cloud",
-                        "endpoint_mode": "cloud",
+                        "provider_model": "glm-5.1",
+                        "endpoint_mode": "local_client",
                     },
                 ],
             },
@@ -512,6 +513,16 @@ def test_normalize_runner_result_joins_envelope_and_derives_hard_failures(tmp_pa
     with pytest.raises(EvolutionAnalysisError, match="memory_mode"):
         normalize_runner_result(job, wrong_mode)
 
+    wrong_backend = copy.deepcopy(envelope)
+    wrong_backend["config"]["backend"] = "ollama/glm-5.1"
+    with pytest.raises(EvolutionAnalysisError, match="runner backend"):
+        normalize_runner_result(job, wrong_backend)
+
+    direct_endpoint = copy.deepcopy(envelope)
+    direct_endpoint["config"]["llm_endpoint_mode"] = "direct_api"
+    with pytest.raises(EvolutionAnalysisError, match="runner LLM endpoint"):
+        normalize_runner_result(job, direct_endpoint)
+
     bad_descriptor = copy.deepcopy(envelope)
     bad_descriptor["artifacts"]["decisions_jsonl"]["sha256"] = "0" * 64
     with pytest.raises(EvolutionAnalysisError, match="digest mismatch"):
@@ -527,13 +538,31 @@ def test_normalize_runner_result_joins_envelope_and_derives_hard_failures(tmp_pa
     bad_token_row = normalize_runner_result(job, bad_token_accounting)
     assert bad_token_row["prompt_telemetry_failures"] > 0
 
+    llm_path = tmp_path / "battle" / "langgraph_llm_log.jsonl"
+    original_llm_telemetry = llm_path.read_text(encoding="utf-8")
+    direct_provider = copy.deepcopy(envelope)
+    direct_provider_rows = [
+        json.loads(line) for line in original_llm_telemetry.splitlines()
+    ]
+    direct_provider_rows[0]["provider_metadata"] = {
+        "provider_model": "glm-5.1:cloud",
+        "endpoint_mode": "cloud",
+    }
+    llm_path.write_text(
+        "".join(json.dumps(item) + "\n" for item in direct_provider_rows),
+        encoding="utf-8",
+    )
+    direct_provider["artifacts"]["langgraph_llm_log"] = _descriptor(llm_path)
+    direct_provider_row = normalize_runner_result(job, direct_provider)
+    assert direct_provider_row["prompt_telemetry_failures"] > 0
+    llm_path.write_text(original_llm_telemetry, encoding="utf-8")
+
     shadow_ceiling = copy.deepcopy(envelope)
     shadow_ceiling["battle"]["memory"]["token_ceiling_violations"] = 1
     shadow_ceiling_row = normalize_runner_result(job, shadow_ceiling)
     assert shadow_ceiling_row["token_ceiling_violations"] == 1
 
     prompt_mismatch = copy.deepcopy(envelope)
-    llm_path = tmp_path / "battle" / "langgraph_llm_log.jsonl"
     llm_rows = [json.loads(line) for line in llm_path.read_text().splitlines()]
     llm_rows[0]["decision_index"] = 99
     llm_path.write_text(
@@ -542,6 +571,51 @@ def test_normalize_runner_result_joins_envelope_and_derives_hard_failures(tmp_pa
     prompt_mismatch["artifacts"]["langgraph_llm_log"] = _descriptor(llm_path)
     failed_prompt_row = normalize_runner_result(job, prompt_mismatch)
     assert failed_prompt_row["prompt_telemetry_failures"] > 0
+
+
+def test_prompt_audit_joins_canonical_tool_resolution_by_call_id(tmp_path):
+    schedule = _schedule()
+    job = next(job for job in schedule["jobs"] if job["phase"] == "holdout")
+    envelope = _runner_envelope(job, tmp_path)
+    llm_path = tmp_path / "battle" / "langgraph_llm_log.jsonl"
+    tool_path = tmp_path / "battle" / "langgraph_tool_log.jsonl"
+    llm_rows = [json.loads(line) for line in llm_path.read_text().splitlines()]
+    llm_rows[0]["tool_calls"] = [
+        {
+            "id": "call-damage-1",
+            "name": "calculate_damage",
+            "args": {"move_name": "earthquake"},
+        }
+    ]
+    llm_path.write_text(
+        "".join(json.dumps(item) + "\n" for item in llm_rows), encoding="utf-8"
+    )
+    tool_row = {
+        "schema": "pokechamp-langgraph-tool-resolution-v1",
+        "battle_tag": "battle-agenticsts-1",
+        "turn": 1,
+        "decision_index": 0,
+        "tool_call": {
+            "id": "call-damage-1",
+            "tool": "calculate_damage",
+            "args": {"move_name": "earthquake"},
+        },
+        "tool_result": '{"damage": 42}',
+        "disposition": "executed",
+        "counts_toward_budget": True,
+    }
+    tool_path.write_text(json.dumps(tool_row) + "\n", encoding="utf-8")
+    envelope["artifacts"]["langgraph_llm_log"] = _descriptor(llm_path)
+    envelope["artifacts"]["langgraph_tool_log"] = _descriptor(tool_path)
+
+    row = normalize_runner_result(job, envelope)
+    assert row["prompt_telemetry_failures"] == 0
+
+    wrong_id = copy.deepcopy(envelope)
+    tool_row["tool_call"]["id"] = "call-swapped"
+    tool_path.write_text(json.dumps(tool_row) + "\n", encoding="utf-8")
+    wrong_id["artifacts"]["langgraph_tool_log"] = _descriptor(tool_path)
+    assert normalize_runner_result(job, wrong_id)["prompt_telemetry_failures"] > 0
 
 
 def test_normalize_runner_result_fails_closed_until_train_postrun_is_audited(tmp_path):
