@@ -5,8 +5,11 @@ import numpy as np
 import time
 
 from pokechamp.ollama_cloud_gate import (
+    OLLAMA_DIRECT_API_HOST,
+    OLLAMA_LOCAL_CLIENT_HOST,
     cloud_request_timeout_seconds,
     is_ollama_cloud_target,
+    ollama_endpoint_mode,
     ollama_cloud_semaphore,
     ollama_provider_model,
 )
@@ -31,26 +34,32 @@ class OllamaPlayer:
         self.context_window = 8192
         self.max_tokens = 8192
 
-        # Support Ollama Cloud via env vars
+        # Support explicit local-client and direct-API Ollama transports.
         ollama_api_key = os.getenv("OLLAMA_API_KEY", "")
+        endpoint_mode = ollama_endpoint_mode()
+        if endpoint_mode == "direct_api" and not ollama_api_key:
+            raise RuntimeError("Ollama direct API mode requires OLLAMA_API_KEY")
         client_kwargs = (
             {"timeout": cloud_request_timeout_seconds()}
             if is_ollama_cloud_target(model)
             else {}
         )
-        if ollama_api_key:
+        if endpoint_mode == "direct_api":
             self.client = ollama.Client(
-                host="https://ollama.com",
+                host=OLLAMA_DIRECT_API_HOST,
                 headers={"Authorization": "Bearer " + ollama_api_key},
                 **client_kwargs,
             )
-            print(f"Using Ollama Cloud with model: {model}")
+            print(f"Using Ollama direct API with model: {model}")
         else:
             self.client = ollama.Client(
-                host="http://localhost:11434",
+                host=OLLAMA_LOCAL_CLIENT_HOST,
                 **client_kwargs,
             )
-            print(f"Using local Ollama with model: {model}")
+            print(
+                f"Using local Ollama client {OLLAMA_LOCAL_CLIENT_HOST} "
+                f"with model: {model}"
+            )
 
         # Check if model is available
         # try:

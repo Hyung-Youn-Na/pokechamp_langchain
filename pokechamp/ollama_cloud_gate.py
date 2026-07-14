@@ -13,6 +13,11 @@ sequence finishes.
 
 Configuration:
 
+``POKECHAMP_OLLAMA_ENDPOINT_MODE``
+    Transport route. ``local_client`` pins ``http://127.0.0.1:11434``;
+    ``direct_api`` pins ``https://ollama.com``; ``auto`` chooses direct only
+    when ``OLLAMA_API_KEY`` is present. The registered AgenticSTS pilot pins
+    ``local_client`` and removes ``OLLAMA_API_KEY``.
 ``POKECHAMP_OLLAMA_CLOUD_LOCK_PATH``
     Lock file path. Defaults to ``/tmp/pokechamp-ollama-cloud-<uid>.lock``.
 ``POKECHAMP_OLLAMA_CLOUD_LOCK_TIMEOUT_SECONDS``
@@ -45,6 +50,10 @@ DEFAULT_LOCK_TIMEOUT_SECONDS = 3600.0
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 600.0
 DEFAULT_MAX_EMPTY_RETRIES = 3
 DEFAULT_RETRY_BASE_DELAY_SECONDS = 1.0
+OLLAMA_LOCAL_CLIENT_HOST = "http://127.0.0.1:11434"
+OLLAMA_DIRECT_API_HOST = "https://ollama.com"
+OLLAMA_ENDPOINT_MODE_ENV = "POKECHAMP_OLLAMA_ENDPOINT_MODE"
+OLLAMA_ENDPOINT_MODES = frozenset({"auto", "local_client", "direct_api"})
 
 _PROCESS_LOCK = threading.RLock()
 _THREAD_STATE = threading.local()
@@ -150,6 +159,20 @@ def cloud_retry_delay_seconds(retry_number: int) -> float:
     return min(60.0, base * (2**exponent))
 
 
+def ollama_endpoint_mode() -> str:
+    """Resolve the Ollama transport route without inspecting the model tag."""
+
+    configured = os.getenv(OLLAMA_ENDPOINT_MODE_ENV, "auto").strip().lower() or "auto"
+    if configured not in OLLAMA_ENDPOINT_MODES:
+        raise ValueError(
+            f"{OLLAMA_ENDPOINT_MODE_ENV} must be one of "
+            f"{sorted(OLLAMA_ENDPOINT_MODES)}, got {configured!r}"
+        )
+    if configured == "auto":
+        return "direct_api" if os.getenv("OLLAMA_API_KEY", "") else "local_client"
+    return configured
+
+
 def is_ollama_cloud_target(target: str) -> bool:
     """Detect direct Cloud routing or a local-daemon Cloud model tag."""
     raw = str(target or "").strip()
@@ -159,7 +182,7 @@ def is_ollama_cloud_target(target: str) -> bool:
         model = raw
     if not model:
         return False
-    if bool(os.getenv("OLLAMA_API_KEY", "")):
+    if ollama_endpoint_mode() == "direct_api":
         return True
     tag = model.lower().rsplit(":", 1)[-1]
     return tag == "cloud" or tag.endswith("-cloud")
@@ -177,7 +200,7 @@ def ollama_provider_model(target: str) -> str:
 
     raw = str(target or "").strip()
     model = raw.removeprefix("ollama:")
-    if not os.getenv("OLLAMA_API_KEY", ""):
+    if ollama_endpoint_mode() != "direct_api":
         return model
     if model.endswith(":cloud"):
         model = model[: -len(":cloud")]

@@ -6,9 +6,10 @@ through LangChain's ``init_chat_model`` interface, replacing the need for
 separate backend files (gpt_player.py, gemini_player.py, etc.).
 
 For **Ollama Cloud** models (e.g. ``ollama/glm-5.1:cloud``), a custom
-``OllamaChatModel`` wraps the ``ollama`` Python library with the same
-authentication logic as ``OllamaPlayer`` — no ``langchain-ollama``
-dependency required.
+``OllamaChatModel`` wraps the ``ollama`` Python library. Transport is explicit:
+``POKECHAMP_OLLAMA_ENDPOINT_MODE=local_client`` uses the signed-in local daemon
+at ``127.0.0.1:11434``; ``direct_api`` uses ``https://ollama.com`` with an API
+key. No ``langchain-ollama`` dependency is required.
 
 Usage::
 
@@ -16,7 +17,7 @@ Usage::
     >>> backend = LangChainBackend("openai:gpt-4o")
     >>> player = LLMPlayer(backend="gpt-4o", llm_backend=backend)
 
-    >>> # Ollama Cloud (reads OLLAMA_API_KEY from env)
+    >>> # Ollama Cloud through the local Ollama client
     >>> backend = LangChainBackend("ollama:glm-5.1:cloud")
     >>> player = LLMPlayer(backend="ollama/glm-5.1:cloud", llm_backend=backend)
 """
@@ -42,8 +43,11 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import BaseTool
 
 from pokechamp.ollama_cloud_gate import (
+    OLLAMA_DIRECT_API_HOST,
+    OLLAMA_LOCAL_CLIENT_HOST,
     cloud_request_timeout_seconds,
     is_ollama_cloud_target,
+    ollama_endpoint_mode,
     ollama_cloud_semaphore,
     ollama_provider_model,
 )
@@ -54,33 +58,34 @@ from pokechamp.ollama_cloud_gate import (
 
 
 def _ollama_client_for_model(model: str) -> ollama.Client:
-    """Create an ``ollama.Client`` configured for Cloud or local.
+    """Create an ``ollama.Client`` for the explicitly selected transport.
 
-    Cloud targets require ``OLLAMA_API_KEY`` and connect to
-    ``https://ollama.com`` with Bearer auth. Non-cloud models may use the
-    local daemon when no key is configured.
+    ``local_client`` always talks to ``127.0.0.1:11434`` and leaves Cloud
+    authentication to the signed-in Ollama daemon. ``direct_api`` requires
+    ``OLLAMA_API_KEY`` and talks to ``https://ollama.com``.
     """
     ollama_api_key = os.getenv("OLLAMA_API_KEY", "")
-    if is_ollama_cloud_target(model) and not ollama_api_key:
-        raise RuntimeError(
-            f"Ollama Cloud model {model!r} requires OLLAMA_API_KEY; "
-            "refusing silent localhost fallback"
-        )
+    endpoint_mode = ollama_endpoint_mode()
+    if endpoint_mode == "direct_api" and not ollama_api_key:
+        raise RuntimeError(f"Ollama direct API model {model!r} requires OLLAMA_API_KEY")
     client_kwargs = (
         {"timeout": cloud_request_timeout_seconds()}
         if is_ollama_cloud_target(model)
         else {}
     )
-    if ollama_api_key:
+    if endpoint_mode == "direct_api":
         client = ollama.Client(
-            host="https://ollama.com",
+            host=OLLAMA_DIRECT_API_HOST,
             headers={"Authorization": "Bearer " + ollama_api_key},
             **client_kwargs,
         )
-        print(f"[OllamaChatModel] Cloud mode — model: {model}")
+        print(f"[OllamaChatModel] Direct API mode — model: {model}")
     else:
-        client = ollama.Client(host="http://localhost:11434", **client_kwargs)
-        print(f"[OllamaChatModel] Local mode — model: {model}")
+        client = ollama.Client(host=OLLAMA_LOCAL_CLIENT_HOST, **client_kwargs)
+        print(
+            "[OllamaChatModel] Local client mode — "
+            f"host: {OLLAMA_LOCAL_CLIENT_HOST}, model: {model}"
+        )
     return client
 
 
@@ -155,8 +160,8 @@ def _lc_tools_to_ollama(tools: Sequence[BaseTool]) -> list:
 class OllamaChatModel(BaseChatModel):
     """LangChain-compatible chat model backed by the ``ollama`` library.
 
-    Supports **Ollama Cloud** (via ``OLLAMA_API_KEY`` env var) and local
-    Ollama, matching the authentication logic of ``OllamaPlayer``.
+    Supports both the signed-in local Ollama client and direct Ollama API,
+    matching the explicit transport logic of ``OllamaPlayer``.
     Tool calling is supported for models that implement it.
     """
 
@@ -274,9 +279,7 @@ class OllamaChatModel(BaseChatModel):
 
         response_metadata = {
             "provider_model": str(getattr(response, "model", self.model)),
-            "endpoint_mode": (
-                "cloud" if is_ollama_cloud_target(self.model) else "local"
-            ),
+            "endpoint_mode": ollama_endpoint_mode(),
         }
         if thinking:
             response_metadata["thinking"] = thinking
@@ -329,9 +332,9 @@ class LangChainBackend:
     - ``"ollama:glm-5.1:cloud"``  *(uses OllamaChatModel)*
     - ``"openrouter:anthropic/claude-sonnet-4-5"``
 
-    Ollama models are handled by ``OllamaChatModel`` which reuses the
-    same Cloud authentication as ``OllamaPlayer`` (``OLLAMA_API_KEY``
-    env var → ``https://ollama.com`` with Bearer token).
+    Ollama models are handled by ``OllamaChatModel``. The AgenticSTS pilot
+    explicitly uses ``local_client`` so ``glm-5.1:cloud`` is sent unchanged to
+    the signed-in Ollama daemon at ``127.0.0.1:11434``.
     """
 
     def __init__(

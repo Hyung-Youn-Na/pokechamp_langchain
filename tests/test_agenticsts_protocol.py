@@ -430,7 +430,7 @@ def _fixture(tmp_path: Path) -> dict[str, Any]:
             "started_ns": 1,
             "endpoint": "http://127.0.0.1:8000",
         },
-        "ollama_endpoint_mode": "cloud",
+        "ollama_endpoint_mode": "local_client",
         "python_runtime": {
             "executable": str(Path(sys.executable).resolve()),
             "implementation": sys.implementation.name,
@@ -558,7 +558,7 @@ class _FakeFrozen:
                     ].enable_llm_lead_selection,
                     "battle_format": "gen9ou",
                     "showdown_endpoint": "http://127.0.0.1:8000",
-                    "llm_endpoint_mode": "cloud",
+                    "llm_endpoint_mode": "local_client",
                     "seed": context.job["lineage_seed"],
                     "team_manifest": str(context.manifest_path),
                     "team_manifest_hash": context.manifest_hash,

@@ -56,6 +56,7 @@ from poke_env.player.team_util import (
     load_random_team,
 )
 from poke_env.data.replay_template import REPLAY_TEMPLATE
+from pokechamp.ollama_cloud_gate import ollama_endpoint_mode  # noqa: E402
 
 # LangChain-specific prompt algorithms
 LANGCHAIN_PROMPT_ALGOS = ["react", "io_langchain", "cot_langchain"]
@@ -685,7 +686,7 @@ async def main():
         effective_showdown_port = int(_showdown_port or "8000")
     except ValueError as exc:
         raise SystemExit("SHOWDOWN_PORT must be an integer") from exc
-    llm_endpoint_mode = "cloud" if bool(os.environ.get("OLLAMA_API_KEY")) else "local"
+    llm_endpoint_mode = ollama_endpoint_mode()
 
     print(f"\n{'='*50}")
     print("LANGCHAIN BATTLE")

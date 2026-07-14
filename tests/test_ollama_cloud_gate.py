@@ -13,12 +13,15 @@ from langchain_core.messages import HumanMessage
 
 from pokechamp.langchain_backend import OllamaChatModel, _ollama_client_for_model
 from pokechamp.ollama_cloud_gate import (
+    OLLAMA_DIRECT_API_HOST,
+    OLLAMA_LOCAL_CLIENT_HOST,
     OllamaCloudSemaphoreTimeout,
     cloud_lock_timeout_seconds,
     cloud_max_empty_retries,
     cloud_request_timeout_seconds,
     cloud_retry_delay_seconds,
     is_ollama_cloud_target,
+    ollama_endpoint_mode,
     ollama_cloud_semaphore,
     ollama_provider_model,
 )
@@ -238,11 +241,13 @@ def test_cloud_target_detection(monkeypatch, target, api_key, expected):
     ],
 )
 def test_direct_cloud_uses_provider_model_name(monkeypatch, target, expected):
+    monkeypatch.setenv("POKECHAMP_OLLAMA_ENDPOINT_MODE", "direct_api")
     monkeypatch.setenv("OLLAMA_API_KEY", "direct-key")
     assert ollama_provider_model(target) == expected
 
 
 def test_local_proxy_preserves_cloud_tag(monkeypatch):
+    monkeypatch.setenv("POKECHAMP_OLLAMA_ENDPOINT_MODE", "local_client")
     monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
     assert ollama_provider_model("glm-5.1:cloud") == "glm-5.1:cloud"
 
@@ -278,21 +283,43 @@ def test_langchain_cloud_client_gets_request_timeout(monkeypatch):
         return object()
 
     monkeypatch.setenv("OLLAMA_API_KEY", "test-key")
+    monkeypatch.setenv("POKECHAMP_OLLAMA_ENDPOINT_MODE", "direct_api")
     monkeypatch.setenv("POKECHAMP_OLLAMA_CLOUD_REQUEST_TIMEOUT_SECONDS", "123")
     monkeypatch.setattr("pokechamp.langchain_backend.ollama.Client", build_client)
 
     _ollama_client_for_model("glm-5.1:cloud")
 
-    assert captured["host"] == "https://ollama.com"
+    assert captured["host"] == OLLAMA_DIRECT_API_HOST
     assert captured["headers"] == {"Authorization": "Bearer test-key"}
     assert captured["timeout"] == 123.0
 
 
-def test_langchain_cloud_target_refuses_local_fallback(monkeypatch):
+def test_langchain_direct_api_requires_key(monkeypatch):
     monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
+    monkeypatch.setenv("POKECHAMP_OLLAMA_ENDPOINT_MODE", "direct_api")
 
     with pytest.raises(RuntimeError, match="requires OLLAMA_API_KEY"):
         _ollama_client_for_model("glm-5.1:cloud")
+
+
+def test_langchain_local_client_is_explicit_even_when_key_exists(monkeypatch):
+    captured = {}
+
+    def build_client(**kwargs):
+        captured.update(kwargs)
+        return object()
+
+    monkeypatch.setenv("OLLAMA_API_KEY", "must-not-route-direct")
+    monkeypatch.setenv("POKECHAMP_OLLAMA_ENDPOINT_MODE", "local_client")
+    monkeypatch.setattr("pokechamp.langchain_backend.ollama.Client", build_client)
+
+    _ollama_client_for_model("glm-5.1:cloud")
+
+    assert captured == {
+        "host": OLLAMA_LOCAL_CLIENT_HOST,
+        "timeout": 600.0,
+    }
+    assert ollama_endpoint_mode() == "local_client"
 
 
 def test_legacy_cloud_client_gets_request_timeout(monkeypatch):
@@ -303,12 +330,13 @@ def test_legacy_cloud_client_gets_request_timeout(monkeypatch):
         return object()
 
     monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
+    monkeypatch.setenv("POKECHAMP_OLLAMA_ENDPOINT_MODE", "local_client")
     monkeypatch.setenv("POKECHAMP_OLLAMA_CLOUD_REQUEST_TIMEOUT_SECONDS", "321")
     monkeypatch.setattr("pokechamp.ollama_player.ollama.Client", build_client)
 
     OllamaPlayer(model="glm-5.1:cloud")
 
-    assert captured["host"] == "http://localhost:11434"
+    assert captured["host"] == OLLAMA_LOCAL_CLIENT_HOST
     assert captured["timeout"] == 321.0
 
 
@@ -332,6 +360,7 @@ def test_langchain_sdk_call_uses_shared_gate(tmp_path, monkeypatch):
     lock_path = str(tmp_path / "cloud.lock")
     monkeypatch.setenv("POKECHAMP_OLLAMA_CLOUD_LOCK_PATH", lock_path)
     monkeypatch.setenv("OLLAMA_API_KEY", "direct-key")
+    monkeypatch.setenv("POKECHAMP_OLLAMA_ENDPOINT_MODE", "direct_api")
     client = _LockCheckingClient(lock_path)
     monkeypatch.setattr(
         "pokechamp.langchain_backend._ollama_client_for_model",
@@ -350,6 +379,7 @@ def test_legacy_sdk_call_uses_shared_gate(tmp_path, monkeypatch):
     lock_path = str(tmp_path / "cloud.lock")
     monkeypatch.setenv("POKECHAMP_OLLAMA_CLOUD_LOCK_PATH", lock_path)
     monkeypatch.setenv("OLLAMA_API_KEY", "direct-key")
+    monkeypatch.setenv("POKECHAMP_OLLAMA_ENDPOINT_MODE", "direct_api")
     client = _LockCheckingClient(lock_path)
     player = OllamaPlayer.__new__(OllamaPlayer)
     player.model = "glm-5.1:cloud"

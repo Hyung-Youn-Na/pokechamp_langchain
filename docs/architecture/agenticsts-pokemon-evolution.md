@@ -11,6 +11,10 @@ pilot의 구현 계약과 실행 절차를 설명한다. 구현의 진입점은
 > 결과가 포함되어 있지 않으며, 이 문서 작성 과정에서도 live battle을 실행하지 않았다.
 > 아래 명령은 운영자가 Showdown 서버와 모델 자격 증명을 준비한 뒤 수행할 절차다.
 
+> **현재 환경의 LLM transport 계약:** 실험은 Ollama 직접 API가 아니라
+> `http://127.0.0.1:11434`의 로컬 Ollama client를 경유하며, 모델명은
+> `glm-5.1:cloud`다. 로컬 daemon이 Cloud 인증과 원격 실행을 proxy한다.
+
 ## 1. 실험 질문과 불변 조건
 
 주효과는 다음 질문으로 고정한다.
@@ -97,9 +101,14 @@ uv sync --extra langchain --extra dev
   시작해 port 8000에서 실행해야 한다. 등록 프로토콜은 이 명령
   형태와 compiled runtime hash를 검증한다.
 - vendored `pokemon-showdown/`의 `HEAD`가 P0 audit의 full commit과 같아야 한다.
-- `.env`에 cloud용 `OLLAMA_API_KEY`가 있어야 한다. 아래 등록 실행은 gameplay와
-  authoring 모두 `ollama/glm-5.1:cloud`를 사용하며, 자격 증명이 없을 때 로컬
-  Ollama endpoint로 fallback하지 않는다.
+- **현재 환경의 등록 실행은 Ollama 직접 API를 사용하지 않는다.** gameplay와
+  authoring 모두 `http://127.0.0.1:11434`의 로컬 Ollama client를 경유하고, 로컬
+  daemon이 `glm-5.1:cloud`를 Cloud에 proxy한다. `ollama list`에 해당 모델이 있어야
+  하며 daemon 자체가 `ollama signin`으로 인증된 상태여야 한다.
+- controller는 `POKECHAMP_OLLAMA_ENDPOINT_MODE=local_client`를 고정하고 모든 gameplay
+  및 authoring process에서 `OLLAMA_API_KEY`를 제거한다. 따라서 `.env`에 키가 있어도
+  `https://ollama.com` 직접 API로 라우팅되지 않으며, endpoint drift는 protocol identity
+  위반으로 중단된다.
 - 실험 도중 prompt, memory, runner, Showdown commit, manifest, schedule, pool
   ledger, legality 보고서, artifact manifest, protected ledger, P0 audit을 수정하지
   않는다. 컨트롤러가 경계마다 이 identity를 다시 검증한다.

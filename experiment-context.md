@@ -74,10 +74,10 @@ OLLAMA_API_KEY= uv run python scripts/battles/local_1v1.py \
 
 **사전 조건**:
 - Pokémon Showdown 서버가 `localhost:8000`에서 실행 중
-- **로컬 Ollama daemon** (`127.0.0.1:11434`)이 `glm-5.1:cloud`를 서빙 — 로컬 daemon이 Ollama Cloud 원격 모델을 프록시하므로 클라이언트 인증 불필요. 실행 시 **`OLLAMA_API_KEY=` (빈 값) prefix 필수**: `OLLAMA_API_KEY`가 env에 있으면 `langchain_backend`(`pokechamp/langchain_backend.py:56-64`)가 `https://ollama.com` Cloud로 라우팅하고 Cloud 키 만료로 **401 Unauthorized** 발생(2026-07-08 확인). 빈 값이면 `localhost:11434` 로컬 daemon으로 폴백. `ollama list` 로 `glm-5.1:cloud` 모델 확인 가능.
+- **로컬 Ollama client 경유가 현재 실험의 고정 경로다.** `http://127.0.0.1:11434`의 daemon이 `glm-5.1:cloud`를 Cloud에 proxy한다. AgenticSTS controller는 `POKECHAMP_OLLAMA_ENDPOINT_MODE=local_client`와 `OLLAMA_API_KEY` 제거를 process identity에 고정하므로, `.env`에 키가 있어도 `https://ollama.com` 직접 API를 사용하지 않는다. `ollama list`로 `glm-5.1:cloud`를 확인하고 daemon은 `ollama signin` 상태여야 한다.
 - `uv sync` 완료
 
-> **모델 정책**: `--player_backend`는 로컬 Ollama daemon(`127.0.0.1:11434`, Cloud 원격 모델 프록시)이 서빙하는 모델 중 선택. 별도 지정이 없으면 `ollama/glm-5.1:cloud`를 기본값으로 사용(`ollama list`로 확인). 다른 모델로 교체해 ablation 가능 (예: `ollama/qwen3-coder:cloud`, `ollama/nemotron-3-super:cloud`, `ollama/deepseek-v4-flash:cloud`). 모든 실행 명령은 **`OLLAMA_API_KEY=` (빈) prefix**를 붙여 로컬 daemon으로 라우팅 — env에 `OLLAMA_API_KEY`가 있으면 Cloud 직접 라우팅되어 401(사전조건 참조).
+> **모델 정책**: `--player_backend`는 로컬 Ollama daemon(`127.0.0.1:11434`, Cloud 원격 모델 프록시)이 서빙하는 모델 중 선택. 별도 지정이 없으면 `ollama/glm-5.1:cloud`를 기본값으로 사용(`ollama list`로 확인). AgenticSTS 등록 실행은 명령 prefix에 의존하지 않고 controller가 `local_client` endpoint와 API key 제거를 강제한다.
 
 ### 핵심 설정
 

@@ -59,6 +59,7 @@ from pokechamp.ollama_cloud_gate import (
     DEFAULT_MAX_EMPTY_RETRIES,
     DEFAULT_REQUEST_TIMEOUT_SECONDS,
     DEFAULT_RETRY_BASE_DELAY_SECONDS,
+    ollama_endpoint_mode,
 )
 from .splits import (
     DYNAMIC_V2_MANIFEST_NAME,
@@ -80,6 +81,8 @@ RELIABILITY_BLOCK_ID = "exp075-n10-continuous"
 PROTOCOL_SCHEMA = "pokechamp-agenticsts-protocol-v1"
 COMPLETION_SCHEMA = "pokechamp-agenticsts-job-completion-v1"
 REGISTERED_PROCESS_ENVIRONMENT: dict[str, str | None] = {
+    "POKECHAMP_OLLAMA_ENDPOINT_MODE": "local_client",
+    "OLLAMA_API_KEY": None,
     "POKECHAMP_OLLAMA_CLOUD_LOCK_PATH": DEFAULT_LOCK_PATH,
     "POKECHAMP_OLLAMA_CLOUD_LOCK_TIMEOUT_SECONDS": str(DEFAULT_LOCK_TIMEOUT_SECONDS),
     "POKECHAMP_OLLAMA_CLOUD_REQUEST_TIMEOUT_SECONDS": str(
@@ -696,7 +699,7 @@ class ProtocolRuntimeConfig:
             "prompt_contract_files": list(self.prompt_contract_files),
             "showdown_dir": str(self.showdown_dir.resolve()),
             "showdown_endpoint": (f"http://{self.showdown_host}:{self.showdown_port}"),
-            "llm_endpoint_mode": "ollama_cloud",
+            "llm_endpoint_mode": "local_client",
             "author_backend": self.author_backend,
             "author_model_version": self.author_model_version,
             "author_temperature": self.author_temperature,
@@ -1785,9 +1788,7 @@ class AgenticSTSProtocolController:
                 host=self.runtime.showdown_host,
                 port=self.runtime.showdown_port,
             ),
-            "ollama_endpoint_mode": (
-                "cloud" if bool(os.environ.get("OLLAMA_API_KEY")) else "local"
-            ),
+            "ollama_endpoint_mode": ollama_endpoint_mode(),
             "python_runtime": python_runtime,
             "installed_distributions": installed_distributions,
             "process_environment": {
@@ -1805,7 +1806,7 @@ class AgenticSTSProtocolController:
             "showdown_endpoint": (
                 f"http://{self.runtime.showdown_host}:{self.runtime.showdown_port}"
             ),
-            "ollama_endpoint_mode": "cloud",
+            "ollama_endpoint_mode": "local_client",
             "process_environment": REGISTERED_PROCESS_ENVIRONMENT,
         }
         if any(observed.get(key) != value for key, value in expected.items()):
@@ -2432,7 +2433,7 @@ class AgenticSTSProtocolController:
             "showdown_endpoint": (
                 f"http://{self.runtime.showdown_host}:{self.runtime.showdown_port}"
             ),
-            "llm_endpoint_mode": "cloud",
+            "llm_endpoint_mode": "local_client",
             "prompt_contract_hash": self.prompt_contract_hash,
         }
         if any(config.get(key) != value for key, value in expected_config.items()):
