@@ -1,0 +1,441 @@
+# AgenticSTS 기반 Pokémon 자기진화 평가 실행서
+
+이 문서는 감사된 부모 메모리 `P0`에서 세 독립 lineage를 진화시키고, 학습에
+사용하지 않은 고정 팀 조합에서 `P0`와 각 `S30`을 비교하는 326-battle promotion
+pilot의 구현 계약과 실행 절차를 설명한다. 구현의 진입점은
+[`run_agenticsts_evolution.py`](../../scripts/exp/run_agenticsts_evolution.py)이며,
+일반 배틀 러너의 기본 메모리 모드는 계속 `off`다.
+
+> 현재 상태(2026-07-14): 프로토콜·스냅샷·분할·분석 코드와 synthetic/fake-run
+> 테스트가 구현되어 있다. 저장소에는 326 live battle의 `complete.json`이나 promotion
+> 결과가 포함되어 있지 않으며, 이 문서 작성 과정에서도 live battle을 실행하지 않았다.
+> 아래 명령은 운영자가 Showdown 서버와 모델 자격 증명을 준비한 뒤 수행할 절차다.
+
+## 1. 실험 질문과 불변 조건
+
+주효과는 다음 질문으로 고정한다.
+
+> 동일한 감사 완료 parent store `P0`에서 독립적으로 진화한 세 store가, 학습에
+> 사용하지 않은 팀 조합에서 `P0`보다 높은 승률을 보이는가?
+
+계층별 계약은 다음과 같다.
+
+- L1/L2 prompt·agent 구현은 프로토콜 시작 시 소스 해시로 고정한다.
+- L3는 [`audit.json`](../../pokechamp/memory/seed/gen9ou-v2/audit.json)에 기록된
+  Pokémon Showdown commit으로 고정한다.
+- gameplay가 읽는 store는 항상 read-only다. gameplay 프로세스에는 write 모드가 없다.
+- battle 결과와 원본 텔레메트리가 durable commit된 뒤에만 별도 post-battle
+  orchestrator가 L4/L5를 갱신한다.
+- 자식은 `P0 -> S1 -> ... -> S30` content-addressed chain이며, `S10`, `S20`,
+  `S30` checkpoint를 보존한다.
+- DEV/HOLDOUT은 frozen snapshot만 읽으며 authoring 입력으로 사용하지 않는다.
+- 분석 보고서는 production store나 기본 설정을 자동 변경하지 않는다.
+
+흐름은 다음과 같다.
+
+```text
+audited P0 (read-only)
+        |
+        v
+N=1 gameplay -> durable result + prompt/action telemetry
+        |                         gameplay write 없음
+        v
+post-battle public/schema/mechanics/replay gates
+        |
+        v
+immutable child snapshot Si -> 다음 TRAIN battle의 read-only parent
+```
+
+일반 실행에서 `--memory_mode off`는 메모리 서비스를 만들지 않아 기존 prompt/action
+경로를 보존한다. 이 프로토콜의 `shadow` arm은 P0를 검색하고 텔레메트리만 기록하며
+prompt에는 주입하지 않고, `read_only`만 선택된 frozen L4/L5를 주입한다. retrieval은
+L4/L5 각각 최대 3개, 합계 600 estimated tokens이며, wall-clock 대신
+`experience_index`를 recency에 사용한다. 각 `choose_move()`는 `messages=[]`인 새 graph
+state로 시작하므로 직전 ReAct 원문 transcript를 다음 결정에 넘기지 않는다. 다음
+결정에서는 공개 battle state와 구조화된 battle-scoped plan을 바탕으로 bounded context를
+새로 검색·조립한다.
+
+매 TRAIN battle은 공개 상태 transition이 있는 L4 episode 하나를 추가한다. Guide
+consolidation은 `S10`, `S20`, `S30`에서만 시도하고 최소 3개의 방향성 일치 episode를
+요구한다. L5 후보는 lineage당 최대 6개이고, public/schema -> mechanics -> source
+trigger/mistake -> duplicate/contradiction -> 동일 source state B=3 순으로 gate한다.
+source mistake는 critic의 설명 문자열만으로 통과하지 않는다. critic이
+`actual_action_id`와 적어도 한 개의 `public_snapshot.*`/`next_public_snapshot.*`
+경로를 지정하면 시스템이 원본 transition에서 값을 다시 채우고, gate가 저장된
+evidence와 원본 값의 정확한 일치를 확인한다.
+B=3의 세 응답이 모두 parse/legal이고 helpful이 2회 이상, hard-harm이 0회일 때만
+probation이 된다. `S30`에서 평가 가능한 노출이 3회 이상, helpful 비율이 2/3 이상,
+hard-harm이 0인 probation만 active로 승격한다. 통과 후보가 없는 null evolution도
+정상 결과다.
+
+## 2. 팀 프리뷰 범위
+
+현재 `LangChainPlayer.teampreview()`는 LangGraph와 bounded L4/L5 retrieval 밖에서
+실행된다. 따라서 lead 선택 자체에는 episode/guide/skill을 주입하지 않는다. 다만
+프로토콜은 `--enable-llm-lead-selection`을 runtime identity에 고정하고, 프리뷰에서 만든
+battle-scoped plan을 turn 1 이후 상태에 전달한다. 프리뷰 prompt 구현도 implementation
+hash에 포함되며, 프리뷰 호출·토큰·빈 응답 재시도·parse/fallback 텔레메트리는 Gate 0와
+비용 분석에 포함된다. 즉 lead policy는 모든 arm에서 같은 frozen 조건이지만, 이번
+pilot에서 진화하는 memory decision은 battle turn의 `choose_move()` 경로다.
+
+## 3. 사전 준비
+
+Python 환경은 optional group을 함께 유지한다.
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+export PYTHONHASHSEED=0
+export PYTHONNOUSERSITE=1
+unset PYTHONPATH NODE_OPTIONS NODE_PATH
+uv sync --extra langchain --extra dev
+```
+
+다음 조건도 live 실행 전에 충족해야 한다.
+
+- split freezer가 vendored checkout에서 `node build`를 완료한 뒤, 로컬 Pokémon
+  Showdown 서버를 `node pokemon-showdown start --skip-build --no-security`로
+  시작해 port 8000에서 실행해야 한다. 등록 프로토콜은 이 명령
+  형태와 compiled runtime hash를 검증한다.
+- vendored `pokemon-showdown/`의 `HEAD`가 P0 audit의 full commit과 같아야 한다.
+- `.env`에 cloud용 `OLLAMA_API_KEY`가 있어야 한다. 아래 등록 실행은 gameplay와
+  authoring 모두 `ollama/glm-5.1:cloud`를 사용하며, 자격 증명이 없을 때 로컬
+  Ollama endpoint로 fallback하지 않는다.
+- 실험 도중 prompt, memory, runner, Showdown commit, manifest, schedule, pool
+  ledger, legality 보고서, artifact manifest, protected ledger, P0 audit을 수정하지
+  않는다. 컨트롤러가 경계마다 이 identity를 다시 검증한다.
+
+`freeze_agenticsts_splits.py`는 `dist/`를 다시 build하므로 서버를 먼저 시작하면
+안 된다. 이미 Showdown이 실행 중이면 단계 4 전에 종료하고, freeze가 끝난
+뒤 아래 절차로 다시 시작한다.
+
+작업 경로 예시는 다음과 같다. 새 실행에는 비어 있는 경로를 사용한다.
+
+```bash
+export EXP_ROOT=".temp/experiments/agenticsts-evolution"
+export FROZEN_ROOT="$EXP_ROOT/frozen"
+export SNAPSHOT_ROOT="$EXP_ROOT/snapshots"
+export PROTOCOL_ROOT="$EXP_ROOT/protocol"
+```
+
+## 4. split과 authoring 보호 ledger 동결
+
+[`freeze_agenticsts_splits.py`](../../scripts/exp/freeze_agenticsts_splits.py)는
+`modern_replays` 전체 pool을 raw-file SHA와 canonical packed-team SHA로 고정하고,
+dynamic score rank 5분위마다 양쪽 역할에 TRAIN/DEV/HOLDOUT을 `6/1/6`개씩 배정한다.
+seed는 `20260714`다. 결과는 30/5/30 pairings, 양 역할·모든 split에 걸쳐 130개의
+서로 다른 exact team fingerprint다.
+
+기존 `dynamic-v2`와 알려진 P0/source authoring 팀은 반드시 보호한다.
+`--protect-manifest`와 `--protect-packed-sha`는 반복할 수 있다. 기본 `dynamic-v2`
+manifest가 존재하면 CLI가 명시 여부와 관계없이 자동으로 추가하며, 기본
+경로에 없으면 파일명에 `dynamic-v2`가 포함된 manifest를 명시해야 한다.
+
+현재 v2 P0에는 team-derived active record가 없다. v1 L4 record는 모두 격리되었고,
+active 상태인 다섯 L5 skill은 packed-team 입력 없이 synthetic public-state fixture만으로
+재감사되었다. 따라서 P0 active record에서 보호 ledger에 추가할 packed-team fingerprint는
+없으며, audit 파일 자체의 hash와 이 provenance 선언을 frozen artifact에 결합한다. 기존
+frozen 디렉터리를 다른 내용으로 덮어쓰면 안 된다.
+
+```bash
+uv run python scripts/exp/freeze_agenticsts_splits.py \
+  --out-dir "$FROZEN_ROOT" \
+  --battle-format gen9ou \
+  --set modern_replays \
+  --dataset-revision v3 \
+  --seed 20260714 \
+  --workers 8 \
+  --protect-manifest .temp/experiments/fixed-baselines/manifests/dynamic-v2.json \
+  --p0-audit-file pokechamp/memory/seed/gen9ou-v2/audit.json \
+  --showdown-dir pokemon-showdown \
+  --validate-showdown
+```
+
+`--p0-audit-file`은 P0 admission에 사용되는 감사 번들 그 자체를 보호
+ledger에 hash로 결합한다. 선택적 `--p0-audit` 문구는 ledger의 설명만
+덮어쓰며 audit 파일을 대체하지 않는다.
+
+Freezer가 `node build`와 legality 검증을 끝낸 후에만, **별도 터미널**에서 다음
+명령으로 그 compiled runtime을 사용하는 서버를 시작한다. 이후 실험 명령을 실행할
+주 터미널은 계속 workspace root에 둔다. Freeze 후 `node build`를 다시 실행하지
+않는다.
+
+```bash
+cd pokemon-showdown
+node pokemon-showdown start --skip-build --no-security
+```
+
+이 단계는 선택된 130개 팀을 vendored Showdown validator로 확인한 후 다음 immutable
+산출물을 만든다.
+
+- `pool_ledger.jsonl`: 전체 pool의 파일/packed hash, score, quintile
+- `protected_ledger.json`: 이전 실험과 알려진 P0/source team 보호
+- `authoring_protected_ledger.json`: 위 보호 범위에 DEV/HOLDOUT team, pairing,
+  manifest hash를 추가한 live-authoring 차단 ledger
+- `train.manifest.json`, `dev.manifest.json`, `holdout.manifest.json`
+- `showdown_legality.json`, `schedule.json`, `artifact_manifest.json`
+
+`artifact_manifest.json`의 `selected_unique_team_count`는 130,
+`schedule_jobs`는 326, `showdown_validation`은 `passed`여야 한다. 같은 경로에서 byte가
+다른 재동결은 실패한다. 이 manifest는 pool/protected/authoring ledger,
+Showdown legality, 세 split manifest, schedule의 byte size와 SHA-256 및 Showdown
+commit을 함께 고정한다. `--no-validate-showdown`으로 만든 split은 registered
+live pilot에 사용하지 않는다.
+
+## 5. 감사된 P0 발행
+
+P0 source bundle은
+[`seed/gen9ou-v2`](../../pokechamp/memory/seed/gen9ou-v2/README.md)다. 이 bundle은
+행동 근거가 없는 v1 L4와 방향이 뒤집힌 guide를 모두 격리해 injectable L4가 비어
+있다. active 상태인 다섯 L5 skill은 packed-team 입력 없이 synthetic public-state
+fixture로 재감사되었으며, Sucker Punch, Rapid Spin, Tera trigger fixture를 포함한다.
+따라서 P0에는 team-derived active record가 없다.
+
+다음 명령은 모든 v2 record를 strict parse하고 Showdown commit을 확인한 뒤 P0를
+content-addressed snapshot repository에 import한다.
+
+```bash
+uv run python scripts/memory/evolve_lineage.py bootstrap-p0 \
+  --snapshot-root "$SNAPSHOT_ROOT" \
+  --source-store pokechamp/memory/seed/gen9ou-v2 \
+  --showdown-dir pokemon-showdown \
+  --lineage-id P0 \
+  --assignment-id P0
+```
+
+표준 출력 JSON의 `snapshot_hash`를 복사해 고정한다. 아래 `<P0_HASH>`는 그 64자리
+digest이며, 경로명이나 `latest` 별칭으로 대체하지 않는다.
+
+```bash
+export P0_HASH="<P0_HASH>"
+uv run python scripts/memory/evolve_lineage.py verify \
+  --snapshot-root "$SNAPSHOT_ROOT" \
+  --snapshot "$P0_HASH"
+```
+
+snapshot object와 멤버 파일은 write bit가 제거되고, open할 때마다 manifest, SHA,
+byte count, record count를 전부 재검증한다.
+
+## 6. 고정된 326-battle schedule
+
+| 단계 | 구성 | Battles | Processes |
+|---|---|---:|---:|
+| Reliability | EXP-075 M0 N=1 + 연속 M0 N=10 | 11 | 2 |
+| TRAIN | 3 lineage x 30 EVOLVE | 90 | 90 |
+| DEV | lineage 1: M0-M4 x 5; lineage 2/3: M1/M4 x 5 | 45 | 45 |
+| HOLDOUT | 3 lineage x 30 pairings x M1/M4 | 180 | 180 |
+| 합계 |  | **326** | **317** |
+
+Arm은 다음 snapshot 계약을 가진다.
+
+| Arm | 모드 | Store |
+|---|---|---|
+| M0 | `shadow`, prompt 미주입 | P0 L4/L5 검색과 텔레메트리만 수행 |
+| M1 | `read_only` | 공통 frozen P0 |
+| M2 | `read_only` | P0 + 해당 lineage의 evolved L4 episode/guide |
+| M3 | `read_only` | P0 + 해당 lineage의 evolved L5 skill |
+| M4 | `read_only` | 해당 lineage의 full S30 |
+| EVOLVE | `read_only` gameplay + 외부 postrun | 직전 `Si-1`을 읽고 결과 commit 후 `Si` 발행 |
+
+lineage seed는 `42`, `7`, `99`이고 동일한 TRAIN 30개를 각각 0, 10, 20칸 회전한다.
+HOLDOUT arm block 순서는 lineage 1/3이 `M1 -> M4`, lineage 2가 `M4 -> M1`이다.
+Reliability의 N=1 첫 assignment와 연속 N=10의 첫 matchup이 겹치는 것은 의도된
+계약이다.
+
+## 7. 명령 검토와 live 실행
+
+전체 pilot은 하나의 fail-closed controller 호출이다. 별도의 `--phase`나
+`--skip-gate0` 플래그는 없다. 같은 호출 안에서 먼저 N=1과 실제 연속 N=10 Gate 0를
+완료하고 `gate0.json`이 `passed`일 때만 TRAIN, DEV, HOLDOUT으로 진행한다.
+
+먼저 공통 인자를 고정한다.
+
+```bash
+AGENTICSTS_ARGS=(
+  --protocol-root "$PROTOCOL_ROOT"
+  --schedule "$FROZEN_ROOT/schedule.json"
+  --train-manifest "$FROZEN_ROOT/train.manifest.json"
+  --dev-manifest "$FROZEN_ROOT/dev.manifest.json"
+  --holdout-manifest "$FROZEN_ROOT/holdout.manifest.json"
+  --snapshot-root "$SNAPSHOT_ROOT"
+  --p0-hash "$P0_HASH"
+  --protected-ledger "$FROZEN_ROOT/protected_ledger.json"
+  --authoring-protected-ledger "$FROZEN_ROOT/authoring_protected_ledger.json"
+  --pool-ledger "$FROZEN_ROOT/pool_ledger.jsonl"
+  --showdown-legality "$FROZEN_ROOT/showdown_legality.json"
+  --frozen-artifact-manifest "$FROZEN_ROOT/artifact_manifest.json"
+  --player-backend "ollama/glm-5.1:cloud"
+  --player-model-version "ollama/glm-5.1:cloud"
+  --player-name pokechamp
+  --player-prompt-algo react
+  --opponent-name abyssal
+  --battle-format gen9ou
+  --temperature 0.3
+  --player-max-tokens 8192
+  --max-tool-calls 5
+  --enable-llm-lead-selection
+  --author-backend "ollama/glm-5.1:cloud"
+  --author-model-version "ollama/glm-5.1:cloud"
+  --author-temperature 0.3
+  --author-max-tokens 4096
+  --showdown-dir pokemon-showdown
+)
+```
+
+등록 실행은 `react`만 허용하고 gameplay/authoring backbone을 같게 요구한다.
+`--player-model-version`은 현재 live runner가 보고하는 backend 문자열과 같아야 한다.
+author prompt hash를 명시하지 않으면 컨트롤러가 현재
+`pokechamp/memory/evolution/authoring.py`를 hash해 protocol identity에 기록한다.
+`--runner-arg`로 protocol-owned team, memory, result, model, seed 플래그를 우회할 수 없다.
+
+live/model 호출 없이 317개 subprocess command가 326개 schedule row를 모두 덮는지
+먼저 렌더링한다. 아직 만들어지지 않은 lineage ref는 출력에서 `@lineage-...`로 보이는
+것이 정상이다.
+
+```bash
+uv run python scripts/exp/run_agenticsts_evolution.py \
+  "${AGENTICSTS_ARGS[@]}" \
+  --dry-run \
+  --dry-run-output "$EXP_ROOT/commands.json"
+```
+
+그 다음 동일 인자에서 dry-run 옵션만 제거해 live protocol을 시작한다.
+
+```bash
+uv run python scripts/exp/run_agenticsts_evolution.py \
+  "${AGENTICSTS_ARGS[@]}"
+```
+
+dry-run과 live 모두 frozen `--authoring-protected-ledger`, `--pool-ledger`,
+`--showdown-legality`, `--frozen-artifact-manifest`가 필수다. controller는 선택된
+130개 team이 pool row와 일치하고 모두 해당 Showdown commit에서 legal하며, 모든
+입력 byte가 artifact manifest에 고정되었는지 검증한다. `--evolution-root`를 명시할
+경우 유일하게 허용되는 값은 `$PROTOCOL_ROOT/evolution`이다. controller가 그
+경로에 TRAIN journal과 postrun response를 두므로 보통은 옵션을 생략한다.
+
+Gate 0는 terminal outcome, hard-failure counter, parse/action fallback, graph/memory
+오류, preview parse/retry/cloud-gate 상태, preview를 포함한 token accounting을 모두
+검사한다. 하나라도 실패하면 `gate0.json`과 `failure.json`을 남기고 TRAIN을 시작하지
+않는다.
+
+성공하면 다음 핵심 산출물이 생긴다.
+
+- `$PROTOCOL_ROOT/protocol.json`: schedule, manifests, frozen artifact, P0 admission,
+  runtime/model/prompt/implementation, Showdown identity
+- `$PROTOCOL_ROOT/jobs/job-NNNN/`: immutable envelope, normalized row, completion record
+- `$PROTOCOL_ROOT/evolution/`: TRAIN battle/result/postrun journal
+- `$PROTOCOL_ROOT/refs/`: P0, lineage `S1..S30`, derived L4/L5 arm refs
+- `$PROTOCOL_ROOT/results.normalized.jsonl`: 정확히 326개 분석 row
+- `$PROTOCOL_ROOT/complete.json`: 326 완료 증명과 P0/S30 hash
+
+## 8. 재시작과 실패 규칙
+
+정상적인 process 중단 뒤에는 코드나 입력을 고치지 말고 **완전히 같은 명령**을 다시
+실행한다. controller는 immutable completion prefix를 검증하고 snapshot ref를 복구한
+후 다음 미완료 job부터 계속한다. 이미 durable result가 있는 TRAIN assignment는
+gameplay를 다시 실행하지 않고 postrun만 이어간다.
+
+TRAIN postrun을 시작하기 전에 decision/terminal뿐 아니라 LangGraph prompt/response,
+tool, LLM lead-preview descriptor·digest·cardinality·battle identity·cloud provider metadata를
+검증한다. `draft.json`의 atomic install 직후 journal append 전에 중단된 경우에는 같은
+assignment/parent/result artifact에 결박된 정상 draft만 재검증하여 commit event를
+복구하고, author를 다시 호출하지 않는다.
+
+재시도와 실패 경계는 다음과 같다.
+
+- battle 시작 전 transport 실패만 최초 1회 + 재시도 3회, 총 4회까지 허용한다.
+- lifecycle에 `battle_started`가 기록된 뒤 durable result가 없으면 같은 assignment를
+  재실행하지 않고 실패한다. 연속 N=10 reliability block도 첫 battle 시작 뒤에는 block
+  전체를 transport 재시도하지 않는다.
+- battle 시작 뒤의 empty response, fallback, tie는 결과에서 삭제하거나 대체하지 않는다.
+  tie는 분석에서 non-win이다.
+- postrun은 durable battle result를 재사용해 최초 1회 + 재시도 3회까지 시도한다.
+  모두 실패하면 parent를 변경하지 않고 lineage와 protocol을 실패시킨다.
+- unresolved outcome, team/manifest mismatch, protected split 위반, frozen store mutation,
+  start/end store hash 차이는 즉시 job 실패다.
+- hidden/public/mechanics/memory fail-open/token ceiling 같은 hard failure는 Gate 0에서
+  즉시 막히며, 이후 단계에서 기록되면 promotion hard gate를 실패시킨다.
+- schedule, manifest, pool ledger, legality 보고서, artifact manifest, protected ledger,
+  authoring ledger, P0 audit/admission, prompt/runtime source, Showdown commit이 시작
+  identity와 다르면 resume를 거부한다.
+
+`failure.json`이 생긴 protocol root는 자동 resume 대상이 아니다. marker를 지우거나
+실패 row를 조용히 교체하지 않는다. 원인과 원본 산출물을 보존하고, 재실행이 승인되면
+새 protocol root에서 전체 등록 절차를 다시 시작한다.
+
+## 9. 분석과 promotion 판정
+
+분석기는 `complete.json`과 `protocol.json`을 필수로 받는다. 정규화 결과의
+경로/SHA-256, protocol canonical hash, schedule 경로/SHA-256, 326-job 완료를
+먼저 검증한 뒤 `complete.json.snapshot_refs`에서 P0와 lineage 1~3의 S30 hash를
+직접 가져온다. 따라서 수동으로 복사한 hash가 분석의 유일한 근거가 되지 않는다.
+`analysis.json` 자체에도 protocol/result/schedule SHA, P0/S30, analyzer source hash,
+bootstrap 설정과 5/5/10% cost threshold를 기록한다. 등록된 promotion 분석은
+100,000회, seed `20260714`, threshold 5/5/10을 다른 값으로 override하면 실패한다.
+
+```bash
+uv run python scripts/exp/analyze_agenticsts_evolution.py \
+  "$PROTOCOL_ROOT/results.normalized.jsonl" \
+  --schedule "$FROZEN_ROOT/schedule.json" \
+  --complete "$PROTOCOL_ROOT/complete.json" \
+  --protocol "$PROTOCOL_ROOT/protocol.json" \
+  --bootstrap-samples 100000 \
+  --bootstrap-seed 20260714 \
+  --max-token-regression-pct 5 \
+  --max-call-regression-pct 5 \
+  --max-time-regression-pct 10 \
+  --out "$PROTOCOL_ROOT/analysis.json"
+```
+
+`--expected-p0-hash`와 lineage 1~3의 `--expected-s30-hash LINEAGE=HASH`를 추가하면
+`complete.json`에서 도출한 값과의 추가 operator cross-check로만 작동한다.
+
+분석기는 먼저 326개 row 전체가 frozen schedule과 일치하는지 검사한다. Primary는
+3 lineage x 30 HOLDOUT matchup의 90개 paired cell에서 계산한 M4-M1 win-risk
+difference다. lineage별 exact McNemar 결과와 lineage·matchup을 함께 resample하는
+100,000회 two-way cluster bootstrap 95% CI를 보고한다. decision/turn/retrieval row는
+독립 표본으로 세지 않는다.
+
+promotion은 다음 조건을 **모두** 만족할 때만 `true`다.
+
+- aggregate M4-M1 win delta가 `+10pp` 이상
+- 세 lineage의 delta가 모두 0 이상
+- two-way cluster bootstrap 95% CI 하한이 0보다 큼
+- hidden leak, store mutation, team mismatch, memory fail-open, token ceiling,
+  postrun/public/mechanics/prompt telemetry 등 hard failure 합계가 0
+- M1 대비 total tokens 증가 5% 이하, preview를 포함한 LLM call 증가 5% 이하,
+  elapsed 증가 10% 이하
+- JSON parse failure와 action fallback이 M1보다 증가하지 않음
+
+CI가 0을 포함하거나 다른 gate가 실패하면 결과는
+`experimental_default_off`다. 보고서의 `followup_sample_estimate`는 pilot의 discordance와
+lineage/matchup 분산으로 확증 실험 규모를 제안하며, lineage가 3개뿐이라 분산 추정이
+불안정하다는 경고도 유지한다.
+
+## 10. 해석 범위와 제외 항목
+
+이 pilot이 통과해도 결론은 **Abyssal 정책 아래 unseen team-composition 일반화**로
+제한한다. 비-Abyssal 전이는 별도 frozen probe가 필요하다. TRAIN 승률과
+`S0/S10/S20/S30` 변화, DEV M0/M2/M3는 진단용이며 store 선택이나 primary 효과로
+사용하지 않는다.
+
+이번 구현은 accumulating raw transcript, L1/L2 prompt evolution, Python/tool evolution,
+DEV/HOLDOUT 기반 재작성, production store 자동 승격을 포함하지 않는다. `off` 기본값은
+analysis가 `promote`를 출력하더라도 자동으로 바뀌지 않는다.
+
+## 11. live 실행 전 비파괴 검증
+
+다음 테스트는 split/schedule, P0 gate fixture, immutable snapshot/orchestrator,
+326-row fake protocol resume/failure, paired analysis를 검증한다. 외부 Showdown battle이나
+모델 호출은 하지 않으며 성능 증거가 아니다.
+
+```bash
+uv run pytest -q \
+  tests/test_memory_p0_audit.py \
+  tests/test_agenticsts_splits.py \
+  tests/test_evolution_snapshots.py \
+  tests/test_evolution_orchestrator.py \
+  tests/test_evolution_postbattle.py \
+  tests/test_evolution_runner.py \
+  tests/test_agenticsts_protocol.py \
+  tests/test_agenticsts_evaluation.py
+```

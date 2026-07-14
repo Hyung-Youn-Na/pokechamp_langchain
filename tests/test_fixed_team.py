@@ -5,6 +5,7 @@ experiment-context.md §9 · docs/architecture/fixed-team-mode.md 검증:
 - FixedTeamProvider: 결정적(2회 로드 동일), 인덱스 범위 검증, 빈 indices 거부
 - load_fixed_manifest: 스키마 검증(mode/version/set), manifest hash 계산
 """
+
 import hashlib
 import json
 import os
@@ -138,7 +139,7 @@ def test_load_manifest_rejects_wrong_version(tmp_path):
     m = _write_manifest(
         tmp_path,
         {
-            "version": 2,
+            "version": 99,
             "mode": "fixed",
             "battle_format": "gen9ou",
             "player": {"set": "competitive", "indices": [0]},
@@ -165,9 +166,7 @@ def test_load_manifest_rejects_invalid_set(tmp_path):
 
 
 def test_load_manifest_rejects_missing_battle_format(tmp_path):
-    m = _write_manifest(
-        tmp_path, {"version": 1, "mode": "fixed"}
-    )
+    m = _write_manifest(tmp_path, {"version": 1, "mode": "fixed"})
     with pytest.raises(ValueError, match="battle_format"):
         load_fixed_manifest(str(m))
 

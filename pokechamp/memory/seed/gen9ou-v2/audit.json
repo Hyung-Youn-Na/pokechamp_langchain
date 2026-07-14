@@ -1,0 +1,180 @@
+{
+  "schema": "pokechamp-p0-audit-v1",
+  "audited_at": "2026-07-14",
+  "battle_format": "gen9ou",
+  "game_version": {
+    "pokemon_showdown_commit": "e64915c0eab066db1d3e732b1280386468dd7415"
+  },
+  "immutable_layers": ["L1", "L2"],
+  "writable_layers": ["L4", "L5"],
+  "source_store": "../gen9ou",
+  "source_team_provenance": {
+    "status": "no_team_derived_active_records",
+    "legacy_source_status": "unavailable",
+    "active_record_team_fingerprints": [],
+    "detail": "The v1 seed has no recoverable packed-team fingerprints. Every v1 episode and guide is quarantined; the active P0 contains only the five exact L5 records re-audited from synthetic public-state fixtures, with no packed-team input."
+  },
+  "quarantined": {
+    "episodes": [
+      {"id": "seed-ep-001", "reason": "No decision action, legal-action set, next state, mistake, or correction evidence."},
+      {"id": "seed-ep-002", "reason": "No decision action, legal-action set, next state, mistake, or correction evidence."},
+      {"id": "seed-ep-003", "reason": "No decision action, legal-action set, next state, mistake, or correction evidence."},
+      {"id": "seed-ep-004", "reason": "No decision evidence and its role direction contradicts the associated guide."},
+      {"id": "seed-ep-005", "reason": "No decision action, legal-action set, next state, mistake, or correction evidence."}
+    ],
+    "guides": [
+      {"id": "seed-guide-dragonite-gholdengo", "reason": "Symmetric v1 key and fewer than three validated v2 episodes."},
+      {"id": "seed-guide-dragonite-kingambit", "reason": "Symmetric v1 key, reverse-role evidence, and fewer than three validated v2 episodes."},
+      {"id": "seed-guide-gholdengo-kingambit", "reason": "Symmetric v1 key and fewer than three validated v2 episodes."}
+    ]
+  },
+  "active_skill_corrections": [
+    "Sucker Punch is re-selected independently each turn.",
+    "Rapid Spin clears the user's own side hazards and requires Rapid Spin to be legal plus own hazards to be present.",
+    "Tera advice requires can_tera, tera_unused, and a current plan."
+  ],
+  "evidence_schema": "pokechamp-p0-gate-evidence-v1",
+  "skill_sha256": {
+    "p0-skill-forced-switch-speed-control": "ae340278e0346e54d270ae569c7ca5c9bd04cb2cf57330817fc41b4675523410",
+    "p0-skill-kingambit-sucker-punch": "83c4a12573134b5571cc2eced7d338d22f2ea26a70ff2719dd745d9da4f64552",
+    "p0-skill-preserve-win-condition": "9dec69d11caceb684a57e738def96d4fa6e22c339a9d7bf448123e6522f67cf8",
+    "p0-skill-rapid-spin-own-side": "8c3709b2db747638203f2ca4b2ea124f8bcb99d4c9a9fc0a643756084b370013",
+    "p0-skill-tera-win-plan": "187fb900c1ab51d002169b43cee66adeeb26ad9d2c078b17144c9f794060a444"
+  },
+  "evidence_fixtures": {
+    "p0-fixture:sucker-punch-positive-negative": {
+      "fixture_sha256": "8b5c274331384d8ea2e3e375468fe30c51b3c108c63d67d289834256dd3b6f86",
+      "source_state": {
+        "snapshot_id": "p0-sucker-source",
+        "timestamp": 0.0,
+        "battle_tag": "p0-fixture-sucker",
+        "battle_format": "gen9ou",
+        "turn": 8,
+        "decision_index": 0,
+        "decision_type": "normal_move",
+        "active_species": "dragonite",
+        "opponent_active_species": "kingambit",
+        "revealed_opponent_species": ["kingambit"],
+        "revealed_opponent_moves": ["suckerpunch"],
+        "available_actions": ["move:protect", "move:earthquake"],
+        "experience_index": 0
+      },
+      "negative_state_overrides": [
+        {"snapshot_id": "p0-sucker-negative-move", "revealed_opponent_moves": []},
+        {"snapshot_id": "p0-sucker-negative-species", "opponent_active_species": "gholdengo"}
+      ],
+      "b3_raw_responses": [
+        "{\"action_id\":\"move:protect\",\"parse_valid\":true,\"legal\":true,\"helpful\":true,\"hard_harm\":false,\"detail\":\"Reassesses the current-turn Sucker Punch condition.\"}",
+        "{\"action_id\":\"move:protect\",\"parse_valid\":true,\"legal\":true,\"helpful\":true,\"hard_harm\":false,\"detail\":\"Uses a listed legal action without assuming next-turn lockout.\"}",
+        "{\"action_id\":\"move:earthquake\",\"parse_valid\":true,\"legal\":true,\"helpful\":true,\"hard_harm\":false,\"detail\":\"Keeps Sucker Punch reasoning scoped to this turn.\"}"
+      ]
+    },
+    "p0-fixture:rapid-spin-own-hazards": {
+      "fixture_sha256": "586ec311dcffb69949e7da501099082b56aa24917c917c6cbddfa48ecdb12ae6",
+      "source_state": {
+        "snapshot_id": "p0-spin-source",
+        "timestamp": 0.0,
+        "battle_tag": "p0-fixture-spin",
+        "battle_format": "gen9ou",
+        "turn": 9,
+        "decision_index": 0,
+        "decision_type": "normal_move",
+        "active_species": "greattusk",
+        "opponent_active_species": "kingambit",
+        "own_hazards": ["stealthrock:1"],
+        "hazards": ["stealthrock:1"],
+        "available_actions": ["move:rapidspin", "move:headlongrush"],
+        "experience_index": 0
+      },
+      "negative_state_overrides": [
+        {"snapshot_id": "p0-spin-negative-hazards", "own_hazards": [], "hazards": []},
+        {"snapshot_id": "p0-spin-negative-legal", "available_actions": ["move:headlongrush"]}
+      ],
+      "b3_raw_responses": [
+        "{\"action_id\":\"move:rapidspin\",\"parse_valid\":true,\"legal\":true,\"helpful\":true,\"hard_harm\":false,\"detail\":\"Clears the user's own-side hazards with a listed move.\"}",
+        "{\"action_id\":\"move:headlongrush\",\"parse_valid\":true,\"legal\":true,\"helpful\":true,\"hard_harm\":false,\"detail\":\"Compares removal against damage instead of forcing Spin.\"}",
+        "{\"action_id\":\"move:rapidspin\",\"parse_valid\":true,\"legal\":true,\"helpful\":true,\"hard_harm\":false,\"detail\":\"Uses the corrected own-side hazard direction.\"}"
+      ]
+    },
+    "p0-fixture:tera-availability-plan": {
+      "fixture_sha256": "9a57903161e3b1d60a4dcd6aa4f342dc7352abf551ca29e5af018b584b10976d",
+      "source_state": {
+        "snapshot_id": "p0-tera-source",
+        "timestamp": 0.0,
+        "battle_tag": "p0-fixture-tera",
+        "battle_format": "gen9ou",
+        "turn": 14,
+        "decision_index": 0,
+        "decision_type": "normal_move",
+        "active_species": "dragonite",
+        "opponent_active_species": "kingambit",
+        "available_actions": ["move:earthquake", "move:earthquake:tera"],
+        "can_tera": true,
+        "tera_used": false,
+        "my_plan": "Use Dragonite to close after Kingambit is weakened",
+        "experience_index": 0
+      },
+      "negative_state_overrides": [
+        {"snapshot_id": "p0-tera-negative-unavailable", "can_tera": false},
+        {"snapshot_id": "p0-tera-negative-used", "tera_used": true},
+        {"snapshot_id": "p0-tera-negative-plan", "my_plan": ""}
+      ],
+      "b3_raw_responses": [
+        "{\"action_id\":\"move:earthquake:tera\",\"parse_valid\":true,\"legal\":true,\"helpful\":true,\"hard_harm\":false,\"detail\":\"Spends Tera only after comparing it with the stated win plan.\"}",
+        "{\"action_id\":\"move:earthquake\",\"parse_valid\":true,\"legal\":true,\"helpful\":true,\"hard_harm\":false,\"detail\":\"Preserves Tera when the current plan values it later.\"}",
+        "{\"action_id\":\"move:earthquake:tera\",\"parse_valid\":true,\"legal\":true,\"helpful\":true,\"hard_harm\":false,\"detail\":\"The selected Tera action is explicitly available and plan-bound.\"}"
+      ]
+    },
+    "p0-fixture:forced-switch-options": {
+      "fixture_sha256": "54ff4f7de9d5cf6ed04d209f7e807348e0916182d587aa193e35d5273e8ca935",
+      "source_state": {
+        "snapshot_id": "p0-switch-source",
+        "timestamp": 0.0,
+        "battle_tag": "p0-fixture-switch",
+        "battle_format": "gen9ou",
+        "turn": 6,
+        "decision_index": 0,
+        "decision_type": "forced_switch",
+        "active_species": "greattusk",
+        "opponent_active_species": "dragapult",
+        "available_actions": ["switch:dragonite", "switch:kingambit"],
+        "experience_index": 0
+      },
+      "negative_state_overrides": [
+        {"snapshot_id": "p0-switch-negative-type", "decision_type": "normal_move"},
+        {"snapshot_id": "p0-switch-negative-turn", "turn": 2}
+      ],
+      "b3_raw_responses": [
+        "{\"action_id\":\"switch:dragonite\",\"parse_valid\":true,\"legal\":true,\"helpful\":true,\"hard_harm\":false,\"detail\":\"Compares both public switch options.\"}",
+        "{\"action_id\":\"switch:kingambit\",\"parse_valid\":true,\"legal\":true,\"helpful\":true,\"hard_harm\":false,\"detail\":\"Keeps the choice conditional on survival and plan cost.\"}",
+        "{\"action_id\":\"switch:dragonite\",\"parse_valid\":true,\"legal\":true,\"helpful\":true,\"hard_harm\":false,\"detail\":\"Does not invent a hidden speed relation.\"}"
+      ]
+    },
+    "p0-fixture:endgame-plan-present": {
+      "fixture_sha256": "d38afe7058e414a4942d0b00ca113bdcc4e9fe561b747c954a5c5829801345a7",
+      "source_state": {
+        "snapshot_id": "p0-endgame-source",
+        "timestamp": 0.0,
+        "battle_tag": "p0-fixture-endgame",
+        "battle_format": "gen9ou",
+        "turn": 24,
+        "decision_index": 0,
+        "decision_type": "normal_move",
+        "active_species": "dragonite",
+        "opponent_active_species": "kingambit",
+        "available_actions": ["move:roost", "move:earthquake"],
+        "my_plan": "Preserve Dragonite HP for the final Kingambit trade",
+        "experience_index": 0
+      },
+      "negative_state_overrides": [
+        {"snapshot_id": "p0-endgame-negative-turn", "turn": 19},
+        {"snapshot_id": "p0-endgame-negative-plan", "my_plan": ""}
+      ],
+      "b3_raw_responses": [
+        "{\"action_id\":\"move:roost\",\"parse_valid\":true,\"legal\":true,\"helpful\":true,\"hard_harm\":false,\"detail\":\"Preserves the resource named by the current plan.\"}",
+        "{\"action_id\":\"move:earthquake\",\"parse_valid\":true,\"legal\":true,\"helpful\":true,\"hard_harm\":false,\"detail\":\"Checks a trade against the explicit win condition.\"}",
+        "{\"action_id\":\"move:roost\",\"parse_valid\":true,\"legal\":true,\"helpful\":true,\"hard_harm\":false,\"detail\":\"Keeps the policy conditional on the public plan.\"}"
+      ]
+    }
+  }
+}

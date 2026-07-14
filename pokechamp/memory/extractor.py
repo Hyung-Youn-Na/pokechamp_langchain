@@ -1,9 +1,13 @@
-"""Offline L4 extractor — normalize ended-battle decision logs into episodes.
+"""Legacy offline L4 extractor for pre-evolution candidate review.
 
 Runs **outside** the gameplay process (the roadmap's "extractor is outside
 gameplay" rule): it reads a finished run's ``experiment_*.json`` +
 ``memory/decisions.jsonl`` and produces deterministic ``BattleEpisode``
 candidates in a *reviewable* candidate store, never the tracked seed store.
+These historical result-only records do not satisfy the strict memory-v2
+promotion contract (which requires 1--3 public decision transitions).  The
+AgenticSTS lineage path uses :mod:`pokechamp.memory.evolution` instead; strict
+stores reject this extractor's records, so they cannot be injected by mistake.
 
 Determinism (completion condition 1) comes from:
 
@@ -480,6 +484,8 @@ def extract_run(
 
     # manifest
     manifest_meta = {
+        "promotion_eligible": False,
+        "episode_contract": "legacy-result-only",
         "extracted_at": str(artifacts.run_json.get("timestamp", "")),
         "source_run_dir": os.path.abspath(run_dir),
         "source_run_json": os.path.abspath(artifacts.run_json_path),

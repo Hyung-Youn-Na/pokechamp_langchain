@@ -55,11 +55,16 @@ from pokechamp.ollama_cloud_gate import (
 def _ollama_client_for_model(model: str) -> ollama.Client:
     """Create an ``ollama.Client`` configured for Cloud or local.
 
-    Mirrors ``OllamaPlayer.__init__``: if ``OLLAMA_API_KEY`` is set the
-    client connects to ``https://ollama.com`` with Bearer auth; otherwise
-    it falls back to ``http://localhost:11434``.
+    Cloud targets require ``OLLAMA_API_KEY`` and connect to
+    ``https://ollama.com`` with Bearer auth. Non-cloud models may use the
+    local daemon when no key is configured.
     """
     ollama_api_key = os.getenv("OLLAMA_API_KEY", "")
+    if is_ollama_cloud_target(model) and not ollama_api_key:
+        raise RuntimeError(
+            f"Ollama Cloud model {model!r} requires OLLAMA_API_KEY; "
+            "refusing silent localhost fallback"
+        )
     client_kwargs = (
         {"timeout": cloud_request_timeout_seconds()}
         if is_ollama_cloud_target(model)
@@ -215,6 +220,7 @@ class OllamaChatModel(BaseChatModel):
 
         # Extract content
         content = ""
+        thinking = ""
         tool_calls: List[Dict[str, Any]] = []
 
         if hasattr(response, "message"):
@@ -223,7 +229,6 @@ class OllamaChatModel(BaseChatModel):
             # EXP-064 / problem-01: capture the thinking trace surfaced by
             # OllamaChatModel when think=True, so reasoning is observable.
             # Empty when think=False — pure observability, no behaviour change.
-            thinking = ""
             if hasattr(response.message, "thinking"):
                 thinking = response.message.thinking or ""
             # Extract tool calls if present
@@ -266,6 +271,14 @@ class OllamaChatModel(BaseChatModel):
         if usage_metadata:
             usage_metadata["total_tokens"] = input_tokens + output_tokens
 
+        response_metadata = {
+            "provider_model": str(getattr(response, "model", self.model)),
+            "endpoint_mode": (
+                "cloud" if is_ollama_cloud_target(self.model) else "local"
+            ),
+        }
+        if thinking:
+            response_metadata["thinking"] = thinking
         ai_message = AIMessage(
             content=content,
             tool_calls=tool_calls,
@@ -273,7 +286,7 @@ class OllamaChatModel(BaseChatModel):
             # EXP-064 / problem-01: surface the thinking trace on the message so
             # LLMLoggingCallback can log it. Empty dict (not None) when thinking
             # is off — langchain_core requires response_metadata to be a dict.
-            response_metadata={"thinking": thinking} if thinking else {},
+            response_metadata=response_metadata,
         )
 
         return ChatResult(generations=[ChatGeneration(message=ai_message)])
@@ -287,6 +300,21 @@ class OllamaChatModel(BaseChatModel):
 def _is_ollama_spec(model_spec: str) -> bool:
     """Return True if the model spec targets the Ollama provider."""
     return model_spec.startswith("ollama:")
+
+
+def normalize_model_spec(backend: str) -> str:
+    """Normalize documented legacy and LangChain backend spellings."""
+
+    value = str(backend or "").strip()
+    if value.startswith(("openai:", "google_genai:", "ollama:", "openrouter:")):
+        return value
+    if "gpt" in value and not value.startswith("openai/"):
+        return f"openai:{value}"
+    if "gemini" in value:
+        return f"google_genai:{value.removeprefix('google/')}"
+    if value.startswith("ollama/"):
+        return f"ollama:{value.removeprefix('ollama/')}"
+    return f"openrouter:{value}"
 
 
 class LangChainBackend:
@@ -356,6 +384,7 @@ class LangChainBackend:
 
         self.completion_tokens = 0
         self.prompt_tokens = 0
+        self.last_response_metadata: Dict[str, Any] = {}
 
     def get_LLM_action(
         self,
@@ -421,6 +450,9 @@ class LangChainBackend:
 
         response = self.chat_model.invoke(messages, **invoke_kwargs)
         output = response.content
+        self.last_response_metadata = dict(
+            getattr(response, "response_metadata", {}) or {}
+        )
 
         # Track token usage when available
         if hasattr(response, "usage_metadata") and response.usage_metadata:
@@ -475,6 +507,9 @@ class LangChainBackend:
             invoke_kwargs["stop"] = stop
 
         response = self.chat_model.invoke(messages, **invoke_kwargs)
+        self.last_response_metadata = dict(
+            getattr(response, "response_metadata", {}) or {}
+        )
         message = response.content
 
         if json_format:

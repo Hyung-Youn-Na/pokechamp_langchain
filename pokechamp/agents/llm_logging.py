@@ -38,6 +38,9 @@ from langchain_core.messages import (
 from langchain_core.outputs import LLMResult
 
 
+_LOG_WRITE_LOCK = threading.Lock()
+
+
 def _messages_to_dict(messages: Sequence[BaseMessage]) -> List[Dict[str, Any]]:
     """Convert LangChain messages to a serialisable list of dicts."""
     result = []
@@ -159,12 +162,17 @@ class LLMLoggingCallback(BaseCallbackHandler):
         # Extract LLM response
         llm_response = ""
         tool_calls_log = []
+        provider_metadata: Dict[str, Any] = {}
 
         if response.generations:
             for gen_list in response.generations:
                 for gen in gen_list:
                     msg = gen.message
                     llm_response += msg.content or ""
+                    metadata = getattr(msg, "response_metadata", {}) or {}
+                    for key in ("provider_model", "endpoint_mode"):
+                        if key in metadata:
+                            provider_metadata[key] = metadata[key]
 
                     # Capture tool calls from the response
                     if isinstance(msg, AIMessage) and msg.tool_calls:
@@ -187,9 +195,7 @@ class LLMLoggingCallback(BaseCallbackHandler):
                     msg = gen.message
                     if hasattr(msg, "usage_metadata") and msg.usage_metadata:
                         token_usage = {
-                            "prompt_tokens": msg.usage_metadata.get(
-                                "input_tokens", 0
-                            ),
+                            "prompt_tokens": msg.usage_metadata.get("input_tokens", 0),
                             "completion_tokens": msg.usage_metadata.get(
                                 "output_tokens", 0
                             ),
@@ -210,6 +216,7 @@ class LLMLoggingCallback(BaseCallbackHandler):
             "tool_calls": tool_calls_log if tool_calls_log else None,
             "token_usage": token_usage if token_usage else None,
             "messages_full": messages_log,  # Complete message history for debugging
+            "provider_metadata": provider_metadata or None,
         }
 
         self._write_log(log_entry)
@@ -223,14 +230,19 @@ class LLMLoggingCallback(BaseCallbackHandler):
     ) -> None:
         """Log LLM errors."""
         run_key = str(run_id) if run_id else ""
-        self._pending_prompts.pop(run_key, None)
+        pending = self._pending_prompts.pop(run_key, None) or {}
 
         log_entry = {
             "timestamp": datetime.datetime.now().isoformat(),
             "battle_tag": self.battle_tag,
             "turn": self.turn,
+            "decision_index": self.decision_index,
             "error": str(error),
             "error_type": type(error).__name__,
+            "prompts_text": pending.get("prompts_text"),
+            "messages_full": pending.get("messages"),
+            "invocation_params": pending.get("invocation_params"),
+            "start_time": pending.get("start_time", ""),
         }
         self._write_log(log_entry)
 
@@ -250,6 +262,7 @@ class LLMLoggingCallback(BaseCallbackHandler):
             "timestamp": datetime.datetime.now().isoformat(),
             "battle_tag": self.battle_tag,
             "turn": self.turn,
+            "decision_index": self.decision_index,
             "tool_call": {
                 "tool": tool_name,
                 "input": input_str if isinstance(input_str, str) else str(input_str),
@@ -270,6 +283,7 @@ class LLMLoggingCallback(BaseCallbackHandler):
             "timestamp": datetime.datetime.now().isoformat(),
             "battle_tag": self.battle_tag,
             "turn": self.turn,
+            "decision_index": self.decision_index,
             "tool_result": output if isinstance(output, str) else str(output),
         }
         self._write_log(log_entry, file_name="langgraph_tool_log.jsonl")
@@ -284,6 +298,18 @@ class LLMLoggingCallback(BaseCallbackHandler):
         """Append a JSON log entry to the log file (thread-safe)."""
         fname = file_name or self.log_file_name
         log_path = os.path.join(self.log_dir, fname)
-        with self._lock:
+        with self._lock, _LOG_WRITE_LOCK:
+            existed = os.path.exists(log_path)
             with open(log_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+            if not existed:
+                directory = os.open(
+                    self.log_dir,
+                    os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
+                )
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)

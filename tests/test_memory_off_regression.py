@@ -9,7 +9,10 @@
 
 from __future__ import annotations
 
+import copy
+import json
 import os
+from types import SimpleNamespace
 
 import pytest
 
@@ -107,3 +110,253 @@ def test_io_and_cot_do_not_reference_memory_context(filename):
     assert (
         "memory_context" not in src
     ), f"{filename} must not read memory_context — it is not memory-aware"
+
+
+# --------------------------------------------------------------------------- #
+# Full LangChainPlayer action-path identity
+# --------------------------------------------------------------------------- #
+class _FakeBackend:
+    def __init__(self):
+        self.prompt_tokens = 0
+        self.completion_tokens = 0
+        self.temperature = 0.3
+
+
+class _FakeMove:
+    def __init__(self, move_id):
+        self.id = move_id
+        self.type = None
+        self.base_power = 100
+        self.accuracy = 100
+        self.category = None
+        self.priority = 0
+
+
+class _FakePokemon:
+    def __init__(self, species, *, fainted=False):
+        self.species = species
+        self.fainted = fainted
+        self.current_hp_fraction = 1.0
+        self.type_1 = None
+        self.type_2 = None
+        self.level = 100
+        self.status = None
+        self.boosts = {}
+        self.item = None
+        self.moves = {}
+        self.ability = None
+        self._terastallized_type = None
+
+
+class _FakeBattle:
+    def __init__(self):
+        self.battle_tag = "battle-off-regression"
+        self.turn = 3
+        self.format = "gen9ou"
+        self.active_pokemon = _FakePokemon("Great Tusk")
+        self.opponent_active_pokemon = _FakePokemon("Kingambit")
+        self.available_moves = [_FakeMove("earthquake"), _FakeMove("closecombat")]
+        self.available_switches = [_FakePokemon("Rotom-Wash")]
+        self.team = {"p1": self.active_pokemon, "p2": self.available_switches[0]}
+        self.opponent_team = {"o1": self.opponent_active_pokemon}
+        self.weather = {}
+        self.terrain = None
+        self.can_dynamax = False
+        self.can_tera = False
+        self.force_switch = False
+        self.teampreview = False
+
+
+class _FakeLocalSim:
+    def __init__(self, *args, **kwargs):
+        self.args = args
+        self.kwargs = kwargs
+
+    @staticmethod
+    def state_translate(battle):
+        return (
+            "SYSTEM-STATE",
+            "PUBLIC-STATE|turn=3|active=Great Tusk|opponent=Kingambit|",
+            "LEGAL-ACTIONS|earthquake|closecombat|switch:Rotom-Wash|",
+        )
+
+
+class _DeterministicGraph:
+    def __init__(self, chosen_action):
+        self.chosen_action = dict(chosen_action)
+        self.trace = []
+        self.states = []
+        self.messages = []
+
+    def invoke(self, state, config=None):
+        from langchain_core.messages import AIMessage
+        from langchain_core.outputs import ChatGeneration, LLMResult
+        from pokechamp.agents.react_agent import _make_build_context
+
+        self.trace.append("graph.invoke")
+        self.states.append(copy.deepcopy(state))
+        messages = _make_build_context(max_tool_calls=5)(state)["messages"]
+        semantic_messages = [
+            {"role": message.type, "content": message.content} for message in messages
+        ]
+        self.messages.append(semantic_messages)
+        response_text = json.dumps(self.chosen_action, sort_keys=True)
+        callbacks = list((config or {}).get("callbacks", ()))
+        for callback in callbacks:
+            self.trace.append("llm.start")
+            callback.on_llm_start(
+                {},
+                [messages[1].content],
+                run_id="deterministic-run",
+                messages=messages,
+            )
+            self.trace.append("llm.end")
+            callback.on_llm_end(
+                LLMResult(
+                    generations=[
+                        [ChatGeneration(message=AIMessage(content=response_text))]
+                    ],
+                    llm_output={
+                        "token_usage": {
+                            "prompt_tokens": 17,
+                            "completion_tokens": 4,
+                            "total_tokens": 21,
+                        }
+                    },
+                ),
+                run_id="deterministic-run",
+            )
+        return {
+            **state,
+            "chosen_action": dict(self.chosen_action),
+            "reasoning": "",
+            "total_prompt_tokens": 17,
+            "total_completion_tokens": 4,
+            "llm_call_count": 1,
+        }
+
+
+def _semantic_prompt_log(path):
+    rows = [json.loads(line) for line in path.read_text().splitlines() if line]
+    for row in rows:
+        row.pop("timestamp", None)
+        row.pop("start_time", None)
+    return json.dumps(rows, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _execution_summary(player, graph, order, log_dir):
+    return {
+        "graph_trace": graph.trace,
+        "graph_states": graph.states,
+        "graph_messages": graph.messages,
+        "selected_action": {
+            "id": order.order.id,
+            "dynamax": order.dynamax,
+            "terastallize": order.terastallize,
+        },
+        "counters": {
+            "llm_calls": player.llm_call_count,
+            "json_parse_failures": player.json_parse_failures,
+            "action_fallbacks": player.action_fallbacks,
+            "graph_invocation_errors": player.graph_invocation_errors,
+            "memory_retrieval_attempts": player.memory_retrieval_attempts,
+            "memory_retrieval_errors": player.memory_retrieval_errors,
+            "memory_telemetry_errors": player.memory_telemetry_errors,
+            "prompt_tokens": player.llm.prompt_tokens,
+            "completion_tokens": player.llm.completion_tokens,
+        },
+        "prompt_log": _semantic_prompt_log(log_dir / "langgraph_llm_log.jsonl"),
+    }
+
+
+@pytest.mark.parametrize(
+    ("chosen_action", "expected_action", "expected_failures"),
+    [
+        ({"move": "earthquake"}, "earthquake", 0),
+        ({"move": "not-a-legal-move"}, "closecombat", 1),
+    ],
+)
+def test_explicit_off_matches_default_full_react_execution(
+    tmp_path, monkeypatch, chosen_action, expected_action, expected_failures
+):
+    """Default omission and explicit off traverse the exact same action path."""
+    import pokechamp.langchain_player as player_module
+    from poke_env.player.battle_order import BattleOrder
+    from pokechamp.langchain_player import LangChainPlayer
+
+    def fake_base_init(self, *args, **kwargs):
+        self.llm = kwargs["llm_backend"]
+        self.llm_call_count = 0
+        self.prompt_algo = kwargs.get("prompt_algo", "react")
+        self._format = kwargs.get("battle_format", "gen9ou")
+        self.log_dir = kwargs.get("log_dir")
+        self.ps_client = SimpleNamespace(
+            account_configuration=SimpleNamespace(username="off-regression")
+        )
+        self.use_strat_prompt = False
+        self.team_str = ""
+        self.strategy_prompt = ""
+        self.move_effect = {}
+        self.pokemon_move_dict = {}
+        self.ability_effect = {}
+        self.pokemon_ability_dict = {}
+        self.item_effect = {}
+        self.pokemon_item_dict = {}
+        self.gen = 9
+        self._dynamax_disable = True
+        self.prompt_translate = None
+        self.enable_dynamic_flags = False
+        self.enable_dynamic_calcs = False
+        self.enable_showdown_oracle = False
+
+    monkeypatch.setattr(player_module.LLMPlayer, "__init__", fake_base_init)
+    monkeypatch.setattr(player_module, "LocalSim", _FakeLocalSim)
+    monkeypatch.setattr(player_module, "refresh_team_roles", lambda *args: None)
+    monkeypatch.setattr(player_module, "update_opp_revealed", lambda *args: None)
+    monkeypatch.setattr(
+        player_module, "detect_plan_disruption", lambda *args: (False, "")
+    )
+    monkeypatch.setattr(player_module, "set_battle_context", lambda *args: None)
+
+    def run(label, *, explicit_off):
+        log_dir = tmp_path / label
+        backend = _FakeBackend()
+        kwargs = {
+            "llm_backend": backend,
+            "prompt_algo": "react",
+            "battle_format": "gen9ou",
+            "log_dir": str(log_dir),
+        }
+        if explicit_off:
+            # This is exactly how ``memory_mode=off`` reaches the player:
+            # the runner creates no service and passes ``memory_service=None``.
+            kwargs["memory_service"] = None
+        player = LangChainPlayer(**kwargs)
+        graph = _DeterministicGraph(chosen_action)
+        player._get_graph = lambda algorithm: graph
+        player.choose_max_damage_move = lambda battle: BattleOrder(
+            battle.available_moves[1]
+        )
+        battle = _FakeBattle()
+        order = player._run_langgraph_agent(battle, "react")
+        assert player._memory_service is None
+        assert player.last_battle_memory_telemetry == {}
+        assert not (log_dir / "memory" / "decisions.jsonl").exists()
+        return _execution_summary(player, graph, order, log_dir)
+
+    baseline = run("default", explicit_off=False)
+    explicit_off = run("explicit-off", explicit_off=True)
+
+    assert explicit_off == baseline
+    assert baseline["graph_trace"] == ["graph.invoke", "llm.start", "llm.end"]
+    assert len(baseline["graph_states"]) == 1
+    assert baseline["graph_states"][0]["memory_context"] == ""
+    assert baseline["graph_states"][0]["memory_telemetry"] == {}
+    assert baseline["graph_messages"][0][1]["content"] == (
+        baseline["graph_states"][0]["state_prompt"]
+        + baseline["graph_states"][0]["state_action_prompt"]
+        + baseline["graph_states"][0]["constraint_prompt"]
+    )
+    assert baseline["selected_action"]["id"] == expected_action
+    assert baseline["counters"]["json_parse_failures"] == expected_failures
+    assert baseline["counters"]["action_fallbacks"] == expected_failures

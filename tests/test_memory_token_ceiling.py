@@ -7,6 +7,8 @@ capped at 3, L5 skills capped at 3.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from .memory_helpers import (
     make_episode,
     make_guide,
@@ -17,9 +19,14 @@ from .memory_helpers import (
 
 from pokechamp.memory import (
     DECISION_TOKEN_BUDGETS,
+    EpisodeStore,
+    GuideStore,
     MEMORY_TOTAL_TOKEN_CEILING,
+    SkillStore,
     estimate_tokens,
     open_read_only_memory_service,
+    query_for_decision,
+    render_memory_context,
 )
 
 CEILING = MEMORY_TOTAL_TOKEN_CEILING
@@ -59,9 +66,11 @@ def test_l4_and_l5_caps_enforced(tmp_path):
     ctx = service.retrieve(make_snapshot(turn=20))
     assert len(ctx.working_context.skill_ids) <= 3
     assert len(ctx.working_context.episode_ids) <= 3
-    # With 6 candidates each and short hints, the caps bind at exactly 3.
+    # L5 has three slots. L4 shares three slots across one guide + episodes.
     assert len(ctx.working_context.skill_ids) == 3
-    assert len(ctx.working_context.episode_ids) == 3
+    assert ctx.working_context.guide_id is not None
+    assert len(ctx.working_context.episode_ids) == 2
+    assert len(ctx.working_context.episode_ids) + 1 == 3
 
 
 # --------------------------------------------------------------------------- #
@@ -91,6 +100,19 @@ def test_rendered_context_within_hard_ceiling(tmp_path):
     assert ctx.estimated_tokens == estimate_tokens(ctx.rendered_context)
 
 
+def test_hard_ceiling_binds_when_requested_budget_is_larger(tmp_path):
+    _oversize_store(tmp_path)
+    root = Path(tmp_path)
+    working = query_for_decision(
+        make_snapshot(turn=20),
+        EpisodeStore(str(root / "episodes.jsonl"), read_only=True),
+        GuideStore(str(root / "guides.json"), read_only=True),
+        SkillStore(str(root / "skills.json"), read_only=True),
+        token_budget=CEILING * 2,
+    )
+    assert estimate_tokens(render_memory_context(working)) <= CEILING
+
+
 def test_normal_move_decision_budget_binds(tmp_path):
     service = _oversize_store(tmp_path)
     ctx = service.retrieve(make_snapshot(decision_type="normal_move", turn=20))
@@ -104,6 +126,10 @@ def test_other_decision_budget_is_tighter(tmp_path):
     budget = DECISION_TOKEN_BUDGETS["other"]
     assert ctx.estimated_tokens <= budget
     assert budget < DECISION_TOKEN_BUDGETS["normal_move"]
+
+
+def test_team_preview_is_not_an_evolved_memory_surface():
+    assert "lead" not in DECISION_TOKEN_BUDGETS
 
 
 def test_empty_store_yields_zero_tokens(tmp_path):

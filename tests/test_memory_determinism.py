@@ -26,6 +26,7 @@ def _service(store_dir):
         model="t",
         prompt_algo="react",
         source="seed",
+        strict_schema=False,  # migration-only read of the tracked v1 fixture
     )
     return service
 

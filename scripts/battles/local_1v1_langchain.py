@@ -30,6 +30,8 @@ import sys
 import argparse
 import time
 import json
+import tempfile
+import hashlib
 from datetime import datetime, timezone
 
 # Add the project root to Python path
@@ -62,7 +64,8 @@ LANGCHAIN_PROMPT_ALGOS = ["react", "io_langchain", "cot_langchain"]
 all_prompt_algos = prompt_algos + LANGCHAIN_PROMPT_ALGOS
 
 parser = argparse.ArgumentParser(
-    description="PokéChamp battle with LangChain/LangGraph agent support"
+    description="PokéChamp battle with LangChain/LangGraph agent support",
+    allow_abbrev=False,
 )
 
 # Player arguments
@@ -196,25 +199,137 @@ parser.add_argument(
     help="Path to fixed-team manifest JSON (required when --team_mode fixed)",
 )
 
-# Bounded-memory (L4/L5) context injection (Phase A, read-only).
-# off = no memory (byte-identical to baseline); read_only = inject retrieved
-# skills/guides/episodes into the ReAct prompt. --memory_store points at a
-# seed/run memory dir (defaults to <log_dir>/memory, which is empty -> no-op).
+# Bounded-memory (L4/L5) context injection.  Gameplay never writes the
+# episode/guide/skill store: ``shadow`` records retrieval telemetry without
+# changing the prompt, while ``read_only`` injects the selected frozen layers.
 parser.add_argument(
     "--memory_mode",
-    choices=["off", "read_only"],
+    choices=["off", "shadow", "read_only"],
     default="off",
-    help="off (default) | read_only (inject L4/L5 bounded-memory context)",
+    help=(
+        "off (default, byte-identical) | shadow (telemetry only) | "
+        "read_only (inject bounded-memory context)"
+    ),
 )
 parser.add_argument(
     "--memory_store",
     type=str,
     default=None,
-    help="Read-only memory store dir (episodes.jsonl/guides.json/skills.json)",
+    help=(
+        "Read-only store dir, or immutable snapshot-repository root when "
+        "--memory_snapshot is supplied"
+    ),
+)
+parser.add_argument(
+    "--memory_layers",
+    choices=["none", "l4", "l5", "both"],
+    default="both",
+    help="Frozen memory layers eligible for retrieval (default: both)",
+)
+parser.add_argument(
+    "--memory_snapshot",
+    type=str,
+    default=None,
+    help="Expected immutable snapshot hash under --memory_store (fail-closed)",
+)
+parser.add_argument(
+    "--memory_experience_index",
+    type=int,
+    default=0,
+    help="Stable lineage experience index used for deterministic recency",
+)
+
+# N=1 evolution-runner controls.  They are harmless in normal interactive
+# runs and let the external orchestrator commit a terminal result before any
+# post-battle authoring starts.
+parser.add_argument(
+    "--team_offset",
+    type=int,
+    default=0,
+    help="Zero-based fixed-manifest row for the first battle",
+)
+parser.add_argument(
+    "--assignment_id",
+    type=str,
+    default="",
+    help="Immutable evolution assignment identifier recorded in result logs",
+)
+parser.add_argument(
+    "--result_path",
+    type=str,
+    default=None,
+    help="Atomically committed N=1 terminal result path for the orchestrator",
+)
+parser.add_argument(
+    "--lifecycle_path",
+    type=str,
+    default=None,
+    help=(
+        "Durable N=1 lifecycle JSONL. A battle_started record prevents an "
+        "unsafe retry after Showdown has created the battle."
+    ),
+)
+parser.add_argument(
+    "--block_result_path",
+    type=str,
+    default=None,
+    help=(
+        "Atomically committed aggregate result for one continuous N>1 "
+        "reliability process"
+    ),
+)
+parser.add_argument(
+    "--block_lifecycle_path",
+    type=str,
+    default=None,
+    help=(
+        "Durable lifecycle JSONL for an N>1 reliability process. Once its "
+        "first battle starts, the whole block is never transport-retried."
+    ),
 )
 
 args = parser.parse_args()
 
+if args.team_offset < 0:
+    parser.error("--team_offset must be >= 0")
+if args.memory_experience_index < 0:
+    parser.error("--memory_experience_index must be non-negative")
+if args.result_path and args.N != 1:
+    parser.error("--result_path is only valid with --N 1")
+if args.lifecycle_path and args.N != 1:
+    parser.error("--lifecycle_path is only valid with --N 1")
+if bool(args.result_path) != bool(args.lifecycle_path):
+    parser.error("--result_path and --lifecycle_path must be supplied together")
+if bool(args.block_result_path) != bool(args.block_lifecycle_path):
+    parser.error(
+        "--block_result_path and --block_lifecycle_path must be supplied together"
+    )
+if args.block_result_path and args.N <= 1:
+    parser.error("--block_result_path is only valid with --N greater than 1")
+if args.block_result_path and args.result_path:
+    parser.error("single-battle and block result contracts are mutually exclusive")
+if args.result_path and not args.assignment_id.strip():
+    parser.error("--assignment_id is required with --result_path")
+if args.block_result_path and not args.assignment_id.strip():
+    parser.error("--assignment_id is required with --block_result_path")
+if args.result_path and args.team_mode != "fixed":
+    parser.error("--result_path requires --team_mode fixed")
+if args.block_result_path and args.team_mode != "fixed":
+    parser.error("--block_result_path requires --team_mode fixed")
+if args.result_path and not args.memory_snapshot:
+    parser.error("--result_path requires an immutable --memory_snapshot")
+if args.block_result_path and not args.memory_snapshot:
+    parser.error("--block_result_path requires an immutable --memory_snapshot")
+if args.memory_snapshot and not args.memory_store:
+    parser.error("--memory_snapshot requires --memory_store SNAPSHOT_ROOT")
+if args.memory_mode == "off" and args.memory_snapshot:
+    parser.error("--memory_snapshot requires --memory_mode shadow or read_only")
+if args.memory_mode != "off" and not args.memory_store:
+    parser.error("--memory_mode shadow/read_only requires --memory_store")
+if args.memory_mode != "off" and args.player_prompt_algo != "react":
+    parser.error(
+        "bounded memory is currently supported only by --player_prompt_algo react"
+    )
 # Damage backend selection (effective only when --enable_showdown_oracle is on).
 # compare mode runs both backends, logs the diff, and returns the showdown result.
 from pokechamp.oracle_backend import set_default_backend
@@ -229,6 +344,59 @@ if args.seed is not None:
     random.seed(args.seed)
     np.random.seed(args.seed)
     print(f"Using random seed: {args.seed}")
+
+
+def _append_jsonl_fsync(path: str, payload: dict) -> None:
+    """Append one lifecycle record and make it durable before returning."""
+
+    target = os.path.abspath(path)
+    parent = os.path.dirname(target)
+    os.makedirs(parent, exist_ok=True)
+    encoded = (
+        json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n"
+    ).encode("utf-8")
+    descriptor = os.open(target, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
+    try:
+        os.write(descriptor, encoded)
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    directory = os.open(parent, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def _install_battle_started_marker(players, path: str, assignment_id: str) -> None:
+    """Mark the point at which Showdown has actually created the battle.
+
+    The marker is installed on both clients because either side may receive the
+    room-init message first. The shared guard makes the append idempotent in the
+    single asyncio event loop.
+    """
+
+    state = {"written": False}
+    for battle_player in players:
+        original = battle_player._create_battle
+
+        async def create_and_mark(split_message, _original=original):
+            battle = await _original(split_message)
+            if not state["written"]:
+                _append_jsonl_fsync(
+                    path,
+                    {
+                        "schema": "pokechamp-evolution-lifecycle-v1",
+                        "event_type": "battle_started",
+                        "assignment_id": assignment_id,
+                        "battle_tag": str(getattr(battle, "battle_tag", "") or ""),
+                        "recorded_at": datetime.now(timezone.utc).isoformat(),
+                    },
+                )
+                state["written"] = True
+            return battle
+
+        battle_player._create_battle = create_and_mark
 
 
 def save_battle_replay(battle, log_dir: str) -> bool:
@@ -279,6 +447,76 @@ def save_battle_replay(battle, log_dir: str) -> bool:
         return False
 
 
+def _atomic_write_json_fsync(path: str, payload: dict) -> None:
+    """Durably publish JSON with an atomic rename.
+
+    This is intentionally stricter than the best-effort decision telemetry:
+    the evolution orchestrator treats this file as the result-first commit
+    marker and must never observe a partially written terminal envelope.
+    """
+
+    parent = os.path.dirname(os.path.abspath(path)) or "."
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".result-", suffix=".tmp", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2, ensure_ascii=False, sort_keys=True)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+        try:
+            dir_fd = os.open(parent, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            # The file itself is already fsynced and atomically visible.  Some
+            # platforms/filesystems do not permit directory fsync.
+            pass
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _source_contract_hash(*relative_paths: str) -> str:
+    """Hash prompt/runtime source bytes in a stable path-labelled order."""
+
+    digest = hashlib.sha256()
+    for rel in sorted(relative_paths):
+        path = os.path.join(project_root, rel)
+        digest.update(rel.encode("utf-8"))
+        digest.update(b"\0")
+        with open(path, "rb") as fh:
+            digest.update(fh.read())
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def _file_descriptor(path: str) -> dict:
+    """Describe a durable telemetry artifact without loading it all at once."""
+
+    absolute = os.path.abspath(path)
+    if not os.path.isfile(absolute):
+        return {"path": absolute, "exists": False, "sha256": None, "bytes": 0}
+    digest = hashlib.sha256()
+    size = 0
+    with open(absolute, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            size += len(chunk)
+            digest.update(chunk)
+    return {
+        "path": absolute,
+        "exists": True,
+        "sha256": digest.hexdigest(),
+        "bytes": size,
+    }
+
+
 def _get_langchain_player(
     args,
     backend: str,
@@ -297,52 +535,70 @@ def _get_langchain_player(
     max_tool_calls: int = 5,
     memory_mode: str = "off",
     memory_store: str = None,
+    memory_layers: str = "both",
+    memory_snapshot: str = None,
+    memory_experience_index: int = 0,
     preview_backend: str = "",
     enable_plan_reconcile: bool = True,
 ):
     """Create a LangChainPlayer for LangGraph-based algorithms."""
-    from pokechamp.langchain_backend import LangChainBackend
+    from pokechamp.langchain_backend import LangChainBackend, normalize_model_spec
     from pokechamp.langchain_player import LangChainPlayer
 
-    def _to_spec(b: str) -> str:
-        """Map a backend string to a LangChain provider spec."""
-        if "gpt" in b and not b.startswith("openai/"):
-            return f"openai:{b}"
-        if "gemini" in b:
-            return f"google_genai:{b}"
-        if b.startswith("ollama/"):
-            return f"ollama:{b.replace('ollama/', '')}"
-        return f"openrouter:{b}"
-
-    # Bounded-memory (L4/L5) service: None for off, a read-only service for
-    # read_only. Telemetry is written to <log_dir>/memory/decisions.jsonl;
-    # reads come from --memory_store (seed) or the same default dir (empty).
+    # Bounded-memory (L4/L5) service: None only for strict off mode.  Shadow
+    # performs the same typed retrieval/telemetry but returns an empty prompt
+    # block; read_only injects selected layers.  An explicit immutable
+    # snapshot is verified before the first battle and never silently falls
+    # back to off.
     memory_service = None
     memory_snapshot_hash = None
+    memory_store_hash = None
     memory_schema_version = None
-    if memory_mode == "read_only":
+    memory_store_dir = None
+    if memory_mode in ("shadow", "read_only"):
         from _experiment_meta import collect_git_state
         from pokechamp.memory import SCHEMA_VERSION, open_read_only_memory_service
 
         telemetry_dir = os.path.join(args.log_dir, "memory")
         read_store_dir = memory_store or telemetry_dir
+        opened_snapshot_hash = None
+        if memory_snapshot:
+            from pokechamp.memory.evolution.snapshots import SnapshotRepository
+
+            opened_snapshot = SnapshotRepository(memory_store).open(memory_snapshot)
+            opened_snapshot_hash = opened_snapshot.snapshot_hash
+            read_store_dir = str(
+                getattr(opened_snapshot, "store_dir", None)
+                or getattr(opened_snapshot, "path", None)
+                or opened_snapshot
+            )
         git_commit = collect_git_state(REPO).get("git_commit") or ""
         try:
-            memory_service, memory_snapshot_hash = open_read_only_memory_service(
+            memory_service, memory_store_hash = open_read_only_memory_service(
                 read_store_dir,
                 telemetry_dir=telemetry_dir,
                 git_commit=git_commit,
                 experiment_id=f"langchain-{prompt_algo}",
                 model=backend,
                 prompt_algo=prompt_algo,
-                source="seed" if memory_store else "experiment",
+                source=(
+                    "snapshot"
+                    if memory_snapshot
+                    else ("seed" if memory_store else "experiment")
+                ),
+                mode=memory_mode,
+                layers=memory_layers,
+                experience_index=memory_experience_index,
+                strict_schema=True,
             )
+            memory_snapshot_hash = opened_snapshot_hash or memory_store_hash
+            memory_store_dir = read_store_dir
             memory_schema_version = SCHEMA_VERSION
         except Exception as e:
-            print(f"[WARN] memory service init failed ({e}); continuing off-mode.")
-            memory_service = None
-            memory_snapshot_hash = None
-            memory_schema_version = None
+            raise SystemExit(
+                "memory service init failed for an explicit shadow/read_only "
+                f"arm; refusing silent off-mode fallback: {e}"
+            ) from e
 
     server_config = None
     # Port isolation (infra, not an experiment variable): when SHOWDOWN_PORT is
@@ -350,6 +606,11 @@ def _get_langchain_player(
     # 8000 — used to run an experiment on a second server (e.g. alongside
     # another running experiment) without contention.
     _showdown_port = os.environ.get("SHOWDOWN_PORT")
+    try:
+        effective_showdown_port = int(_showdown_port or "8000")
+    except ValueError as exc:
+        raise SystemExit("SHOWDOWN_PORT must be an integer") from exc
+    llm_endpoint_mode = "cloud" if bool(os.environ.get("OLLAMA_API_KEY")) else "local"
     if _showdown_port:
         from poke_env.ps_client.server_configuration import ServerConfiguration
 
@@ -369,7 +630,7 @@ def _get_langchain_player(
     PASSWORD = ""
 
     # Create LangChainBackend (in-turn graph, think=False)
-    model_spec = _to_spec(backend)
+    model_spec = normalize_model_spec(backend)
     lc_backend = LangChainBackend(
         model_spec,
         temperature=args.temperature,
@@ -382,14 +643,14 @@ def _get_langchain_player(
     critic_obj = None
     if critic_backend:
         critic_obj = LangChainBackend(
-            _to_spec(critic_backend),
+            normalize_model_spec(critic_backend),
             temperature=args.temperature,
             max_tokens=1024,
         )
 
     # EXP-060 feedback A1: preview backend spec. Empty → the player builds a
     # think=True clone of the player backend internally (EXP-060 default).
-    preview_spec = _to_spec(preview_backend) if preview_backend else None
+    preview_spec = normalize_model_spec(preview_backend) if preview_backend else None
 
     player = LangChainPlayer(
         battle_format=battle_format,
@@ -409,12 +670,17 @@ def _get_langchain_player(
         enable_llm_lead_selection=enable_llm_lead_selection,
         critic_backend=critic_obj,
         preview_backend=preview_spec,
+        max_tokens=args.max_tokens,
         max_tool_calls=max_tool_calls,
         memory_service=memory_service,
         enable_plan_reconcile=enable_plan_reconcile,
     )
     player._memory_snapshot_hash = memory_snapshot_hash
+    player._memory_store_hash = memory_store_hash
+    player._memory_store_dir = memory_store_dir
     player._memory_schema_version = memory_schema_version
+    player._memory_layers = memory_layers if memory_mode != "off" else "none"
+    player._memory_mode = memory_mode
     return player
 
 
@@ -451,6 +717,9 @@ async def main():
             max_tool_calls=args.max_tool_calls,
             memory_mode=args.memory_mode,
             memory_store=args.memory_store,
+            memory_layers=args.memory_layers,
+            memory_snapshot=args.memory_snapshot,
+            memory_experience_index=args.memory_experience_index,
             preview_backend=args.preview_backend,
             enable_plan_reconcile=(not args.disable_plan_reconcile),
         )
@@ -482,6 +751,12 @@ async def main():
         battle_format=args.battle_format,
     )
 
+    lifecycle_path = args.lifecycle_path or args.block_lifecycle_path
+    if lifecycle_path:
+        _install_battle_started_marker(
+            (player, opponent), lifecycle_path, args.assignment_id
+        )
+
     # Load teams
     player_teamloader = None
     opponent_teamloader = None
@@ -491,6 +766,19 @@ async def main():
         if not args.team_manifest:
             raise SystemExit("--team_mode fixed requires --team_manifest PATH")
         fixed_combo = load_fixed_manifest(args.team_manifest)
+        manifest_format = fixed_combo.manifest_meta.get("battle_format")
+        if manifest_format != args.battle_format:
+            raise SystemExit(
+                "fixed manifest battle_format mismatch: "
+                f"{manifest_format!r} != {args.battle_format!r}"
+            )
+        if fixed_combo.manifest_meta.get("immutable"):
+            manifest_n = int(fixed_combo.manifest_meta.get("n_battles", 0))
+            if args.team_offset + args.N > manifest_n:
+                raise SystemExit(
+                    "immutable v3 manifest range exceeded: "
+                    f"offset={args.team_offset}, N={args.N}, rows={manifest_n}"
+                )
         print(
             f"Fixed-team mode: manifest={args.team_manifest} "
             f"hash={fixed_combo.manifest_hash[:24]}..."
@@ -507,10 +795,10 @@ async def main():
 
     if "random" not in args.battle_format:
         if fixed_combo is not None:
-            player.update_team(fixed_combo.player_at(0))
-            opponent.update_team(fixed_combo.opponent_at(0))
+            player.update_team(fixed_combo.player_at(args.team_offset))
+            opponent.update_team(fixed_combo.opponent_at(args.team_offset))
             if hasattr(player, "set_own_pack"):
-                player.set_own_pack(fixed_combo.player_sets_at(0))
+                player.set_own_pack(fixed_combo.player_sets_at(args.team_offset))
         elif player_teamloader is None or opponent_teamloader is None:
             player.update_team(load_random_team(id=None, vgc=False))
             opponent.update_team(load_random_team(id=None, vgc=False))
@@ -526,6 +814,7 @@ async def main():
 
     pbar = tqdm(total=N)
     for i in range(N):
+        battle_position = args.team_offset + i
         # Snapshot counters before battle
         prompt_tokens_before = (
             getattr(player.llm, "prompt_tokens", 0) if hasattr(player, "llm") else 0
@@ -535,8 +824,12 @@ async def main():
         )
         player_rejections_before = int(getattr(player, "_team_rejection_count", 0))
         opponent_rejections_before = int(getattr(opponent, "_team_rejection_count", 0))
-        expected_player_team = fixed_combo.player_at(i) if fixed_combo else ""
-        expected_opponent_team = fixed_combo.opponent_at(i) if fixed_combo else ""
+        expected_player_team = (
+            fixed_combo.player_at(battle_position) if fixed_combo else ""
+        )
+        expected_opponent_team = (
+            fixed_combo.opponent_at(battle_position) if fixed_combo else ""
+        )
 
         t_start = time.time()
 
@@ -598,6 +891,85 @@ async def main():
             if hasattr(player, "preview_retry_for_battle")
             else {}
         )
+        preview_attempt_usage = preview_retry.get("attempt_usage", []) or []
+        preview_prompt_tokens = sum(
+            int(attempt.get("prompt_tokens", 0))
+            for attempt in preview_attempt_usage
+            if isinstance(attempt, dict)
+            and isinstance(attempt.get("prompt_tokens"), int)
+            and not isinstance(attempt.get("prompt_tokens"), bool)
+        )
+        preview_completion_tokens = sum(
+            int(attempt.get("completion_tokens", 0))
+            for attempt in preview_attempt_usage
+            if isinstance(attempt, dict)
+            and isinstance(attempt.get("completion_tokens"), int)
+            and not isinstance(attempt.get("completion_tokens"), bool)
+        )
+        preview_usage_complete = len(preview_attempt_usage) == preview_retry.get(
+            "attempt_count", 0
+        ) and all(
+            isinstance(attempt, dict)
+            and isinstance(attempt.get("prompt_tokens"), int)
+            and not isinstance(attempt.get("prompt_tokens"), bool)
+            and attempt["prompt_tokens"] >= 0
+            and isinstance(attempt.get("completion_tokens"), int)
+            and not isinstance(attempt.get("completion_tokens"), bool)
+            and attempt["completion_tokens"] >= 0
+            for attempt in preview_attempt_usage
+        )
+
+        # A frozen evaluation arm must read one store for the whole battle.
+        # Recompute after the battle and retain both hashes in the durable
+        # result; a mismatch is a failed block, never a silent replacement.
+        memory_store_hash_start = getattr(player, "_memory_store_hash", None)
+        memory_store_hash_end = memory_store_hash_start
+        memory_store_mutated = False
+        memory_store_verification_error = None
+        memory_service = getattr(player, "_memory_service", None)
+        if memory_service is not None and hasattr(
+            memory_service, "verify_store_unchanged"
+        ):
+            try:
+                unchanged = memory_service.verify_store_unchanged()
+                memory_store_hash_end = getattr(
+                    memory_service, "store_hash_end", memory_store_hash_start
+                )
+                memory_store_mutated = (unchanged is False) or (
+                    bool(memory_store_hash_start)
+                    and memory_store_hash_end != memory_store_hash_start
+                )
+            except Exception as exc:
+                memory_store_mutated = True
+                memory_store_verification_error = str(exc)
+        if args.memory_snapshot:
+            try:
+                from pokechamp.memory.evolution.snapshots import SnapshotRepository
+
+                reopened = SnapshotRepository(args.memory_store).open(
+                    args.memory_snapshot
+                )
+                if reopened.snapshot_hash != getattr(
+                    player, "_memory_snapshot_hash", None
+                ):
+                    raise RuntimeError("snapshot identity changed during battle")
+            except Exception as exc:
+                memory_store_mutated = True
+                memory_store_verification_error = str(exc)
+
+        own_survivors = 0
+        opponent_survivors = 0
+        if latest_battle is not None:
+            own_survivors = sum(
+                not bool(getattr(mon, "fainted", False))
+                for mon in (getattr(latest_battle, "team", None) or {}).values()
+            )
+            opponent_survivors = sum(
+                not bool(getattr(mon, "fainted", False))
+                for mon in (
+                    getattr(latest_battle, "opponent_team", None) or {}
+                ).values()
+            )
 
         # Explicitly save HTML replay as a safety net.  The replay-write step
         # inside ``AbstractBattle._finish_battle`` may be skipped when the
@@ -626,12 +998,33 @@ async def main():
                 "initiator": initiator,
                 "won": won,
                 "turns": turns,
+                "own_survivors": own_survivors,
+                "opponent_survivors": opponent_survivors,
+                "survivor_difference": own_survivors - opponent_survivors,
                 "prompt_tokens": prompt_tokens_after - prompt_tokens_before,
                 "completion_tokens": completion_tokens_after - completion_tokens_before,
+                "in_turn_prompt_tokens": int(
+                    getattr(player, "in_turn_prompt_tokens", 0)
+                ),
+                "in_turn_completion_tokens": int(
+                    getattr(player, "in_turn_completion_tokens", 0)
+                ),
+                "preview_prompt_tokens": preview_prompt_tokens,
+                "preview_completion_tokens": preview_completion_tokens,
+                "preview_usage_complete": preview_usage_complete,
+                "token_accounting_verified": (
+                    preview_usage_complete
+                    and prompt_tokens_after - prompt_tokens_before
+                    == int(getattr(player, "in_turn_prompt_tokens", 0))
+                    + preview_prompt_tokens
+                    and completion_tokens_after - completion_tokens_before
+                    == int(getattr(player, "in_turn_completion_tokens", 0))
+                    + preview_completion_tokens
+                ),
                 "llm_calls": getattr(player, "llm_call_count", 0),
                 "in_turn_graph_calls": getattr(player, "llm_call_count", 0),
                 "json_parse_failures": getattr(player, "json_parse_failures", 0),
-                "action_fallbacks": getattr(player, "json_parse_failures", 0),
+                "action_fallbacks": getattr(player, "action_fallbacks", 0),
                 "graph_invocation_errors": getattr(
                     player, "graph_invocation_errors", 0
                 ),
@@ -646,26 +1039,164 @@ async def main():
                 ),
                 "elapsed_seconds": elapsed,
                 "player_team_idx": (
-                    fixed_combo.player_index(i) if fixed_combo is not None else None
+                    fixed_combo.player_index(battle_position)
+                    if fixed_combo is not None
+                    else None
                 ),
                 "opponent_team_idx": (
-                    fixed_combo.opponent_index(i) if fixed_combo is not None else None
+                    fixed_combo.opponent_index(battle_position)
+                    if fixed_combo is not None
+                    else None
                 ),
                 "memory": getattr(player, "last_battle_memory_telemetry", {}),
+                "memory_snapshot_hash": getattr(player, "_memory_snapshot_hash", None),
+                "memory_store_hash_start": memory_store_hash_start,
+                "memory_store_hash_end": memory_store_hash_end,
+                "memory_store_mutated": memory_store_mutated,
+                "memory_store_verification_error": (memory_store_verification_error),
                 "preview_status": preview_status,
                 "preview_retry": preview_retry,
                 **team_integrity,
             }
         )
 
-        if "random" not in args.battle_format:
+        terminal_telemetry_recorded = None
+        if (
+            memory_service is not None
+            and latest_battle is not None
+            and hasattr(memory_service, "record_terminal")
+        ):
+            terminal_telemetry_recorded = memory_service.record_terminal(
+                latest_battle,
+                {
+                    "outcome": outcome,
+                    "won": outcome == "win",
+                    "tied": outcome == "tie",
+                    "turns": turns,
+                    "terminal_reason": outcome,
+                    "battle_format": args.battle_format,
+                    "surviving_pokemon": own_survivors,
+                    "opponent_surviving_pokemon": opponent_survivors,
+                    "decision_index": getattr(player, "llm_call_count", 0),
+                },
+            )
+            if terminal_telemetry_recorded is False:
+                player.memory_telemetry_errors = (
+                    getattr(player, "memory_telemetry_errors", 0) + 1
+                )
+                battle_metrics[-1][
+                    "memory_telemetry_errors"
+                ] = player.memory_telemetry_errors
+        battle_metrics[-1]["terminal_telemetry_recorded"] = terminal_telemetry_recorded
+
+        # Result-first durability boundary for the external evolution worker.
+        # No authoring/update code is called from this gameplay process.
+        if args.result_path:
+            decisions_path = os.path.join(args.log_dir, "memory", "decisions.jsonl")
+            terminal_path = os.path.join(args.log_dir, "memory", "terminal.jsonl")
+            memory_provenance = getattr(memory_service, "provenance", None)
+            result_provenance = (
+                memory_provenance.to_dict() if memory_provenance is not None else {}
+            )
+            result_provenance.update(
+                {
+                    "model": args.player_backend,
+                    "model_version": args.player_backend,
+                    "temperature": args.temperature,
+                    "prompt_algo": args.player_prompt_algo,
+                    "prompt_hash": _source_contract_hash(
+                        "pokechamp/agents/react_agent.py",
+                        "pokechamp/agents/common.py",
+                        "pokechamp/prompts.py",
+                    ),
+                }
+            )
+            result_envelope = {
+                "schema": "pokechamp-evolution-battle-result-v1",
+                "assignment_id": args.assignment_id,
+                "committed_at": datetime.now(timezone.utc).isoformat(),
+                "config": {
+                    "algorithm": args.player_prompt_algo,
+                    "backend": args.player_backend,
+                    "player_name": args.player_name,
+                    "opponent_name": args.opponent_name,
+                    "temperature": args.temperature,
+                    "max_tokens": args.max_tokens,
+                    "max_tool_calls": args.max_tool_calls,
+                    "enable_llm_lead_selection": args.enable_llm_lead_selection,
+                    "battle_format": args.battle_format,
+                    "showdown_endpoint": (
+                        f"http://127.0.0.1:{effective_showdown_port}"
+                    ),
+                    "llm_endpoint_mode": llm_endpoint_mode,
+                    "seed": args.seed,
+                    "team_manifest": args.team_manifest,
+                    "team_manifest_hash": (
+                        fixed_combo.manifest_hash if fixed_combo is not None else None
+                    ),
+                    "team_offset": battle_position,
+                    "memory_mode": args.memory_mode,
+                    "memory_store": args.memory_store,
+                    "memory_layers": (
+                        "none" if args.memory_mode == "off" else args.memory_layers
+                    ),
+                    "memory_snapshot": args.memory_snapshot,
+                    "memory_snapshot_hash": getattr(
+                        player, "_memory_snapshot_hash", None
+                    ),
+                    "memory_store_hash_start": memory_store_hash_start,
+                    "memory_experience_index": args.memory_experience_index,
+                    "prompt_contract_hash": _source_contract_hash(
+                        "pokechamp/agents/react_agent.py",
+                        "pokechamp/agents/common.py",
+                        "pokechamp/prompts.py",
+                    ),
+                },
+                "provenance": result_provenance,
+                "battle": battle_metrics[-1],
+                "artifacts": {
+                    "log_dir": os.path.abspath(args.log_dir),
+                    "decisions_jsonl": _file_descriptor(decisions_path),
+                    "terminal_jsonl": _file_descriptor(terminal_path),
+                    "langgraph_llm_log": _file_descriptor(
+                        os.path.join(args.log_dir, "langgraph_llm_log.jsonl")
+                    ),
+                    "langgraph_tool_log": _file_descriptor(
+                        os.path.join(args.log_dir, "langgraph_tool_log.jsonl")
+                    ),
+                    "preview_llm_log": _file_descriptor(
+                        os.path.join(args.log_dir, "preview_llm_log.jsonl")
+                    ),
+                },
+            }
+            _atomic_write_json_fsync(args.result_path, result_envelope)
+            _append_jsonl_fsync(
+                args.lifecycle_path,
+                {
+                    "schema": "pokechamp-evolution-lifecycle-v1",
+                    "event_type": "result_committed",
+                    "assignment_id": args.assignment_id,
+                    "battle_tag": battle_tag,
+                    "result_path": os.path.abspath(args.result_path),
+                    "recorded_at": datetime.now(timezone.utc).isoformat(),
+                },
+            )
+
+        if memory_store_mutated:
+            raise RuntimeError(
+                "frozen memory store changed during battle; durable result "
+                f"was retained at {args.result_path or args.log_dir}"
+            )
+
+        if "random" not in args.battle_format and i + 1 < N:
             if fixed_combo is not None:
                 # Fixed team: deterministic next-battle team (no global RNG use).
                 # Battle 0 was staged before the loop; here we stage battle i+1.
-                player.update_team(fixed_combo.player_at(i + 1))
-                opponent.update_team(fixed_combo.opponent_at(i + 1))
+                next_position = battle_position + 1
+                player.update_team(fixed_combo.player_at(next_position))
+                opponent.update_team(fixed_combo.opponent_at(next_position))
                 if hasattr(player, "set_own_pack"):
-                    player.set_own_pack(fixed_combo.player_sets_at(i + 1))
+                    player.set_own_pack(fixed_combo.player_sets_at(next_position))
             elif "vgc" in args.battle_format:
                 player.update_team(load_random_team(id=None, vgc=True))
                 opponent.update_team(load_random_team(id=None, vgc=True))
@@ -700,6 +1231,7 @@ async def main():
         sum(m["llm_calls"] for m in battle_metrics) / n_battles if n_battles > 0 else 0
     )
     total_parse_failures = sum(m["json_parse_failures"] for m in battle_metrics)
+    total_action_fallbacks = sum(m["action_fallbacks"] for m in battle_metrics)
     total_graph_invocation_errors = sum(
         m["graph_invocation_errors"] for m in battle_metrics
     )
@@ -758,7 +1290,7 @@ async def main():
         else 0
     )
 
-    # Memory telemetry aggregates across battles (Phase A bounded memory).
+    # Memory telemetry aggregates across battles (frozen bounded memory).
     # Per-battle "memory" is {} in off mode, so off-mode aggregates are all 0.
     mem_battles = [m["memory"] for m in battle_metrics if m.get("memory")]
     mem_total_decisions = sum(mb.get("memory_decisions_total", 0) for mb in mem_battles)
@@ -833,6 +1365,8 @@ async def main():
             "opponent_backend": args.opponent_backend,
             "opponent_algorithm": args.opponent_prompt_algo,
             "battle_format": args.battle_format,
+            "showdown_endpoint": f"http://127.0.0.1:{effective_showdown_port}",
+            "llm_endpoint_mode": llm_endpoint_mode,
             "n_battles": args.N,
             "seed": args.seed,
             "temperature": args.temperature,
@@ -854,8 +1388,21 @@ async def main():
             "teams": fixed_combo.describe() if fixed_combo is not None else None,
             "memory_mode": args.memory_mode,
             "memory_store": args.memory_store,
+            "memory_layers": (
+                "none" if args.memory_mode == "off" else args.memory_layers
+            ),
+            "memory_snapshot": args.memory_snapshot,
+            "memory_experience_index": args.memory_experience_index,
             "memory_snapshot_hash": getattr(player, "_memory_snapshot_hash", None),
+            "memory_store_hash": getattr(player, "_memory_store_hash", None),
             "memory_schema_version": getattr(player, "_memory_schema_version", None),
+            "team_offset": args.team_offset,
+            "assignment_id": args.assignment_id or None,
+            "prompt_contract_hash": _source_contract_hash(
+                "pokechamp/agents/react_agent.py",
+                "pokechamp/agents/common.py",
+                "pokechamp/prompts.py",
+            ),
             "llm_call_metric": "in_turn_graph_only_excludes_preview",
         },
         "summary": {
@@ -867,9 +1414,28 @@ async def main():
             "avg_turns": round(avg_turns, 1),
             "avg_llm_calls": round(avg_calls, 1),
             "json_parse_failures": total_parse_failures,
+            "action_fallbacks": total_action_fallbacks,
             "graph_invocation_errors": total_graph_invocation_errors,
             "avg_prompt_tokens": round(avg_prompt),
             "avg_completion_tokens": round(avg_completion),
+            "total_prompt_tokens": sum(
+                int(m.get("prompt_tokens", 0) or 0) for m in battle_metrics
+            ),
+            "total_completion_tokens": sum(
+                int(m.get("completion_tokens", 0) or 0) for m in battle_metrics
+            ),
+            "total_in_turn_llm_calls": sum(
+                int(m.get("llm_calls", 0) or 0) for m in battle_metrics
+            ),
+            "total_preview_llm_calls": sum(
+                int((m.get("preview_retry") or {}).get("attempt_count", 0) or 0)
+                for m in battle_metrics
+            ),
+            "total_llm_calls_including_preview": sum(
+                int(m.get("llm_calls", 0) or 0)
+                + int((m.get("preview_retry") or {}).get("attempt_count", 0) or 0)
+                for m in battle_metrics
+            ),
             "avg_time_per_battle_seconds": round(avg_elapsed, 1),
             "total_time_seconds": round(
                 sum(m["elapsed_seconds"] for m in battle_metrics), 1
@@ -883,6 +1449,9 @@ async def main():
             "memory_retrieval_errors": total_memory_retrieval_errors,
             "memory_telemetry_errors": total_memory_telemetry_errors,
             "memory_avg_retrieval_latency_ms": round(mem_avg_latency, 3),
+            "memory_store_mutations": sum(
+                bool(m.get("memory_store_mutated")) for m in battle_metrics
+            ),
             "team_integrity_failures": team_integrity_failures,
             "team_rejections": total_team_rejections,
             "preview_first_response_empty": preview_first_empty,
@@ -903,6 +1472,57 @@ async def main():
         "battles": battle_metrics,
         "meta": build_meta(REPO, patch_file),
     }
+
+    if args.block_result_path:
+        prompt_contract_hash = _source_contract_hash(
+            "pokechamp/agents/react_agent.py",
+            "pokechamp/agents/common.py",
+            "pokechamp/prompts.py",
+        )
+        block_result = {
+            "schema": "pokechamp-reliability-block-result-v1",
+            "assignment_id": args.assignment_id,
+            "committed_at": datetime.now(timezone.utc).isoformat(),
+            "config": dict(experiment_log["config"]),
+            "summary": dict(experiment_log["summary"]),
+            "battles": list(battle_metrics),
+            "provenance": {
+                "model": args.player_backend,
+                "model_version": args.player_backend,
+                "temperature": args.temperature,
+                "prompt_algo": args.player_prompt_algo,
+                "prompt_hash": prompt_contract_hash,
+            },
+            "artifacts": {
+                "log_dir": os.path.abspath(args.log_dir),
+                "decisions_jsonl": _file_descriptor(
+                    os.path.join(args.log_dir, "memory", "decisions.jsonl")
+                ),
+                "terminal_jsonl": _file_descriptor(
+                    os.path.join(args.log_dir, "memory", "terminal.jsonl")
+                ),
+                "langgraph_llm_log": _file_descriptor(
+                    os.path.join(args.log_dir, "langgraph_llm_log.jsonl")
+                ),
+                "langgraph_tool_log": _file_descriptor(
+                    os.path.join(args.log_dir, "langgraph_tool_log.jsonl")
+                ),
+                "preview_llm_log": _file_descriptor(
+                    os.path.join(args.log_dir, "preview_llm_log.jsonl")
+                ),
+            },
+        }
+        _atomic_write_json_fsync(args.block_result_path, block_result)
+        _append_jsonl_fsync(
+            args.block_lifecycle_path,
+            {
+                "schema": "pokechamp-evolution-lifecycle-v1",
+                "event_type": "result_committed",
+                "assignment_id": args.assignment_id,
+                "result_path": os.path.abspath(args.block_result_path),
+                "recorded_at": datetime.now(timezone.utc).isoformat(),
+            },
+        )
 
     log_path = os.path.join(
         log_dir,

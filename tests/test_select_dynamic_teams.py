@@ -5,6 +5,7 @@ metamon 풀(네트워크/캐시)에 의존하지 않고, 순수 로직만 검증
 - score_team 카테고리별 점수(동적 타입/위력/priority/어빌리티/아이템/Tera)
 - select_indices 상위 추출 + disjoint + 동점 tie-break
 """
+
 import os
 import sys
 import types
@@ -68,7 +69,9 @@ def test_score_dynamic_priority():
 
 
 def test_score_dynamic_ability():
-    _, d = sdt.score_team([_mon([], ability="Protosynthesis"), _mon([], ability="Technician")])
+    _, d = sdt.score_team(
+        [_mon([], ability="Protosynthesis"), _mon([], ability="Technician")]
+    )
     assert d["ability"] == 2
 
 
@@ -81,13 +84,24 @@ def test_score_dynamic_item_explicit_and_suffix():
 def test_score_team_formula_weights():
     # 1.5*tera + 2*type + 2*power + 1*pri + 1*abil + 0.5*item
     mons = [
-        _mon(["Tera Blast", "Acrobatics"], ability="Protosynthesis",
-             item="Booster Energy", tera="Fire"),
+        _mon(
+            ["Tera Blast", "Acrobatics"],
+            ability="Protosynthesis",
+            item="Booster Energy",
+            tera="Fire",
+        ),
         _mon(["Grassy Glide"], tera="Water"),
     ]
     # tera=2, type=1(terablast), power=1(acrobatics), pri=1(grassyglide), abil=1, item=1
     score, d = sdt.score_team(mons)
-    assert d == {"tera": 2, "type": 1, "power": 1, "priority": 1, "ability": 1, "item": 1}
+    assert d == {
+        "tera": 2,
+        "type": 1,
+        "power": 1,
+        "priority": 1,
+        "ability": 1,
+        "item": 1,
+    }
     assert score == 1.5 * 2 + 2 * 1 + 2 * 1 + 1 * 1 + 1 * 1 + 0.5 * 1
 
 
@@ -118,7 +132,9 @@ def _write_teams(tmp_path, move_names):
 
 def test_select_indices_picks_dynamic_top(tmp_path):
     # 2점팀(Acrobatics/Tera Blast/Hex) vs 0점팀(Tackle/Growl)
-    files = _write_teams(tmp_path, ["Tackle", "Acrobatics", "Tera Blast", "Growl", "Hex"])
+    files = _write_teams(
+        tmp_path, ["Tackle", "Acrobatics", "Tera Blast", "Growl", "Hex"]
+    )
     player, opponent, ranked = sdt.select_indices(_FakeTeamSet(), files, 2, 2, 4)
     assert len(player) == 2 and len(opponent) == 2
     # 상위 3개(2점) 중 player 2, opponent 1 + 0점 1개. 전부 dynamic 팀 우선.
@@ -132,13 +148,17 @@ def test_select_indices_disjoint(tmp_path):
 
 
 def test_select_indices_tiebreak_idx_ascending(tmp_path):
-    # 전부 같은 move(동점) → numeric idx 오름차순
+    # 전부 같은 move(동점) → player ranking은 numeric idx 오름차순.
+    # opponent는 neutral seeded sample이므로 ranking 순서일 필요는 없다.
     files = _write_teams(tmp_path, ["Acrobatics"] * 5)
     player, opponent, ranked = sdt.select_indices(_FakeTeamSet(), files, 2, 2, 4)
     idxs_in_order = [r[0] for r in ranked]
     assert idxs_in_order == sorted(idxs_in_order)  # idx asc tie-break → 정렬 상태
     assert player == [0, 1]  # 가장 낮은 idx 먼저
-    assert opponent == [2, 3]
+    player2, opponent2, _ = sdt.select_indices(_FakeTeamSet(), files, 2, 2, 4)
+    assert (player, opponent) == (player2, opponent2)  # seeded deterministic
+    assert set(opponent).issubset({2, 3, 4})
+    assert not (set(player) & set(opponent))
 
 
 def test_select_indices_handles_parse_error(tmp_path):

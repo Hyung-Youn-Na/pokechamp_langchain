@@ -27,6 +27,7 @@ import json
 import re
 import time
 import traceback
+import hashlib
 from typing import Optional
 
 from langchain_core.language_models import BaseChatModel
@@ -83,6 +84,7 @@ _PREVIEW_RETRY_FIELDS = (
     "cloud_gate_hold_seconds",
     "cloud_gate_timeout_seconds",
     "cloud_request_timeout_seconds",
+    "attempt_usage",
 )
 
 
@@ -145,6 +147,9 @@ class LangChainPlayer(LLMPlayer):
         self._agent_graphs = {}
         self._chat_model: Optional[BaseChatModel] = None
         self.json_parse_failures = 0
+        self.action_fallbacks = 0
+        self.in_turn_prompt_tokens = 0
+        self.in_turn_completion_tokens = 0
         # Track decision counts per (battle_tag, turn) to assign
         # unique decision_index values when choose_move() is called
         # multiple times in the same turn.
@@ -371,6 +376,7 @@ class LangChainPlayer(LLMPlayer):
             "cloud_gate_hold_seconds": 0.0,
             "cloud_gate_timeout_seconds": None,
             "cloud_request_timeout_seconds": None,
+            "attempt_usage": [],
         }
 
     @staticmethod
@@ -458,9 +464,61 @@ class LangChainPlayer(LLMPlayer):
                                 time.sleep(delay)
 
                         retry_info["attempt_count"] += 1
-                        result = preview_backend.get_LLM_action(**call_kwargs)
+                        prompt_before = getattr(preview_backend, "prompt_tokens", None)
+                        completion_before = getattr(
+                            preview_backend, "completion_tokens", None
+                        )
+                        try:
+                            result = preview_backend.get_LLM_action(**call_kwargs)
+                        except Exception as exc:
+                            prompt_after = getattr(
+                                preview_backend, "prompt_tokens", None
+                            )
+                            completion_after = getattr(
+                                preview_backend, "completion_tokens", None
+                            )
+                            retry_info["attempt_usage"].append(
+                                {
+                                    "attempt": attempt_index + 1,
+                                    "prompt_tokens": self._counter_delta(
+                                        prompt_before, prompt_after
+                                    ),
+                                    "completion_tokens": self._counter_delta(
+                                        completion_before, completion_after
+                                    ),
+                                    "response_empty": None,
+                                    "error_type": type(exc).__name__,
+                                }
+                            )
+                            raise
                         response = self._preview_response(result)
                         is_empty = self._is_empty_preview_response(response)
+                        provider_metadata = dict(
+                            getattr(preview_backend, "last_response_metadata", {}) or {}
+                        )
+                        retry_info["attempt_usage"].append(
+                            {
+                                "attempt": attempt_index + 1,
+                                "prompt_tokens": self._counter_delta(
+                                    prompt_before,
+                                    getattr(preview_backend, "prompt_tokens", None),
+                                ),
+                                "completion_tokens": self._counter_delta(
+                                    completion_before,
+                                    getattr(
+                                        preview_backend,
+                                        "completion_tokens",
+                                        None,
+                                    ),
+                                ),
+                                "response_empty": is_empty,
+                                "error_type": None,
+                                "provider_model": provider_metadata.get(
+                                    "provider_model"
+                                ),
+                                "endpoint_mode": provider_metadata.get("endpoint_mode"),
+                            }
+                        )
                         retry_info["final_response_empty"] = is_empty
                         if attempt_index == 0:
                             retry_info["first_response_empty"] = is_empty
@@ -494,6 +552,20 @@ class LangChainPlayer(LLMPlayer):
             # counted twice in experiment token totals.
             if preview_backend is not self.llm:
                 _fold_usage(self.llm, preview_backend)
+
+    @staticmethod
+    def _counter_delta(before, after):
+        """Return an auditable non-negative token-counter delta, or ``None``."""
+
+        if (
+            not isinstance(before, (int, float))
+            or isinstance(before, bool)
+            or not isinstance(after, (int, float))
+            or isinstance(after, bool)
+            or after < before
+        ):
+            return None
+        return int(after - before)
 
     def teampreview(self, battle: AbstractBattle) -> str:
         """Team preview: LLM oneshot -> /team order + BattleMemory win-plan seed.
@@ -679,11 +751,17 @@ class LangChainPlayer(LLMPlayer):
             "preview_backend": getattr(prev, "model_spec", None),
             "preview_model": _model_of(prev),
             "preview_think": bool(getattr(prev, "think", False)),
+            "preview_provider_metadata": dict(
+                getattr(prev, "last_response_metadata", {}) or {}
+            ),
             "turn_backend": getattr(self.llm, "model_spec", None),
             "turn_model": _model_of(self.llm),
             "turn_think": bool(getattr(self.llm, "think", False)),
             "critic_enabled": self._critic_backend is not None,
             "critic_backend": getattr(self._critic_backend, "model_spec", None),
+            "critic_provider_metadata": dict(
+                getattr(self._critic_backend, "last_response_metadata", {}) or {}
+            ),
             "critic": critic_info,
         }
 
@@ -904,8 +982,20 @@ class LangChainPlayer(LLMPlayer):
             entry.update(extra)
         try:
             path = os.path.join(log_dir, "preview_llm_log.jsonl")
+            existed = os.path.exists(path)
             with open(path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+            if not existed:
+                directory = os.open(
+                    log_dir,
+                    os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
+                )
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
         except Exception:
             pass
 
@@ -1029,6 +1119,9 @@ class LangChainPlayer(LLMPlayer):
         if battle.battle_tag != self._last_battle_tag:
             self.llm_call_count = 0
             self.json_parse_failures = 0
+            self.action_fallbacks = 0
+            self.in_turn_prompt_tokens = 0
+            self.in_turn_completion_tokens = 0
             self.graph_invocation_errors = 0
             self.memory_retrieval_attempts = 0
             self.memory_retrieval_errors = 0
@@ -1074,6 +1167,134 @@ class LangChainPlayer(LLMPlayer):
         """Return bounded empty-response retry telemetry for one battle."""
         return dict(self._preview_retry_by_battle.get(battle_tag, {}))
 
+    def _next_decision_index(self, battle: AbstractBattle) -> int:
+        """Advance the stable within-turn decision counter exactly once."""
+
+        battle_tag = battle.battle_tag
+        current_turn = battle.turn
+        last_turn = self._last_decision_turn.get(battle_tag, -1)
+        if current_turn != last_turn:
+            self._decision_counts[battle_tag] = 0
+            self._last_decision_turn[battle_tag] = current_turn
+        else:
+            self._decision_counts[battle_tag] = (
+                self._decision_counts.get(battle_tag, 0) + 1
+            )
+        return self._decision_counts.get(battle_tag, 0)
+
+    @staticmethod
+    def _has_gimmick_choice(battle: AbstractBattle) -> bool:
+        """Return whether a nominally single move still has a legal variant."""
+
+        return bool(
+            getattr(battle, "can_tera", False) or getattr(battle, "can_dynamax", False)
+        )
+
+    def _requires_gimmick_decision(self, battle: AbstractBattle) -> bool:
+        """Keep the legacy fast path in off mode, but expose memory choices."""
+
+        return self._memory_service is not None and self._has_gimmick_choice(battle)
+
+    @staticmethod
+    def _order_is_available_in_snapshot(order, snapshot) -> bool:
+        """Fail closed on an action variant absent from the public legal set.
+
+        ``snapshot is None`` is the memory-off path and deliberately preserves
+        the pre-memory action behavior byte-for-byte.
+        """
+
+        if snapshot is None:
+            return True
+        from pokechamp.memory import action_to_id
+
+        action_id = action_to_id(order)
+        return bool(action_id and action_id in snapshot.available_actions)
+
+    def _record_deterministic_memory_decision(
+        self,
+        battle: AbstractBattle,
+        order: BattleOrder,
+        reason: str,
+    ) -> None:
+        """Record a forced single legal action without invoking/retrieving memory.
+
+        These choices intentionally remain behavior-identical to the legacy
+        fast path.  They still need a public action transition for L4 episode
+        extraction, but retrieved skills must not be credited with exposure
+        when there was no choice for them to influence.
+        """
+
+        if self._memory_service is None:
+            return
+        try:
+            from pokechamp.memory import (
+                BattleMemoryContext,
+                WorkingContext,
+                action_to_id,
+                build_memory_snapshot,
+            )
+
+            decision_index = self._next_decision_index(battle)
+            short_term = self._battle_memory.get(battle.battle_tag)
+            state = {
+                "my_plan": str(getattr(short_term, "my_plan", "") or ""),
+                "opp_win_condition": str(
+                    getattr(short_term, "opp_win_condition", "") or ""
+                ),
+            }
+            snapshot = build_memory_snapshot(
+                battle,
+                state,
+                decision_index,
+                battle_format=self.format,
+                provenance=self._memory_service.provenance,
+                experience_index=getattr(self._memory_service, "experience_index", 0),
+            )
+            mode = getattr(getattr(self._memory_service, "mode", None), "value", "")
+            layers = getattr(
+                getattr(self._memory_service, "layers", None), "value", "none"
+            )
+            context = BattleMemoryContext(
+                working_context=WorkingContext(),
+                rendered_context="",
+                snapshot_id=snapshot.snapshot_id,
+                decision_type=snapshot.decision_type,
+                estimated_tokens=0,
+                retrieved_estimated_tokens=0,
+                retrieval_latency_ms=0.0,
+                failopen=False,
+                mode=mode,
+                layers=layers,
+                injected=False,
+            )
+            action_id = action_to_id(order)
+            prompt_hash = hashlib.sha256(
+                (
+                    "deterministic-single-action-v1\0"
+                    + snapshot.fingerprint()
+                    + "\0"
+                    + str(action_id or "")
+                ).encode("utf-8")
+            ).hexdigest()
+            recorded = self._memory_service.record_decision(
+                snapshot,
+                context,
+                action_chosen=action_id,
+                legal_action_count=len(snapshot.available_actions),
+                executed_action_id=action_id,
+                action_legal=True,
+                fallback_used=False,
+                fallback_reason=reason,
+                prompt_hash=prompt_hash,
+                raw_action=action_id,
+                parse_valid=True,
+            )
+            if recorded is False:
+                self.memory_telemetry_errors += 1
+            self._memory_service.per_battle_telemetry_accumulate(context)
+        except Exception:
+            self.memory_telemetry_errors += 1
+
     def _run_langgraph_agent(self, battle: AbstractBattle, algo: str) -> BattleOrder:
         """Run a LangGraph agent and return a BattleOrder."""
         # Create LocalSim (same as parent choose_move)
@@ -1098,15 +1319,32 @@ class LangChainPlayer(LLMPlayer):
         # Early exit: fainted active pokemon with only 1 switch
         if battle.active_pokemon:
             if battle.active_pokemon.fainted and len(battle.available_switches) == 1:
-                return BattleOrder(battle.available_switches[0])
+                order = BattleOrder(battle.available_switches[0])
+                self._record_deterministic_memory_decision(
+                    battle, order, "forced_single_switch"
+                )
+                return order
             elif (
                 not battle.active_pokemon.fainted
                 and len(battle.available_moves) == 1
                 and len(battle.available_switches) == 0
+                and not self._requires_gimmick_decision(battle)
             ):
-                return self.choose_max_damage_move(battle)
-        elif len(battle.available_moves) <= 1 and len(battle.available_switches) == 0:
-            return self.choose_max_damage_move(battle)
+                order = self.choose_max_damage_move(battle)
+                self._record_deterministic_memory_decision(
+                    battle, order, "single_legal_move"
+                )
+                return order
+        elif (
+            len(battle.available_moves) <= 1
+            and len(battle.available_switches) == 0
+            and not self._requires_gimmick_decision(battle)
+        ):
+            order = self.choose_max_damage_move(battle)
+            self._record_deterministic_memory_decision(
+                battle, order, "single_legal_action"
+            )
+            return order
 
         # Update strategy prompt on turn 1
         if battle.turn <= 1 and self.use_strat_prompt:
@@ -1182,15 +1420,7 @@ class LangChainPlayer(LLMPlayer):
         # the same value. Resets when the turn number changes.
         btag = battle.battle_tag
         current_turn = battle.turn
-        last_turn = self._last_decision_turn.get(btag, -1)
-        if current_turn != last_turn:
-            # New turn — reset decision counter
-            self._decision_counts[btag] = 0
-            self._last_decision_turn[btag] = current_turn
-        else:
-            # Same turn — another decision (e.g. after Volt Switch)
-            self._decision_counts[btag] = self._decision_counts.get(btag, 0) + 1
-        decision_index = self._decision_counts.get(btag, 0)
+        decision_index = self._next_decision_index(battle)
         state["decision_index"] = decision_index
 
         # -- Bounded memory (L4/L5) injection, fail-open --
@@ -1212,6 +1442,9 @@ class LangChainPlayer(LLMPlayer):
                     decision_index,
                     battle_format=self.format,
                     provenance=self._memory_service.provenance,
+                    experience_index=getattr(
+                        self._memory_service, "experience_index", 0
+                    ),
                 )
                 mem_ctx = self._memory_service.retrieve(snapshot)
                 state["memory_context"] = mem_ctx.rendered_context
@@ -1221,6 +1454,60 @@ class LangChainPlayer(LLMPlayer):
                 print(f"Memory retrieval error: {e}. Continuing without memory.")
                 state["memory_context"] = ""
                 state["memory_telemetry"] = {"failopen": True}
+
+        prompt_hash = hashlib.sha256(
+            "\n\0\n".join(
+                str(state.get(key, ""))
+                for key in (
+                    "system_prompt",
+                    "state_prompt",
+                    "state_action_prompt",
+                    "constraint_prompt",
+                    "memory_context",
+                    "my_plan",
+                    "opp_win_condition",
+                )
+            ).encode("utf-8")
+        ).hexdigest()
+
+        def _record_memory_decision(
+            order: BattleOrder,
+            raw_action=None,
+            *,
+            action_legal: bool,
+            fallback_used: bool,
+            fallback_reason: str = "",
+        ) -> None:
+            """Persist the executed action after legality/fallback resolution."""
+
+            if snapshot is None or mem_ctx is None:
+                return
+            try:
+                from pokechamp.memory import action_to_id
+
+                executed_action_id = action_to_id(order)
+                legal_count = len(snapshot.available_actions)
+                recorded = self._memory_service.record_decision(
+                    snapshot,
+                    mem_ctx,
+                    action_chosen=(
+                        json.dumps(raw_action, sort_keys=True)
+                        if raw_action is not None
+                        else None
+                    ),
+                    legal_action_count=legal_count,
+                    executed_action_id=executed_action_id,
+                    action_legal=action_legal,
+                    fallback_used=fallback_used,
+                    fallback_reason=fallback_reason,
+                    prompt_hash=prompt_hash,
+                    raw_action=raw_action,
+                )
+                if recorded is False:
+                    self.memory_telemetry_errors += 1
+                self._memory_service.per_battle_telemetry_accumulate(mem_ctx)
+            except Exception:
+                self.memory_telemetry_errors += 1
 
         # Set up LLM logging callback if log_dir is configured
         callbacks = []
@@ -1243,28 +1530,16 @@ class LangChainPlayer(LLMPlayer):
             traceback.print_exc()
             self.graph_invocation_errors += 1
             self.json_parse_failures += 1
-            return self.choose_max_damage_move(battle)
-
-        # Record memory telemetry for this decision (fail-open; runs on every
-        # successful invoke, whether or not the action later parses). The
-        # chosen action is recorded raw for a future Phase-B offline extractor.
-        if snapshot is not None and mem_ctx is not None:
-            try:
-                chosen = result.get("chosen_action")
-                legal_count = len(battle.available_moves) + len(
-                    battle.available_switches
-                )
-                recorded = self._memory_service.record_decision(
-                    snapshot,
-                    mem_ctx,
-                    action_chosen=str(chosen) if chosen else None,
-                    legal_action_count=legal_count,
-                )
-                if recorded is False:
-                    self.memory_telemetry_errors += 1
-                self._memory_service.per_battle_telemetry_accumulate(mem_ctx)
-            except Exception:
-                self.memory_telemetry_errors += 1
+            self.action_fallbacks += 1
+            fallback_order = self.choose_max_damage_move(battle)
+            _record_memory_decision(
+                fallback_order,
+                None,
+                action_legal=False,
+                fallback_used=True,
+                fallback_reason="graph_invocation_error",
+            )
+            return fallback_order
 
         # Accumulate LLM usage metrics from the graph result
         graph_prompt_tokens = result.get("total_prompt_tokens", 0)
@@ -1273,6 +1548,8 @@ class LangChainPlayer(LLMPlayer):
 
         # Update player-level counters so the experiment script can read them
         self.llm_call_count += graph_llm_calls
+        self.in_turn_prompt_tokens += graph_prompt_tokens
+        self.in_turn_completion_tokens += graph_completion_tokens
         if hasattr(self.llm, "prompt_tokens"):
             self.llm.prompt_tokens += graph_prompt_tokens
         if hasattr(self.llm, "completion_tokens"):
@@ -1314,7 +1591,15 @@ class LangChainPlayer(LLMPlayer):
         action = result.get("chosen_action")
         if action is not None:
             order = action_to_battle_order(action, battle)
-            if order is not None:
+            if order is not None and self._order_is_available_in_snapshot(
+                order, snapshot
+            ):
+                _record_memory_decision(
+                    order,
+                    action,
+                    action_legal=True,
+                    fallback_used=False,
+                )
                 # Log the reasoning
                 reasoning = result.get("reasoning", "")
                 if reasoning:
@@ -1323,5 +1608,14 @@ class LangChainPlayer(LLMPlayer):
 
         # Fallback to max damage
         self.json_parse_failures += 1
+        self.action_fallbacks += 1
         print("LangGraph agent returned no valid action. Using max damage.")
-        return self.choose_max_damage_move(battle)
+        fallback_order = self.choose_max_damage_move(battle)
+        _record_memory_decision(
+            fallback_order,
+            action,
+            action_legal=False,
+            fallback_used=True,
+            fallback_reason="invalid_or_missing_action",
+        )
+        return fallback_order

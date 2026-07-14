@@ -332,7 +332,7 @@ def test_exception_on_retry_records_failed_bounded_attempt():
 
 
 def test_both_retry_attempts_are_included_in_token_accounting_once():
-    player, backend, response, _ = _invoke(
+    player, backend, response, retry_info = _invoke(
         ["", VALID_PREVIEW],
         usages=[(3, 4), (5, 6)],
     )
@@ -342,6 +342,26 @@ def test_both_retry_attempts_are_included_in_token_accounting_once():
     assert player.llm.completion_tokens == 110
     assert backend.prompt_tokens == 0
     assert backend.completion_tokens == 0
+    assert retry_info["attempt_usage"] == [
+        {
+            "attempt": 1,
+            "prompt_tokens": 3,
+            "completion_tokens": 4,
+            "response_empty": True,
+            "error_type": None,
+            "provider_model": None,
+            "endpoint_mode": None,
+        },
+        {
+            "attempt": 2,
+            "prompt_tokens": 5,
+            "completion_tokens": 6,
+            "response_empty": False,
+            "error_type": None,
+            "provider_model": None,
+            "endpoint_mode": None,
+        },
+    ]
 
 
 def test_main_backend_fallback_keeps_retry_tokens_without_self_folding():
@@ -383,6 +403,13 @@ def test_retry_exception_still_folds_both_attempt_token_usage():
     assert player.llm.completion_tokens == 110
     assert backend.prompt_tokens == 0
     assert backend.completion_tokens == 0
+    assert retry_info["attempt_usage"][-1] == {
+        "attempt": 2,
+        "prompt_tokens": 5,
+        "completion_tokens": 6,
+        "response_empty": None,
+        "error_type": "RuntimeError",
+    }
 
 
 def test_three_attempts_are_included_in_token_accounting_once():

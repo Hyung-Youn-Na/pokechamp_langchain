@@ -8,15 +8,80 @@ matchup with different revealed moves or hazards cannot be mis-remembered.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, List, Sequence
+import ast
+from typing import TYPE_CHECKING, Any, List, Optional, Sequence
 
 if TYPE_CHECKING:  # duck-typed at runtime
     from poke_env.environment.abstract_battle import AbstractBattle
 
 
 def normalize_species(name: str) -> str:
-    """Lowercased, space/dash-stripped species id used in categorical keys."""
-    return (name or "").lower().replace(" ", "").replace("-", "")
+    """Canonical alphanumeric species id used in categorical keys."""
+    return "".join(ch for ch in (name or "").lower() if ch.isalnum())
+
+
+def normalize_action_target(name: str) -> str:
+    """Canonical move/species target used inside an action ID."""
+    return "".join(ch for ch in (name or "").lower() if ch.isalnum())
+
+
+def action_to_id(action: Any) -> Optional[str]:
+    """Convert a parsed action to a stable typed ID.
+
+    IDs are ``move:<id>``, ``move:<id>:tera``,
+    ``move:<id>:dynamax`` or ``switch:<species>``.  ``action`` may be the
+    parsed dict itself or the legacy ``str(dict)`` telemetry value.
+    """
+    if action is None:
+        return None
+    obj = action
+    # Duck-type poke_env's BattleOrder without importing it (avoids a memory
+    # <-> battle-engine dependency cycle).
+    if not isinstance(obj, (str, dict)) and hasattr(obj, "order"):
+        order = getattr(obj, "order", None)
+        if order is None:
+            return None
+        move_id = getattr(order, "id", None)
+        if move_id is not None:
+            target = normalize_action_target(str(move_id))
+            suffix = ""
+            if bool(getattr(obj, "terastallize", False)):
+                suffix = ":tera"
+            elif bool(getattr(obj, "dynamax", False)):
+                suffix = ":dynamax"
+            return f"move:{target}{suffix}" if target else None
+        species = getattr(order, "species", None)
+        if species is not None:
+            target = normalize_species(str(species))
+            return f"switch:{target}" if target else None
+        return None
+    if isinstance(obj, str):
+        raw = obj.strip()
+        if raw.startswith(("move:", "switch:")):
+            return raw
+        try:
+            obj = ast.literal_eval(raw)
+        except (ValueError, SyntaxError):
+            # A bare legacy string is assumed to be a move ID.
+            target = normalize_action_target(raw)
+            return f"move:{target}" if target else None
+    if not isinstance(obj, dict):
+        return None
+    if obj.get("switch"):
+        target = normalize_species(str(obj["switch"]))
+        return f"switch:{target}" if target else None
+    move = obj.get("move") or obj.get("terastallize") or obj.get("dynamax")
+    if not move:
+        return None
+    target = normalize_action_target(str(move))
+    if not target:
+        return None
+    suffix = ""
+    if obj.get("tera") or obj.get("terastallize"):
+        suffix = ":tera"
+    elif obj.get("dynamax"):
+        suffix = ":dynamax"
+    return f"move:{target}{suffix}"
 
 
 def classify_decision_type(
@@ -45,11 +110,16 @@ def classify_decision_type(
 
 
 def matchup_key(active_species: str, opp_active_species: str, fmt: str) -> str:
-    """Order-normalized species pair + format: ``a|b@fmt`` (A|B == B|A)."""
-    a = normalize_species(active_species)
-    b = normalize_species(opp_active_species)
-    pair = "|".join(sorted((a, b)))
-    return f"{pair}@{fmt}"
+    """Role-qualified matchup key: ``ours:a|opp:b@fmt``.
+
+    Matchup advice is directional: a policy for our Dragonite into an
+    opposing Kingambit is not valid for our Kingambit into Dragonite.  v1
+    sorted the pair and silently reversed guides; v2 makes the roles part of
+    the key contract.
+    """
+    ours = normalize_species(active_species)
+    opp = normalize_species(opp_active_species)
+    return f"ours:{ours}|opp:{opp}@{fmt}"
 
 
 def opponent_team_key(revealed_opp_species: Sequence[str], fmt: str) -> str:
@@ -85,14 +155,32 @@ def hp_bucket(fraction: float) -> str:
 def _slug(x) -> str:
     if x is None:
         return "none"
-    return str(x).lower().replace(" ", "")
+    name = getattr(x, "name", None)
+    value = str(name) if name is not None else str(x)
+    value = value.lower().replace("_", "").replace(" ", "").replace("-", "")
+    for prefix in ("weather.", "field.", "terrain.", "sidecondition."):
+        if value.startswith(prefix):
+            value = value[len(prefix) :]
+    return value or "none"
 
 
-def field_state_key(weather, terrain, hazards) -> str:
-    """Compact slug: ``weather:rain|terrain:none|haz:stealthrock1``."""
+def _hazard_slug(value) -> str:
+    raw, separator, layers = str(value).partition(":")
+    base = _slug(raw)
+    return f"{base}:{layers}" if separator and layers else base
+
+
+def field_state_key(weather, terrain, hazards=(), opponent_hazards=()) -> str:
+    """Canonical weather/terrain and role-qualified hazards."""
     parts = [f"weather:{_slug(weather)}", f"terrain:{_slug(terrain)}"]
     if hazards:
-        parts.append("haz:" + "|".join(sorted(str(h) for h in hazards)))
+        parts.append("ownhaz:" + "+".join(sorted(_hazard_slug(h) for h in hazards)))
     else:
-        parts.append("haz:none")
+        parts.append("ownhaz:none")
+    if opponent_hazards:
+        parts.append(
+            "opphaz:" + "+".join(sorted(_hazard_slug(h) for h in opponent_hazards))
+        )
+    else:
+        parts.append("opphaz:none")
     return "|".join(parts)

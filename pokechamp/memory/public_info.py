@@ -87,10 +87,13 @@ _MASK_COMPONENTS: tuple[str, ...] = (
     "team",
     "opp_revealed",
     "weather",
-    "fields",
-    "side_conditions",
+    "terrain",
+    "own_hazards",
+    "opponent_hazards",
     "turn",
     "legal_actions",
+    "tera_state",
+    "plan_state",
 )
 
 
@@ -105,10 +108,13 @@ class PublicInfoMask(NamedTuple):
     team: bool = True
     opp_revealed: bool = True
     weather: bool = True
-    fields: bool = True
-    side_conditions: bool = True
+    terrain: bool = True
+    own_hazards: bool = True
+    opponent_hazards: bool = True
     turn: bool = True
     legal_actions: bool = True
+    tera_state: bool = True
+    plan_state: bool = True
 
     def to_string(self) -> str:
         return ",".join(name for name, on in zip(_MASK_COMPONENTS, self) if on)

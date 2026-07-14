@@ -1,9 +1,11 @@
 """Bounded-memory (L4/L5) context layer for the LangChain Pokémon agent.
 
-Phase A, read-only. Reimplements AgenticSTS's bounded typed-memory design
-principles (``u_d = π(L1..L5)``) in stdlib Python 3.10 — no AgenticSTS code
-is ported. The single integration point is ``BattleMemoryService`` (or
-``NullBattleMemoryService`` for off mode), called by ``LangChainPlayer``.
+Reimplements AgenticSTS's bounded typed-memory design principles
+(``u_d = π(L1..L5)``) in stdlib Python 3.10 — no AgenticSTS code is
+ported. Gameplay only reads an immutable L4/L5 snapshot and appends public
+telemetry through ``BattleMemoryService`` (or uses no service in off mode).
+The separate :mod:`pokechamp.memory.evolution` package is the only component
+that may publish post-battle child snapshots.
 
 Public API:
     MemoryMode, BattleMemoryService, NullBattleMemoryService,
@@ -24,32 +26,42 @@ from __future__ import annotations
 from .composer import format_working_context, render_memory_context
 from .config import (
     DECISION_TOKEN_BUDGETS,
+    EPISODE_MIN_RELEVANCE,
     GUIDE_CONFIDENCE_THRESHOLD,
     L4_MAX_ITEMS,
     L5_MAX_ITEMS,
     MEMORY_TOTAL_TOKEN_CEILING,
+    MEMORY_FORMAT,
+    MemoryLayers,
     SCHEMA_VERSION,
 )
 from .keys import (
+    action_to_id,
     classify_decision_type,
     field_state_key,
     hp_bucket,
     matchup_key,
     multi_species_key,
+    normalize_action_target,
     normalize_species,
     opponent_team_key,
     turn_bucket,
 )
 from .models import (
     BattleEpisode,
+    BattleEpisodeV2,
     BattleMemoryContext,
     BattleMemorySnapshot,
     BattleResult,
     DecisionTelemetry,
+    DecisionSegment,
+    LegalAction,
     MatchupGuide,
     Provenance,
     Skill,
+    SkillGateResult,
     SkillTrigger,
+    SkillV2,
     WorkingContext,
 )
 from .public_info import (
@@ -82,6 +94,9 @@ from .stores import (
     EpisodeStore,
     GuideStore,
     ReadOnlyError,
+    StoreHashMismatchError,
+    StoreMutationError,
+    StoreSchemaError,
     SkillStore,
     TelemetryStore,
     compute_store_hash,
@@ -117,14 +132,22 @@ __all__ = [
     "L4_MAX_ITEMS",
     "L5_MAX_ITEMS",
     "GUIDE_CONFIDENCE_THRESHOLD",
+    "EPISODE_MIN_RELEVANCE",
     "SCHEMA_VERSION",
+    "MEMORY_FORMAT",
+    "MemoryLayers",
     # models
     "Provenance",
     "BattleMemorySnapshot",
+    "LegalAction",
     "BattleMemoryContext",
     "BattleEpisode",
+    "BattleEpisodeV2",
+    "DecisionSegment",
     "MatchupGuide",
     "Skill",
+    "SkillV2",
+    "SkillGateResult",
     "SkillTrigger",
     "WorkingContext",
     "DecisionTelemetry",
@@ -140,6 +163,8 @@ __all__ = [
     # keys
     "classify_decision_type",
     "matchup_key",
+    "action_to_id",
+    "normalize_action_target",
     "opponent_team_key",
     "multi_species_key",
     "normalize_species",
@@ -152,6 +177,9 @@ __all__ = [
     "SkillStore",
     "TelemetryStore",
     "ReadOnlyError",
+    "StoreSchemaError",
+    "StoreHashMismatchError",
+    "StoreMutationError",
     "compute_store_hash",
     # retriever
     "estimate_tokens",

@@ -19,6 +19,7 @@ import orjson
 from pokechamp.memory import (
     BattleEpisode,
     BattleMemorySnapshot,
+    DecisionSegment,
     MatchupGuide,
     Provenance,
     Skill,
@@ -80,8 +81,14 @@ def make_snapshot(
     weather: str = "none",
     terrain: str = "none",
     hazards: Tuple[str, ...] = (),
+    opponent_hazards: Tuple[str, ...] = (),
     active_hp_fraction: float = 1.0,
     available_actions: Tuple[str, ...] = ("earthquake", "extremespeed"),
+    can_tera: bool = False,
+    tera_used: bool = False,
+    my_plan: str = "",
+    opponent_win_condition: str = "",
+    experience_index: int = 0,
     provenance: Optional[Provenance] = None,
 ) -> BattleMemorySnapshot:
     mk = matchup_key(active_species, opp_species, battle_format)
@@ -90,6 +97,7 @@ def make_snapshot(
         weather if weather != "none" else None,
         terrain if terrain != "none" else None,
         hazards,
+        opponent_hazards,
     )
     return BattleMemorySnapshot(
         snapshot_id=snapshot_id,
@@ -114,6 +122,13 @@ def make_snapshot(
         hazards=hazards,
         active_hp_fraction=round(active_hp_fraction, 3),
         available_actions=available_actions,
+        own_hazards=hazards,
+        opponent_hazards=opponent_hazards,
+        can_tera=can_tera,
+        tera_used=tera_used,
+        my_plan=my_plan,
+        opponent_win_condition=opponent_win_condition,
+        experience_index=experience_index,
         public_info_mask=MASK,
         provenance=provenance or make_provenance(),
     )
@@ -150,12 +165,15 @@ def make_skill(
 
 
 def make_guide(
-    matchup_key_str: str = "dragonite|kingambit@gen9ou",
+    matchup_key_str: Optional[str] = None,
     confidence: float = 0.7,
     mechanic_summary: str = "Summary.",
     guide_id: str = "guide-1",
     battle_format: str = "gen9ou",
 ) -> MatchupGuide:
+    matchup_key_str = matchup_key_str or matchup_key(
+        "dragonite", "kingambit", battle_format
+    )
     return MatchupGuide(
         guide_id=guide_id,
         matchup_key=matchup_key_str,
@@ -171,14 +189,60 @@ def make_guide(
 
 def make_episode(
     episode_id: str = "ep-1",
-    matchup_key_str: str = "dragonite|kingambit@gen9ou",
+    matchup_key_str: Optional[str] = None,
     opponent_team_key_str: str = "team:kingambit@gen9ou",
     won: bool = True,
     turns: int = 20,
     battle_format: str = "gen9ou",
     timestamp: float = 1754294400.0,
     terminal_reason: str = "win",
+    experience_index: int = 0,
+    decision_segments: Optional[Sequence[DecisionSegment]] = None,
 ) -> BattleEpisode:
+    matchup_key_str = matchup_key_str or matchup_key(
+        "dragonite", "kingambit", battle_format
+    )
+    if decision_segments is None:
+        matchup_head = matchup_key_str.split("@", 1)[0]
+        matchup_parts = dict(
+            part.split(":", 1) for part in matchup_head.split("|") if ":" in part
+        )
+        active_species = matchup_parts.get("ours", "dragonite")
+        opp_species = matchup_parts.get("opp", "kingambit")
+        source = make_snapshot(
+            snapshot_id=f"{episode_id}-source",
+            battle_tag="battle-1",
+            battle_format=battle_format,
+            active_species=active_species,
+            opp_species=opp_species,
+            experience_index=experience_index,
+        )
+        following = make_snapshot(
+            snapshot_id=f"{episode_id}-next",
+            battle_tag="battle-1",
+            battle_format=battle_format,
+            turn=source.turn + 1,
+            active_species=active_species,
+            opp_species=opp_species,
+            experience_index=experience_index,
+        )
+        actual = source.available_actions[0]
+        decision_segments = (
+            DecisionSegment(
+                segment_id=f"{episode_id}-segment-1",
+                turn=source.turn,
+                decision_index=0,
+                matchup_key=source.matchup_key,
+                public_snapshot=source.to_dict(),
+                legal_action_ids=source.available_actions,
+                proposed_action_id=actual,
+                actual_action_id=actual,
+                next_public_snapshot=following.to_dict(),
+                next_snapshot_fingerprint=following.fingerprint(),
+                battle_outcome="win" if won else "loss",
+                importance=1.0,
+            ),
+        )
     return BattleEpisode(
         episode_id=episode_id,
         battle_tag="battle-1",
@@ -195,6 +259,8 @@ def make_episode(
             "final_active": "dragonite",
             "opp_revealed_species": ["kingambit"],
         },
+        decision_segments=tuple(decision_segments),
+        experience_index=experience_index,
         timestamp=timestamp,
         provenance=make_provenance(),
     )

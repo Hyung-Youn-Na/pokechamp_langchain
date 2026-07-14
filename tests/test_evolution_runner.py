@@ -1,0 +1,481 @@
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from tests.memory_helpers import make_snapshot
+
+from pokechamp.memory.evolution.models import Assignment, RunnerPaths
+from pokechamp.memory.evolution.runner import (
+    RunnerContractError,
+    SubprocessBattleRunner,
+    SubprocessRunnerConfig,
+)
+from pokechamp.memory.evolution.snapshots import SnapshotRepository
+
+
+PLAYER_FP = "a" * 64
+OPPONENT_FP = "b" * 64
+MANIFEST_HASH = "c" * 64
+
+
+def _descriptor(path: Path) -> dict:
+    raw = path.read_bytes()
+    return {
+        "path": str(path.resolve()),
+        "exists": True,
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "bytes": len(raw),
+    }
+
+
+def _absent_descriptor(path: Path) -> dict:
+    return {
+        "path": str(path.resolve()),
+        "exists": False,
+        "sha256": None,
+        "bytes": 0,
+    }
+
+
+def _write_jsonl(path: Path, rows) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "".join(json.dumps(row, sort_keys=True) + "\n" for row in rows),
+        encoding="utf-8",
+    )
+
+
+def _fixture(tmp_path):
+    snapshot_root = tmp_path / "snapshots"
+    repository = SnapshotRepository(snapshot_root)
+    parent = repository.publish(
+        parent_hash=None,
+        experience_index=0,
+        lineage_id="P0",
+        assignment_id="P0",
+        episodes=(),
+        guides={},
+        skills=(),
+        audit={},
+        require_one_episode=False,
+        relationship="root",
+    )
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text("{}\n", encoding="utf-8")
+    assignment = Assignment(
+        assignment_id="L1-1",
+        lineage_id="L1",
+        experience_index=1,
+        pairing_id="pair-1",
+        team_offset=0,
+        seed=42,
+        parent_hash=parent.snapshot_hash,
+        player_team_fingerprint=PLAYER_FP,
+        opponent_team_fingerprint=OPPONENT_FP,
+        manifest_path=str(manifest),
+        manifest_hash=MANIFEST_HASH,
+    )
+    assignment_dir = tmp_path / "evolution/L1/0001"
+    paths = RunnerPaths(
+        assignment_dir=assignment_dir,
+        result_path=assignment_dir / "battle-result.json",
+        lifecycle_path=assignment_dir / "battle-lifecycle.jsonl",
+        log_dir=assignment_dir / "battle",
+    )
+    runner = SubprocessBattleRunner(
+        SubprocessRunnerConfig(
+            snapshot_root=snapshot_root,
+            team_manifest=manifest,
+            base_args=(
+                "--player_backend",
+                "ollama/glm-5.1:cloud",
+                "--player_name",
+                "pokechamp",
+                "--player_prompt_algo",
+                "react",
+                "--opponent_name",
+                "abyssal",
+                "--temperature",
+                "0.3",
+                "--max_tokens",
+                "8192",
+                "--max_tool_calls",
+                "5",
+                "--battle_format",
+                "gen9ou",
+            ),
+        )
+    )
+    return parent, assignment, paths, runner
+
+
+def _envelope(tmp_path, parent, assignment, paths, *, rows=None, terminal_rows=None):
+    source = make_snapshot(
+        snapshot_id="source",
+        battle_tag="battle-1",
+        battle_format="gen9ou",
+        available_actions=("earthquake",),
+        experience_index=1,
+    )
+    terminal = make_snapshot(
+        snapshot_id="terminal",
+        battle_tag="battle-1",
+        battle_format="gen9ou",
+        turn=6,
+        available_actions=(),
+        experience_index=1,
+    )
+    default_rows = [
+        {
+            "battle_tag": "battle-1",
+            "battle_format": "gen9ou",
+            "turn": 5,
+            "decision_index": 0,
+            "experience_index": 1,
+            "memory_mode": "read_only",
+            "snapshot": source.to_dict(),
+            "actual_action_id": "move:earthquake",
+            "proposed_action_id": "move:earthquake",
+            "legal": True,
+            "fallback_used": False,
+            "fallback_reason": "",
+            "prompt_hash": "a" * 64,
+            "raw_action": {"move": "earthquake"},
+            "retrieved_skill_ids": ["probation-1"],
+            "retrieved_episode_ids": ["episode-1"],
+        }
+    ]
+    default_terminal = [
+        {
+            "event_type": "terminal",
+            "battle_tag": "battle-1",
+            "battle_format": "gen9ou",
+            "experience_index": 1,
+            "snapshot": terminal.to_dict(),
+            "result": {"outcome": "win"},
+        }
+    ]
+    decisions_path = paths.log_dir / "memory/decisions.jsonl"
+    terminal_path = paths.log_dir / "memory/terminal.jsonl"
+    llm_path = paths.log_dir / "langgraph_llm_log.jsonl"
+    tool_path = paths.log_dir / "langgraph_tool_log.jsonl"
+    preview_path = paths.log_dir / "preview_llm_log.jsonl"
+    _write_jsonl(decisions_path, default_rows if rows is None else rows)
+    _write_jsonl(
+        terminal_path, default_terminal if terminal_rows is None else terminal_rows
+    )
+    _write_jsonl(
+        llm_path,
+        [
+            {
+                "battle_tag": "battle-1",
+                "turn": 5,
+                "decision_index": 0,
+                "llm_call_in_turn": 1,
+                "system_prompt": "Choose one legal action.",
+                "user_prompt": "Public battle state.",
+                "llm_response": '{"move":"earthquake"}',
+                "tool_calls": None,
+                "provider_metadata": {
+                    "provider_model": "glm-5.1:cloud",
+                    "endpoint_mode": "cloud",
+                },
+            }
+        ],
+    )
+    envelope = {
+        "schema": "pokechamp-evolution-battle-result-v1",
+        "assignment_id": assignment.assignment_id,
+        "config": {
+            "algorithm": "react",
+            "backend": "ollama/glm-5.1:cloud",
+            "player_name": "pokechamp",
+            "opponent_name": "abyssal",
+            "temperature": 0.3,
+            "max_tokens": 8192,
+            "max_tool_calls": 5,
+            "enable_llm_lead_selection": False,
+            "battle_format": "gen9ou",
+            "seed": 42,
+            "team_manifest_hash": f"sha256:{MANIFEST_HASH}",
+            "team_offset": 0,
+            "memory_snapshot": parent.snapshot_hash,
+            "memory_snapshot_hash": parent.snapshot_hash,
+            "memory_store_hash_start": "store-hash",
+            "memory_experience_index": 1,
+            "memory_mode": "read_only",
+            "memory_layers": "both",
+            "prompt_contract_hash": "p" * 64,
+        },
+        "provenance": {
+            "model": "ollama/glm-5.1:cloud",
+            "prompt_algo": "react",
+            "model_version": "glm-5.1",
+            "temperature": 0.3,
+            "prompt_hash": "p" * 64,
+        },
+        "battle": {
+            "battle_tag": "battle-1",
+            "outcome": "win",
+            "turns": 6,
+            "finished": True,
+            "memory_store_mutated": False,
+            "memory_snapshot_hash": parent.snapshot_hash,
+            "memory_store_hash_start": "store-hash",
+            "memory_store_hash_end": "store-hash",
+            "team_integrity_verified": True,
+            "terminal_telemetry_recorded": True,
+            "expected_player_team_fingerprint": PLAYER_FP,
+            "actual_player_team_fingerprint": PLAYER_FP,
+            "expected_opponent_team_fingerprint": OPPONENT_FP,
+            "actual_opponent_team_fingerprint": OPPONENT_FP,
+            "memory": {
+                "memory_decisions_total": len(default_rows if rows is None else rows)
+            },
+            "llm_calls": 1,
+        },
+        "artifacts": {
+            "log_dir": str(paths.log_dir.resolve()),
+            "decisions_jsonl": _descriptor(decisions_path),
+            "terminal_jsonl": _descriptor(terminal_path),
+            "langgraph_llm_log": _descriptor(llm_path),
+            "langgraph_tool_log": _absent_descriptor(tool_path),
+            "preview_llm_log": _absent_descriptor(preview_path),
+        },
+    }
+    paths.result_path.parent.mkdir(parents=True, exist_ok=True)
+    paths.result_path.write_text(json.dumps(envelope), encoding="utf-8")
+    return envelope, default_rows, default_terminal
+
+
+def test_nested_result_hydrates_rich_transitions_and_command_contract(tmp_path):
+    parent, assignment, paths, runner = _fixture(tmp_path)
+    _envelope(tmp_path, parent, assignment, paths)
+
+    artifact = runner.read_result(paths.result_path, assignment)
+    assert artifact.outcome == "win"
+    assert artifact.decision_segments[0]["actual_action_id"] == "move:earthquake"
+    assert artifact.decision_segments[0]["next_public_snapshot"]["snapshot_id"] == (
+        "terminal"
+    )
+    assert artifact.skill_exposures == (
+        {
+            "skill_id": "probation-1",
+            "segment_id": "battle-1:5:0",
+            "source": "retrieval_telemetry",
+        },
+    )
+
+    command = runner.build_command(assignment, paths)
+    assert command[command.index("--N") + 1] == "1"
+    assert command[command.index("--team_offset") + 1] == "0"
+    assert command[command.index("--memory_store") + 1] == str(
+        runner.config.snapshot_root
+    )
+    assert command[command.index("--memory_snapshot") + 1] == parent.snapshot_hash
+    assert command[command.index("--memory_experience_index") + 1] == "1"
+
+
+@pytest.mark.parametrize(
+    ("mutation", "match"),
+    [
+        ("missing_llm", "was not durably recorded"),
+        ("provider", "provider telemetry mismatch"),
+        ("raw_action", "raw action telemetry is missing"),
+        ("action_response", "absent from LLM response"),
+    ],
+)
+def test_hydrator_rejects_incomplete_original_prompt_action_telemetry(
+    tmp_path, mutation, match
+):
+    parent, assignment, paths, runner = _fixture(tmp_path)
+    envelope, rows, _terminals = _envelope(tmp_path, parent, assignment, paths)
+    llm_path = paths.log_dir / "langgraph_llm_log.jsonl"
+    if mutation == "missing_llm":
+        llm_path.unlink()
+        envelope["artifacts"]["langgraph_llm_log"] = _absent_descriptor(llm_path)
+    elif mutation == "raw_action":
+        rows[0].pop("raw_action")
+        decisions_path = paths.log_dir / "memory/decisions.jsonl"
+        _write_jsonl(decisions_path, rows)
+        envelope["artifacts"]["decisions_jsonl"] = _descriptor(decisions_path)
+    else:
+        llm_rows = [json.loads(llm_path.read_text(encoding="utf-8"))]
+        if mutation == "provider":
+            llm_rows[0]["provider_metadata"]["endpoint_mode"] = "local"
+        else:
+            llm_rows[0]["llm_response"] = '{"move":"protect"}'
+        _write_jsonl(llm_path, llm_rows)
+        envelope["artifacts"]["langgraph_llm_log"] = _descriptor(llm_path)
+    paths.result_path.write_text(json.dumps(envelope), encoding="utf-8")
+
+    with pytest.raises(RunnerContractError, match=match):
+        runner.read_result(paths.result_path, assignment)
+
+
+def test_hydrator_requires_complete_cloud_preview_before_postrun(tmp_path):
+    parent, assignment, paths, runner = _fixture(tmp_path)
+    envelope, _rows, _terminals = _envelope(tmp_path, parent, assignment, paths)
+    preview_path = paths.log_dir / "preview_llm_log.jsonl"
+    attempt_usage = [
+        {
+            "attempt": 1,
+            "prompt_tokens": 10,
+            "completion_tokens": 5,
+            "response_empty": False,
+            "error_type": None,
+            "provider_model": "glm-5.1:cloud",
+            "endpoint_mode": "cloud",
+        }
+    ]
+    preview_row = {
+        "battle_tag": "battle-1",
+        "status": "llm_ok",
+        "order": "123456",
+        "response": '{"team_order":"123456"}',
+        "user_prompt": "Choose a lead from the public team preview.",
+        "attempt_count": 1,
+        "attempt_usage": attempt_usage,
+    }
+    _write_jsonl(preview_path, [preview_row])
+    envelope["config"]["enable_llm_lead_selection"] = True
+    envelope["battle"].update(
+        {
+            "preview_status": "llm_ok",
+            "preview_retry": {
+                "attempt_count": 1,
+                "attempt_usage": attempt_usage,
+            },
+            "preview_usage_complete": True,
+            "token_accounting_verified": True,
+        }
+    )
+    envelope["artifacts"]["preview_llm_log"] = _descriptor(preview_path)
+    paths.result_path.write_text(json.dumps(envelope), encoding="utf-8")
+    preview_runner = SubprocessBattleRunner(
+        replace(
+            runner.config,
+            base_args=runner.config.base_args + ("--enable_llm_lead_selection",),
+        )
+    )
+
+    assert preview_runner.read_result(paths.result_path, assignment).battle_tag == (
+        "battle-1"
+    )
+
+    preview_row["attempt_usage"][0]["endpoint_mode"] = "local"
+    _write_jsonl(preview_path, [preview_row])
+    envelope["battle"]["preview_retry"]["attempt_usage"] = preview_row["attempt_usage"]
+    envelope["artifacts"]["preview_llm_log"] = _descriptor(preview_path)
+    paths.result_path.write_text(json.dumps(envelope), encoding="utf-8")
+    with pytest.raises(RunnerContractError, match="preview provider telemetry"):
+        preview_runner.read_result(paths.result_path, assignment)
+
+
+@pytest.mark.parametrize(
+    "mutation,match",
+    [
+        ("other_tag", "another battle"),
+        ("duplicate", "duplicate decision"),
+        ("count", "cardinality"),
+        ("terminal_format", "terminal battle format"),
+        ("string_ids", "array of nonempty strings"),
+        ("string_count", "must be an integer"),
+    ],
+)
+def test_hydrator_rejects_tag_duplicate_count_and_terminal_format(
+    tmp_path, mutation, match
+):
+    parent, assignment, paths, runner = _fixture(tmp_path)
+    envelope, rows, terminals = _envelope(tmp_path, parent, assignment, paths)
+    if mutation == "other_tag":
+        rows.append({**rows[0], "battle_tag": "battle-other", "decision_index": 1})
+    elif mutation == "duplicate":
+        rows.append(dict(rows[0]))
+    elif mutation == "count":
+        envelope["battle"]["memory"]["memory_decisions_total"] = 2
+    elif mutation == "terminal_format":
+        terminals[0] = {
+            **terminals[0],
+            "battle_format": "",
+            "snapshot": {**terminals[0]["snapshot"], "battle_format": ""},
+        }
+    elif mutation == "string_ids":
+        rows[0]["retrieved_skill_ids"] = "probation-1"
+    else:
+        envelope["battle"]["memory"]["memory_decisions_total"] = "1"
+    decisions_path = paths.log_dir / "memory/decisions.jsonl"
+    terminal_path = paths.log_dir / "memory/terminal.jsonl"
+    _write_jsonl(decisions_path, rows)
+    _write_jsonl(terminal_path, terminals)
+    envelope["artifacts"]["decisions_jsonl"] = _descriptor(decisions_path)
+    envelope["artifacts"]["terminal_jsonl"] = _descriptor(terminal_path)
+    if mutation not in {"count", "string_count"}:
+        envelope["battle"]["memory"]["memory_decisions_total"] = len(rows)
+    paths.result_path.write_text(json.dumps(envelope), encoding="utf-8")
+
+    with pytest.raises(RunnerContractError, match=match):
+        runner.read_result(paths.result_path, assignment)
+
+
+def test_hydrator_rejects_descriptor_tamper_path_escape_and_config_resume(
+    tmp_path,
+):
+    parent, assignment, paths, runner = _fixture(tmp_path)
+    envelope, _rows, _terminals = _envelope(tmp_path, parent, assignment, paths)
+
+    envelope["artifacts"]["decisions_jsonl"]["sha256"] = "0" * 64
+    paths.result_path.write_text(json.dumps(envelope), encoding="utf-8")
+    with pytest.raises(RunnerContractError, match="digest mismatch"):
+        runner.read_result(paths.result_path, assignment)
+
+    outside = tmp_path / "outside.jsonl"
+    outside.write_text("{}\n", encoding="utf-8")
+    envelope["artifacts"]["decisions_jsonl"] = _descriptor(outside)
+    paths.result_path.write_text(json.dumps(envelope), encoding="utf-8")
+    with pytest.raises(RunnerContractError, match="escapes"):
+        runner.read_result(paths.result_path, assignment)
+
+    envelope, _rows, _terminals = _envelope(tmp_path, parent, assignment, paths)
+    envelope["config"]["backend"] = "gemini-2.5-flash"
+    envelope["provenance"]["model"] = "gemini-2.5-flash"
+    paths.result_path.write_text(json.dumps(envelope), encoding="utf-8")
+    with pytest.raises(RunnerContractError, match="gameplay configuration"):
+        runner.read_result(paths.result_path, assignment)
+
+
+def test_lifecycle_assignment_mismatch_is_fatal(tmp_path):
+    _parent, assignment, paths, runner = _fixture(tmp_path)
+    _write_jsonl(
+        paths.lifecycle_path,
+        [{"event_type": "battle_started", "assignment_id": "wrong"}],
+    )
+    with pytest.raises(RunnerContractError, match="lifecycle assignment"):
+        runner.battle_started(paths.lifecycle_path, assignment)
+
+
+def test_subprocess_runner_rejects_non_envelope_result(tmp_path):
+    _parent, assignment, paths, runner = _fixture(tmp_path)
+    paths.result_path.parent.mkdir(parents=True, exist_ok=True)
+    paths.result_path.write_text(
+        json.dumps(
+            {
+                "assignment_id": assignment.assignment_id,
+                "battle_tag": "battle-1",
+                "battle_format": "gen9ou",
+                "outcome": "win",
+                "turns": 1,
+                "decision_count": 1,
+                "decision_segments": [{}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(RunnerContractError, match="evolution envelope"):
+        runner.read_result(paths.result_path, assignment)

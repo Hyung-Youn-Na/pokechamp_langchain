@@ -2,8 +2,9 @@
 
 Reimplemented in stdlib ``@dataclass(frozen=True)`` + orjson (not ported from
 AgenticSTS's ``models_v2.py`` — Python 3.10-safe, no pydantic runtime
-validation coupling). Every record carries a ``Provenance`` so an offline
-Phase-B extractor can tell seed vs live vs synthetic data apart.
+validation coupling). Every record carries a ``Provenance`` so the external
+post-battle evolution worker can distinguish seed, evolved, and synthetic
+data.
 
 All container fields are immutable (``tuple``/``frozenset``); ``to_dict``
 serializes them to sorted lists and ``from_dict`` restores them, so a
@@ -83,6 +84,9 @@ class Provenance:
     source_battle_tag: str = ""
     source: str = "seed"  # "seed" | "live" | "synthetic" | "imported"
     public_info_mask: str = ""
+    model_version: str = ""
+    temperature: Optional[float] = None
+    prompt_hash: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return _ser(self)
@@ -99,7 +103,59 @@ class Provenance:
             source_battle_tag=str(d.get("source_battle_tag", "")),
             source=str(d.get("source", "seed")),
             public_info_mask=str(d.get("public_info_mask", "")),
+            model_version=str(d.get("model_version", "")),
+            temperature=(
+                float(d["temperature"]) if d.get("temperature") is not None else None
+            ),
+            prompt_hash=str(d.get("prompt_hash", "")),
         )
+
+
+# --------------------------------------------------------------------------- #
+# LegalAction — stable, typed action identity
+# --------------------------------------------------------------------------- #
+@dataclass(frozen=True, slots=True)
+class LegalAction:
+    """A legal action with a stable ID independent of object ``repr`` output."""
+
+    action_id: str
+    action_type: str  # "move" | "switch"
+    target_id: str
+    use_tera: bool = False
+    use_dynamax: bool = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        return _ser(self)
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "LegalAction":
+        return cls(
+            action_id=str(d.get("action_id", "")),
+            action_type=str(d.get("action_type", d.get("kind", ""))),
+            target_id=str(d.get("target_id", d.get("target", ""))),
+            use_tera=bool(d.get("use_tera", False)),
+            use_dynamax=bool(d.get("use_dynamax", False)),
+        )
+
+    @classmethod
+    def from_action_id(cls, action_id: str) -> "LegalAction":
+        """Best-effort parser for v1 bare IDs and v2 typed IDs."""
+        raw = str(action_id or "")
+        parts = raw.split(":")
+        if len(parts) >= 2 and parts[0] in ("move", "switch"):
+            kind = parts[0]
+            target = parts[1]
+            return cls(
+                raw,
+                kind,
+                target,
+                use_tera=("tera" in parts[2:]),
+                use_dynamax=("dynamax" in parts[2:]),
+            )
+        # A v1 bare action can only safely be treated as a move ID.  It remains
+        # readable for migration, but strict v2 stores are expected to carry
+        # typed IDs.
+        return cls(f"move:{raw}", "move", raw, False)
 
 
 # --------------------------------------------------------------------------- #
@@ -136,8 +192,74 @@ class BattleMemorySnapshot:
     hazards: Tuple[str, ...] = ()
     active_hp_fraction: float = 1.0
     available_actions: Tuple[str, ...] = ()
+    legal_actions: Tuple[LegalAction, ...] = ()
+    own_hazards: Tuple[str, ...] = ()
+    opponent_hazards: Tuple[str, ...] = ()
+    can_tera: bool = False
+    tera_used: bool = False
+    my_plan: str = ""
+    opponent_win_condition: str = ""
+    experience_index: int = 0
     public_info_mask: str = ""
     provenance: Provenance = field(default_factory=Provenance)
+
+    def __post_init__(self) -> None:
+        # Canonicalize legacy aliases at construction time so a round-trip is
+        # lossless and fingerprints never depend on caller ordering.
+        own_hazards = tuple(sorted(self.own_hazards or self.hazards))
+        object.__setattr__(self, "own_hazards", own_hazards)
+        object.__setattr__(self, "hazards", own_hazards)  # deprecated alias
+        object.__setattr__(
+            self, "opponent_hazards", tuple(sorted(self.opponent_hazards))
+        )
+
+        from .keys import (
+            field_state_key,
+            hp_bucket,
+            matchup_key,
+            opponent_team_key,
+            turn_bucket,
+        )
+
+        expected_keys = {
+            "matchup_key": matchup_key(
+                self.active_species,
+                self.opponent_active_species,
+                self.battle_format,
+            ),
+            "opponent_team_key": opponent_team_key(
+                self.revealed_opponent_species, self.battle_format
+            ),
+            "field_state_key": field_state_key(
+                self.weather,
+                self.terrain,
+                own_hazards,
+                self.opponent_hazards,
+            ),
+            "turn_bucket": turn_bucket(self.turn),
+            "hp_bucket": hp_bucket(self.active_hp_fraction),
+        }
+        for name, expected in expected_keys.items():
+            supplied = getattr(self, name)
+            if supplied not in (None, "") and supplied != expected:
+                raise ValueError(
+                    f"snapshot {name} is inconsistent: " f"{supplied!r} != {expected!r}"
+                )
+            object.__setattr__(self, name, expected)
+        if self.experience_index < 0:
+            raise ValueError("snapshot experience_index must be non-negative")
+
+        actions = tuple(self.legal_actions)
+        if not actions and self.available_actions:
+            actions = tuple(
+                LegalAction.from_action_id(action_id)
+                for action_id in self.available_actions
+            )
+        actions = tuple(sorted(actions, key=lambda a: a.action_id))
+        object.__setattr__(self, "legal_actions", actions)
+        object.__setattr__(
+            self, "available_actions", tuple(a.action_id for a in actions)
+        )
 
     def to_dict(self) -> Dict[str, Any]:
         return _ser(self)
@@ -151,29 +273,84 @@ class BattleMemorySnapshot:
         provenance = (
             Provenance.from_dict(prov) if isinstance(prov, dict) else Provenance()
         )
+        raw_legal = d.get("legal_actions") or ()
+        legal_actions = tuple(
+            (
+                LegalAction.from_dict(a)
+                if isinstance(a, dict)
+                else LegalAction.from_action_id(str(a))
+            )
+            for a in raw_legal
+        )
+        own_hazards = d.get("own_hazards", d.get("hazards", ()))
+        opponent_hazards = _as_tuple(d.get("opponent_hazards"))
+        revealed_species = _as_tuple(d.get("revealed_opponent_species"))
+        battle_format = str(d.get("battle_format", ""))
+        active_species = str(d.get("active_species", ""))
+        opponent_active_species = str(d.get("opponent_active_species", ""))
+        weather = str(d.get("weather", "none"))
+        terrain = str(d.get("terrain", "none"))
+        turn = int(d.get("turn", 0))
+        active_hp_fraction = float(d.get("active_hp_fraction", 1.0))
+        from .keys import (
+            field_state_key,
+            hp_bucket,
+            matchup_key,
+            opponent_team_key,
+            turn_bucket,
+        )
+
+        derived = {
+            "matchup_key": matchup_key(
+                active_species, opponent_active_species, battle_format
+            ),
+            "opponent_team_key": opponent_team_key(revealed_species, battle_format),
+            "field_state_key": field_state_key(
+                weather,
+                terrain,
+                tuple(sorted(own_hazards)),
+                tuple(sorted(opponent_hazards)),
+            ),
+            "turn_bucket": turn_bucket(turn),
+            "hp_bucket": hp_bucket(active_hp_fraction),
+        }
+        for name, expected in derived.items():
+            supplied = d.get(name)
+            if supplied not in (None, "") and str(supplied) != expected:
+                raise ValueError(
+                    f"snapshot {name} is inconsistent: {supplied!r} != {expected!r}"
+                )
         return cls(
             snapshot_id=str(d["snapshot_id"]),
             timestamp=float(d.get("timestamp", 0.0)),
             battle_tag=str(d.get("battle_tag", "")),
-            battle_format=str(d.get("battle_format", "")),
-            turn=int(d.get("turn", 0)),
+            battle_format=battle_format,
+            turn=turn,
             decision_index=int(d.get("decision_index", 0)),
             decision_type=str(d.get("decision_type", "normal_move")),
-            matchup_key=str(d.get("matchup_key", "")),
-            opponent_team_key=str(d.get("opponent_team_key", "")),
-            field_state_key=str(d.get("field_state_key", "")),
-            turn_bucket=str(d.get("turn_bucket", "early")),
-            hp_bucket=str(d.get("hp_bucket", "healthy")),
-            active_species=str(d.get("active_species", "")),
-            opponent_active_species=str(d.get("opponent_active_species", "")),
-            revealed_opponent_species=_as_tuple(d.get("revealed_opponent_species")),
+            matchup_key=derived["matchup_key"],
+            opponent_team_key=derived["opponent_team_key"],
+            field_state_key=derived["field_state_key"],
+            turn_bucket=derived["turn_bucket"],
+            hp_bucket=derived["hp_bucket"],
+            active_species=active_species,
+            opponent_active_species=opponent_active_species,
+            revealed_opponent_species=revealed_species,
             revealed_opponent_moves=_as_tuple(d.get("revealed_opponent_moves")),
             revealed_opponent_abilities=_as_tuple(d.get("revealed_opponent_abilities")),
-            weather=str(d.get("weather", "none")),
-            terrain=str(d.get("terrain", "none")),
-            hazards=_as_tuple(d.get("hazards")),
-            active_hp_fraction=float(d.get("active_hp_fraction", 1.0)),
+            weather=weather,
+            terrain=terrain,
+            hazards=_as_tuple(own_hazards),
+            active_hp_fraction=active_hp_fraction,
             available_actions=_as_tuple(d.get("available_actions")),
+            legal_actions=legal_actions,
+            own_hazards=_as_tuple(own_hazards),
+            opponent_hazards=opponent_hazards,
+            can_tera=bool(d.get("can_tera", False)),
+            tera_used=bool(d.get("tera_used", False)),
+            my_plan=str(d.get("my_plan", "")),
+            opponent_win_condition=str(d.get("opponent_win_condition", "")),
+            experience_index=int(d.get("experience_index", 0)),
             public_info_mask=str(d.get("public_info_mask", "")),
             provenance=provenance,
         )
@@ -181,23 +358,84 @@ class BattleMemorySnapshot:
     def fingerprint(self) -> str:
         """Stable sha256 over canonical JSON, excluding volatile fields.
 
-        Excludes ``snapshot_id``/``timestamp`` (per-build) and ``provenance``
-        (origin stamp) so two builds of the same observable state share a
-        fingerprint; a changed ``available_actions``/``revealed_opponent_*``
-        changes it.
+        Excludes ``snapshot_id``/``battle_tag``/``timestamp``/
+        ``experience_index`` (identity/build/retrieval metadata) and
+        ``provenance`` (origin stamp) so two builds of the same observable
+        source state share a fingerprint; a changed legal action or revealed
+        opponent fact changes it.
         """
         payload = self.to_dict()
-        for k in ("snapshot_id", "timestamp", "provenance"):
+        for k in (
+            "snapshot_id",
+            "battle_tag",
+            "timestamp",
+            "experience_index",
+            "provenance",
+        ):
             payload.pop(k, None)
         return hashlib.sha256(_canonical_json(payload)).hexdigest()
 
 
 # --------------------------------------------------------------------------- #
-# BattleEpisode — L4 terminal record
+# DecisionSegment / BattleEpisode — rich L4 record
 # --------------------------------------------------------------------------- #
 @dataclass(frozen=True, slots=True)
+class DecisionSegment:
+    """One important public decision transition retained by an L4 episode."""
+
+    segment_id: str
+    turn: int
+    decision_index: int
+    matchup_key: str
+    public_snapshot: Dict[str, Any] = field(default_factory=dict)
+    legal_action_ids: Tuple[str, ...] = ()
+    proposed_action_id: Optional[str] = None
+    actual_action_id: Optional[str] = None
+    next_public_snapshot: Dict[str, Any] = field(default_factory=dict)
+    next_snapshot_fingerprint: str = ""
+    battle_outcome: str = "unknown"
+    mistake: str = ""
+    correction: str = ""
+    mistake_public_evidence: Dict[str, Any] = field(default_factory=dict)
+    importance: float = 0.0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return _ser(self)
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "DecisionSegment":
+        return cls(
+            segment_id=str(d.get("segment_id", "")),
+            turn=int(d.get("turn", 0)),
+            decision_index=int(d.get("decision_index", 0)),
+            matchup_key=str(d.get("matchup_key", "")),
+            public_snapshot=dict(d.get("public_snapshot", {})),
+            legal_action_ids=tuple(
+                sorted(str(x) for x in (d.get("legal_action_ids") or ()))
+            ),
+            proposed_action_id=(
+                str(d["proposed_action_id"])
+                if d.get("proposed_action_id") is not None
+                else None
+            ),
+            actual_action_id=(
+                str(d["actual_action_id"])
+                if d.get("actual_action_id") is not None
+                else None
+            ),
+            next_public_snapshot=dict(d.get("next_public_snapshot", {})),
+            next_snapshot_fingerprint=str(d.get("next_snapshot_fingerprint", "")),
+            battle_outcome=str(d.get("battle_outcome", "unknown")),
+            mistake=str(d.get("mistake", "")),
+            correction=str(d.get("correction", "")),
+            mistake_public_evidence=dict(d.get("mistake_public_evidence", {})),
+            importance=float(d.get("importance", 0.0)),
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class BattleEpisode:
-    """L4 episodic outcome record (one finished battle)."""
+    """L4 battle outcome with at most three important decision segments."""
 
     episode_id: str
     battle_tag: str
@@ -211,8 +449,14 @@ class BattleEpisode:
     retrieved_skill_ids: Tuple[str, ...] = ()
     retrieved_episode_ids: Tuple[str, ...] = ()
     public_snapshot_summary: Dict[str, Any] = field(default_factory=dict)
+    decision_segments: Tuple[DecisionSegment, ...] = ()
+    experience_index: int = 0
     timestamp: float = 0.0
     provenance: Provenance = field(default_factory=Provenance)
+
+    def __post_init__(self) -> None:
+        if len(self.decision_segments) > 3:
+            raise ValueError("BattleEpisode supports at most 3 decision segments")
 
     def to_dict(self) -> Dict[str, Any]:
         return _ser(self)
@@ -222,6 +466,10 @@ class BattleEpisode:
         prov = d.get("provenance")
         provenance = (
             Provenance.from_dict(prov) if isinstance(prov, dict) else Provenance()
+        )
+        raw_segments = d.get("decision_segments") or ()
+        segments = tuple(
+            DecisionSegment.from_dict(s) for s in raw_segments if isinstance(s, dict)
         )
         return cls(
             episode_id=str(d["episode_id"]),
@@ -236,6 +484,8 @@ class BattleEpisode:
             retrieved_skill_ids=_as_tuple(d.get("retrieved_skill_ids")),
             retrieved_episode_ids=_as_tuple(d.get("retrieved_episode_ids")),
             public_snapshot_summary=dict(d.get("public_snapshot_summary", {})),
+            decision_segments=segments,
+            experience_index=int(d.get("experience_index", 0)),
             timestamp=float(d.get("timestamp", 0.0)),
             provenance=provenance,
         )
@@ -255,6 +505,7 @@ class MatchupGuide:
     confidence: float
     sample_size: int = 1
     source_episode_ids: Tuple[str, ...] = ()
+    experience_index: int = 0
     updated_at: float = 0.0
     provenance: Provenance = field(default_factory=Provenance)
 
@@ -275,6 +526,7 @@ class MatchupGuide:
             confidence=float(d.get("confidence", 0.0)),
             sample_size=int(d.get("sample_size", 1)),
             source_episode_ids=_as_tuple(d.get("source_episode_ids")),
+            experience_index=int(d.get("experience_index", 0)),
             updated_at=float(d.get("updated_at", 0.0)),
             provenance=provenance,
         )
@@ -303,6 +555,18 @@ class SkillTrigger:
     hp_bucket: Optional[str] = None
     weather: Optional[str] = None
     terrain: Optional[str] = None
+    requires_legal_actions: frozenset[str] = field(default_factory=frozenset)
+    requires_any_legal_actions: frozenset[str] = field(default_factory=frozenset)
+    requires_own_hazards: frozenset[str] = field(default_factory=frozenset)
+    requires_opponent_hazards: frozenset[str] = field(default_factory=frozenset)
+    own_hazards_present: Optional[bool] = None
+    opponent_hazards_present: Optional[bool] = None
+    can_tera: Optional[bool] = None
+    tera_used: Optional[bool] = None
+    requires_plan: Optional[bool] = None
+    requires_win_condition: Optional[bool] = None
+    plan_terms: frozenset[str] = field(default_factory=frozenset)
+    win_condition_terms: frozenset[str] = field(default_factory=frozenset)
 
     def to_dict(self) -> Dict[str, Any]:
         return _ser(self)
@@ -319,6 +583,20 @@ class SkillTrigger:
             hp_bucket=d.get("hp_bucket"),
             weather=d.get("weather"),
             terrain=d.get("terrain"),
+            requires_legal_actions=_as_frozenset(d.get("requires_legal_actions")),
+            requires_any_legal_actions=_as_frozenset(
+                d.get("requires_any_legal_actions")
+            ),
+            requires_own_hazards=_as_frozenset(d.get("requires_own_hazards")),
+            requires_opponent_hazards=_as_frozenset(d.get("requires_opponent_hazards")),
+            own_hazards_present=d.get("own_hazards_present"),
+            opponent_hazards_present=d.get("opponent_hazards_present"),
+            can_tera=d.get("can_tera"),
+            tera_used=d.get("tera_used"),
+            requires_plan=d.get("requires_plan"),
+            requires_win_condition=d.get("requires_win_condition"),
+            plan_terms=_as_frozenset(d.get("plan_terms")),
+            win_condition_terms=_as_frozenset(d.get("win_condition_terms")),
         )
 
     def _active_count(self) -> int:
@@ -340,6 +618,30 @@ class SkillTrigger:
         if self.weather is not None:
             n += 1
         if self.terrain is not None:
+            n += 1
+        if self.requires_legal_actions:
+            n += 1
+        if self.requires_any_legal_actions:
+            n += 1
+        if self.requires_own_hazards:
+            n += 1
+        if self.requires_opponent_hazards:
+            n += 1
+        if self.own_hazards_present is not None:
+            n += 1
+        if self.opponent_hazards_present is not None:
+            n += 1
+        if self.can_tera is not None:
+            n += 1
+        if self.tera_used is not None:
+            n += 1
+        if self.requires_plan is not None:
+            n += 1
+        if self.requires_win_condition is not None:
+            n += 1
+        if self.plan_terms:
+            n += 1
+        if self.win_condition_terms:
             n += 1
         return n
 
@@ -400,13 +702,118 @@ class SkillTrigger:
                 satisfied += 1
             else:
                 return False, 0.0
+        legal = {a.action_id.lower() for a in snapshot.legal_actions}
+        if self.requires_legal_actions:
+            required = {x.lower() for x in self.requires_legal_actions}
+            if required.issubset(legal):
+                satisfied += 1
+            else:
+                return False, 0.0
+        if self.requires_any_legal_actions:
+            required_any = {x.lower() for x in self.requires_any_legal_actions}
+            if legal & required_any:
+                satisfied += 1
+            else:
+                return False, 0.0
+
+        def _hazard_names(values: Tuple[str, ...]) -> set[str]:
+            out: set[str] = set()
+            for value in values:
+                slug = str(value).lower()
+                out.add(slug)
+                out.add(slug.split(":", 1)[0])
+            return out
+
+        own_hazards = _hazard_names(snapshot.own_hazards)
+        opp_hazards = _hazard_names(snapshot.opponent_hazards)
+        if self.requires_own_hazards:
+            required = {x.lower() for x in self.requires_own_hazards}
+            if required.issubset(own_hazards):
+                satisfied += 1
+            else:
+                return False, 0.0
+        if self.requires_opponent_hazards:
+            required = {x.lower() for x in self.requires_opponent_hazards}
+            if required.issubset(opp_hazards):
+                satisfied += 1
+            else:
+                return False, 0.0
+        if self.own_hazards_present is not None:
+            if bool(own_hazards) == self.own_hazards_present:
+                satisfied += 1
+            else:
+                return False, 0.0
+        if self.opponent_hazards_present is not None:
+            if bool(opp_hazards) == self.opponent_hazards_present:
+                satisfied += 1
+            else:
+                return False, 0.0
+        if self.can_tera is not None:
+            if snapshot.can_tera == self.can_tera:
+                satisfied += 1
+            else:
+                return False, 0.0
+        if self.tera_used is not None:
+            if snapshot.tera_used == self.tera_used:
+                satisfied += 1
+            else:
+                return False, 0.0
+        if self.requires_plan is not None:
+            if bool(snapshot.my_plan.strip()) == self.requires_plan:
+                satisfied += 1
+            else:
+                return False, 0.0
+        if self.requires_win_condition is not None:
+            if (
+                bool(snapshot.opponent_win_condition.strip())
+                == self.requires_win_condition
+            ):
+                satisfied += 1
+            else:
+                return False, 0.0
+        plan = snapshot.my_plan.lower()
+        if self.plan_terms:
+            if all(term.lower() in plan for term in self.plan_terms):
+                satisfied += 1
+            else:
+                return False, 0.0
+        win_condition = snapshot.opponent_win_condition.lower()
+        if self.win_condition_terms:
+            if all(term.lower() in win_condition for term in self.win_condition_terms):
+                satisfied += 1
+            else:
+                return False, 0.0
         relevance = satisfied / active
         return True, relevance
 
 
 # --------------------------------------------------------------------------- #
-# Skill — L5 triggered skill
+# SkillGateResult / Skill — L5 triggered policy with lifecycle audit
 # --------------------------------------------------------------------------- #
+@dataclass(frozen=True, slots=True)
+class SkillGateResult:
+    """Immutable result of one candidate/probation gate."""
+
+    gate: str
+    passed: bool
+    detail: str = ""
+    evidence_ids: Tuple[str, ...] = ()
+    experience_index: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return _ser(self)
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "SkillGateResult":
+        return cls(
+            gate=str(d.get("gate", d.get("name", ""))),
+            passed=bool(d.get("passed", False)),
+            detail=str(d.get("detail", d.get("reason", ""))),
+            evidence_ids=tuple(sorted(str(x) for x in (d.get("evidence_ids") or ()))),
+            experience_index=int(d.get("experience_index", 0)),
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class Skill:
     """L5 triggered skill (strategic reminder injected under ``## Skills``)."""
@@ -418,10 +825,35 @@ class Skill:
     confidence: float = 1.0
     usage_count: int = 0
     last_used_turn: int = -1
-    status: str = "active"  # "active" | "deactivated"
+    status: str = "active"
     trigger: SkillTrigger = field(default_factory=SkillTrigger)
     content: str = ""
+    policy: str = ""
+    evidence_decision_ids: Tuple[str, ...] = ()
+    gate_results: Tuple[SkillGateResult, ...] = ()
+    exposure_count: int = 0
+    helpful_count: int = 0
+    hard_harm_count: int = 0
+    created_experience_index: int = 0
+    updated_experience_index: int = 0
+    supersedes_skill_ids: Tuple[str, ...] = ()
+    superseded_by: Optional[str] = None
     provenance: Provenance = field(default_factory=Provenance)
+
+    def __post_init__(self) -> None:
+        # ``content`` is retained as a migration alias.  v2 serializes both
+        # fields identically so existing prompt consumers remain compatible.
+        policy = self.policy or self.content
+        object.__setattr__(self, "policy", policy)
+        object.__setattr__(self, "content", policy)
+
+    @property
+    def injectable(self) -> bool:
+        return self.status in ("active", "probation")
+
+    @property
+    def is_evolved(self) -> bool:
+        return self.provenance.source != "seed" or self.status == "probation"
 
     @property
     def effective_priority(self) -> float:
@@ -444,6 +876,11 @@ class Skill:
         trigger = (
             SkillTrigger.from_dict(trig) if isinstance(trig, dict) else SkillTrigger()
         )
+        raw_gates = d.get("gate_results") or ()
+        gates = tuple(
+            SkillGateResult.from_dict(g) for g in raw_gates if isinstance(g, dict)
+        )
+        policy = str(d.get("policy", d.get("content", "")))
         return cls(
             skill_id=str(d["skill_id"]),
             name=str(d.get("name", "")),
@@ -454,7 +891,23 @@ class Skill:
             last_used_turn=int(d.get("last_used_turn", -1)),
             status=str(d.get("status", "active")),
             trigger=trigger,
-            content=str(d.get("content", "")),
+            content=policy,
+            policy=policy,
+            evidence_decision_ids=tuple(
+                sorted(str(x) for x in (d.get("evidence_decision_ids") or ()))
+            ),
+            gate_results=gates,
+            exposure_count=int(d.get("exposure_count", 0)),
+            helpful_count=int(d.get("helpful_count", 0)),
+            hard_harm_count=int(d.get("hard_harm_count", 0)),
+            created_experience_index=int(d.get("created_experience_index", 0)),
+            updated_experience_index=int(d.get("updated_experience_index", 0)),
+            supersedes_skill_ids=tuple(
+                sorted(str(x) for x in (d.get("supersedes_skill_ids") or ()))
+            ),
+            superseded_by=(
+                str(d["superseded_by"]) if d.get("superseded_by") is not None else None
+            ),
             provenance=provenance,
         )
 
@@ -504,8 +957,12 @@ class BattleMemoryContext:
     snapshot_id: str
     decision_type: str
     estimated_tokens: int
+    retrieved_estimated_tokens: int = 0
     retrieval_latency_ms: float = 0.0
     failopen: bool = False
+    mode: str = "read_only"
+    layers: str = "both"
+    injected: bool = True
 
     @property
     def is_empty(self) -> bool:
@@ -517,8 +974,12 @@ class BattleMemoryContext:
             "snapshot_id": self.snapshot_id,
             "decision_type": self.decision_type,
             "estimated_tokens": self.estimated_tokens,
+            "retrieved_estimated_tokens": self.retrieved_estimated_tokens,
             "retrieval_latency_ms": round(self.retrieval_latency_ms, 3),
             "failopen": self.failopen,
+            "mode": self.mode,
+            "layers": self.layers,
+            "injected": self.injected,
             "l4_episode_count": len(self.working_context.episode_ids),
             "l5_skill_count": len(self.working_context.skill_ids),
             "guide_hit": self.working_context.guide_id is not None,
@@ -551,6 +1012,19 @@ class DecisionTelemetry:
     failopen: bool = False
     action_chosen: Optional[str] = None
     legal_action_count: int = 0
+    proposed_action_id: Optional[str] = None
+    actual_action_id: Optional[str] = None
+    parse_valid: Optional[bool] = None
+    legal: Optional[bool] = None
+    fallback_used: bool = False
+    fallback_reason: str = ""
+    prompt_hash: str = ""
+    raw_action: Optional[str] = None
+    experience_index: int = 0
+    memory_mode: str = "read_only"
+    memory_layers: str = "both"
+    next_snapshot_fingerprint: str = ""
+    next_public_snapshot: Optional[Dict[str, Any]] = None
     # Full per-decision public snapshot (BattleMemorySnapshot.to_dict()), already
     # oracle-sanitized at build time. Persisted so the Phase-B offline extractor can
     # reconstruct the legal-action set + public state at decision time without parsing
@@ -581,16 +1055,29 @@ class DecisionTelemetry:
             failopen=bool(d.get("failopen", False)),
             action_chosen=d.get("action_chosen"),
             legal_action_count=int(d.get("legal_action_count", 0)),
+            proposed_action_id=d.get("proposed_action_id"),
+            actual_action_id=d.get("actual_action_id"),
+            parse_valid=d.get("parse_valid"),
+            legal=d.get("legal"),
+            fallback_used=bool(d.get("fallback_used", False)),
+            fallback_reason=str(d.get("fallback_reason", "")),
+            prompt_hash=str(d.get("prompt_hash", "")),
+            raw_action=d.get("raw_action"),
+            experience_index=int(d.get("experience_index", 0)),
+            memory_mode=str(d.get("memory_mode", "read_only")),
+            memory_layers=str(d.get("memory_layers", "both")),
+            next_snapshot_fingerprint=str(d.get("next_snapshot_fingerprint", "")),
+            next_public_snapshot=d.get("next_public_snapshot"),
             snapshot=d.get("snapshot"),
         )
 
 
 # --------------------------------------------------------------------------- #
-# BattleResult — finalize_battle input (Phase A: stub, not written to store)
+# BattleResult — legacy finalize_battle input (gameplay never writes stores)
 # --------------------------------------------------------------------------- #
 @dataclass(frozen=True, slots=True)
 class BattleResult:
-    """Outcome of a finished battle. Phase A ``finalize_battle`` is a stub."""
+    """Outcome accepted by the intentionally non-writing live facade."""
 
     battle_tag: str
     battle_format: str
@@ -598,6 +1085,7 @@ class BattleResult:
     terminal_reason: str
     turns: int
     decision_count: int
+    experience_index: int = 0
     rating: Optional[str] = None
     opponent_rating: Optional[str] = None
 
@@ -605,13 +1093,23 @@ class BattleResult:
         return _ser(self)
 
 
+# Explicit v2 interface names while retaining legacy imports.
+BattleEpisodeV2 = BattleEpisode
+SkillV2 = Skill
+
+
 __all__ = [
     "Provenance",
+    "LegalAction",
     "BattleMemorySnapshot",
+    "DecisionSegment",
     "BattleEpisode",
+    "BattleEpisodeV2",
     "MatchupGuide",
     "SkillTrigger",
+    "SkillGateResult",
     "Skill",
+    "SkillV2",
     "WorkingContext",
     "BattleMemoryContext",
     "DecisionTelemetry",

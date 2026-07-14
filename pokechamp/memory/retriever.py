@@ -16,11 +16,13 @@ from typing import List, Optional, Tuple
 from .composer import render_memory_context
 from .config import (
     DECISION_TOKEN_BUDGETS,
-    EPISODE_RECENCY_HALF_LIFE_HOURS,
+    EPISODE_MIN_RELEVANCE,
+    EPISODE_RECENCY_HALF_LIFE_EXPERIENCES,
     GUIDE_CONFIDENCE_THRESHOLD,
     L4_MAX_ITEMS,
     L5_MAX_ITEMS,
     MEMORY_TOTAL_TOKEN_CEILING,
+    MemoryLayers,
     TOKEN_CHARS_PER_TOKEN,
 )
 from .models import BattleEpisode, BattleMemorySnapshot, WorkingContext
@@ -43,7 +45,7 @@ def _last_sentence_boundary(s: str) -> int:
 
 
 def truncate_on_boundary(text: str, max_tokens: int) -> str:
-    """Truncate *text* to ``max_tokens`` at a line → sentence → drop boundary.
+    """Truncate *text* at a line → sentence → word → drop boundary.
 
     Never splits mid-word: if no newline or sentence boundary falls within
     the budget, the text is dropped entirely rather than cut mid-token.
@@ -60,6 +62,9 @@ def truncate_on_boundary(text: str, max_tokens: int) -> str:
     sent = _last_sentence_boundary(truncated)
     if sent > 0:
         return truncated[:sent].rstrip()
+    word = truncated.rfind(" ")
+    if word > 0:
+        return truncated[:word].rstrip()
     return ""  # no boundary in budget → drop, never mid-word
 
 
@@ -93,9 +98,16 @@ def trim_hints(
 # --------------------------------------------------------------------------- #
 # key parsing (for episode scoring) — counterpart to keys.py builders
 # --------------------------------------------------------------------------- #
-def _pair_species(matchup_key: str) -> frozenset:
+def _directed_pair(matchup_key: str) -> Tuple[str, str]:
     head = matchup_key.split("@", 1)[0]
-    return frozenset(s for s in head.split("|") if s)
+    ours = ""
+    opp = ""
+    for part in head.split("|"):
+        if part.startswith("ours:"):
+            ours = part[len("ours:") :]
+        elif part.startswith("opp:"):
+            opp = part[len("opp:") :]
+    return ours, opp
 
 
 def _team_species(team_key: str) -> frozenset:
@@ -113,21 +125,39 @@ def _team_overlap(ep_team_key: str, snap_team_key: str) -> float:
     return len(a & b) / len(a | b)
 
 
-def _score_episode(ep: BattleEpisode, snapshot: BattleMemorySnapshot) -> float:
-    """relevance × importance × recency (deterministic, no jitter)."""
+def _episode_relevance(ep: BattleEpisode, snapshot: BattleMemorySnapshot) -> float:
+    """Typed relevance before importance/recency weighting."""
     if ep.battle_format != snapshot.battle_format:
         return 0.0
-    rel = 0.0
-    if ep.matchup_key == snapshot.matchup_key:
-        rel += 1.0
-    elif _pair_species(ep.matchup_key) <= _pair_species(snapshot.matchup_key):
-        rel += 0.7
+    episode_keys = {ep.matchup_key}
+    episode_keys.update(
+        segment.matchup_key for segment in ep.decision_segments if segment.matchup_key
+    )
+    rel = 1.0 if snapshot.matchup_key in episode_keys else 0.0
+    if rel == 0.0:
+        snap_ours, snap_opp = _directed_pair(snapshot.matchup_key)
+        for key in episode_keys:
+            ep_ours, ep_opp = _directed_pair(key)
+            if snap_opp and ep_opp == snap_opp:
+                rel = max(rel, 0.35)
+            if snap_ours and ep_ours == snap_ours:
+                rel = max(rel, 0.15)
     rel += min(
         0.6, 0.3 * _team_overlap(ep.opponent_team_key, snapshot.opponent_team_key)
     )
+    return rel
+
+
+def _score_episode(
+    ep: BattleEpisode,
+    snapshot: BattleMemorySnapshot,
+    relevance: Optional[float] = None,
+) -> float:
+    """relevance × importance × experience-index recency."""
+    rel = _episode_relevance(ep, snapshot) if relevance is None else relevance
     importance = 1.5 if ep.won else 1.0
-    age_h = max(0.0, (snapshot.timestamp - ep.timestamp) / 3600.0)
-    recency = 0.5 ** (age_h / EPISODE_RECENCY_HALF_LIFE_HOURS)
+    age = max(0, snapshot.experience_index - ep.experience_index)
+    recency = 0.5 ** (age / EPISODE_RECENCY_HALF_LIFE_EXPERIENCES)
     return rel * importance * recency
 
 
@@ -139,7 +169,6 @@ def decision_type_to_category(decision_type: str) -> str:
         "normal_move": "combat",
         "forced_switch": "combat",
         "pivot_reselect": "combat",
-        "lead": "lead",
         "other": "general",
     }.get(decision_type, "general")
 
@@ -148,7 +177,7 @@ def decision_type_to_category(decision_type: str) -> str:
 # hint formatting (compact bullets; composer adds section headers)
 # --------------------------------------------------------------------------- #
 def _skill_hint(skill) -> str:
-    return f"- **{skill.name}**: {skill.content}"
+    return f"- **{skill.name}**: {skill.policy or skill.content}"
 
 
 def _guide_hint(guide) -> str:
@@ -156,10 +185,28 @@ def _guide_hint(guide) -> str:
 
 
 def _episode_hint(ep: BattleEpisode) -> str:
-    opp = ep.public_snapshot_summary.get("opp_revealed_species", []) or []
+    opp = (
+        ep.public_snapshot_summary.get("revealed_opponent_species")
+        or ep.public_snapshot_summary.get("opp_revealed_species")
+        or []
+    )
     opp_str = "+".join(str(s) for s in opp) or "?"
     outcome = "Win" if ep.won else "Loss"
-    return f"- {outcome} in {ep.turns}t vs {opp_str} ({ep.terminal_reason or 'end'})"
+    head = f"- {outcome} in {ep.turns}t vs {opp_str} ({ep.terminal_reason or 'end'})"
+    if not ep.decision_segments:
+        return head
+    lines = [head]
+    for segment in ep.decision_segments[:3]:
+        action = segment.actual_action_id or segment.proposed_action_id or "unknown"
+        detail = f"  - T{segment.turn}: chose {action}"
+        if segment.mistake:
+            detail += f"; mistake: {segment.mistake}"
+        if segment.correction:
+            detail += f"; correction: {segment.correction}"
+        elif segment.next_public_snapshot:
+            detail += "; observed next public state"
+        lines.append(detail + ".")
+    return "\n".join(lines)
 
 
 # --------------------------------------------------------------------------- #
@@ -190,6 +237,8 @@ def trim_working_context(
     # Pass 1: drop lowest-priority tail hints until <= ceiling.
     idx = 0
     while total() > ceiling and idx < len(buckets):
+        if sum(len(hints) for _, hints in buckets) <= 1:
+            break
         _, hs = buckets[idx]
         if hs:
             hs.pop()
@@ -222,6 +271,8 @@ def trim_working_context(
         episode_scores=tuple(wc.episode_scores)[: len(ep_h)],
         skill_ids=tuple(wc.skill_ids)[: len(sk_h)],
         skill_scores=tuple(wc.skill_scores)[: len(sk_h)],
+        guide_id=wc.guide_id if mg_h else None,
+        guide_score=wc.guide_score if mg_h else 0.0,
     )
 
 
@@ -257,8 +308,11 @@ def query_for_decision(
     guide_store,
     skill_store,
     token_budget: Optional[int] = None,
+    layers: "MemoryLayers | str" = MemoryLayers.BOTH,
+    min_episode_relevance: float = EPISODE_MIN_RELEVANCE,
 ) -> WorkingContext:
     """Assemble a ``WorkingContext`` for one decision (deterministic)."""
+    layers = MemoryLayers.parse(layers)
     if token_budget is None:
         token_budget = DECISION_TOKEN_BUDGETS.get(
             snapshot.decision_type, DECISION_TOKEN_BUDGETS["other"]
@@ -266,13 +320,17 @@ def query_for_decision(
 
     # --- L5 skills ---
     category = decision_type_to_category(snapshot.decision_type)
-    skill_matches = skill_store.query(snapshot, category=category, limit=L5_MAX_ITEMS)
+    skill_matches = (
+        skill_store.query(snapshot, category=category, limit=L5_MAX_ITEMS)
+        if layers.includes_l5
+        else []
+    )
     skill_hints = tuple(_skill_hint(s) for s, _ in skill_matches)
     skill_ids = tuple(s.skill_id for s, _ in skill_matches)
     skill_scores = tuple(round(sc, 4) for _, sc in skill_matches)
 
     # --- L4 guide (exact matchup, confidence >= threshold) ---
-    guide = guide_store.get(snapshot.matchup_key)
+    guide = guide_store.get(snapshot.matchup_key) if layers.includes_l4 else None
     guide_id: Optional[str] = None
     guide_score = 0.0
     guide_hints: Tuple[str, ...] = ()
@@ -286,15 +344,28 @@ def query_for_decision(
         guide_hints = (_guide_hint(guide),)
 
     # --- L4 episodes (same format, scored by matchup/team/recency) ---
-    raw_eps = episode_store.query(
-        battle_format=snapshot.battle_format, limit=L4_MAX_ITEMS * 3
+    raw_eps = (
+        episode_store.query(battle_format=snapshot.battle_format, limit=None)
+        if layers.includes_l4
+        else []
     )
-    scored = [(ep, _score_episode(ep, snapshot)) for ep in raw_eps]
+    # Apply the calibrated relevance gate across the complete eligible store
+    # before recency/importance scoring and top-k selection.
+    relevant = []
+    for ep in raw_eps:
+        relevance = _episode_relevance(ep, snapshot)
+        if relevance >= min_episode_relevance:
+            relevant.append((ep, relevance))
+    scored = [
+        (ep, _score_episode(ep, snapshot, relevance)) for ep, relevance in relevant
+    ]
     scored.sort(key=lambda kv: (-kv[1], kv[0].episode_id))
-    top_eps = scored[:L4_MAX_ITEMS]
-    episode_hints = tuple(_episode_hint(ep) for ep, sc in top_eps if sc > 0.0)
-    episode_ids = tuple(ep.episode_id for ep, sc in top_eps if sc > 0.0)
-    episode_scores = tuple(round(sc, 4) for _, sc in top_eps if sc > 0.0)
+    # The L4 cap is shared by the exact guide and episode exemplars.
+    remaining_l4_slots = max(0, L4_MAX_ITEMS - len(guide_hints))
+    top_eps = scored[:remaining_l4_slots]
+    episode_hints = tuple(_episode_hint(ep) for ep, _sc in top_eps)
+    episode_ids = tuple(ep.episode_id for ep, _sc in top_eps)
+    episode_scores = tuple(round(sc, 4) for _, sc in top_eps)
 
     wc = WorkingContext(
         skill_hints=skill_hints,

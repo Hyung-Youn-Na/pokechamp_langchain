@@ -4,6 +4,8 @@
 > 조건: react · `ollama/glm-5.1:cloud` · abyssal · dynamic-v2 fixed manifest ·
 > damagecalc · lead selection · frozen seed memory
 > 상태: **retry budget 소진으로 중단 — primary 3-block inference 미산출**
+> 후속 설계·통계 피드백:
+> [`exp-074-memory-ab-replication-feedback.md`](exp-074-memory-ab-replication-feedback.md)
 
 ## 1. 결론
 
@@ -75,9 +77,10 @@ EXP-073 음수와 EXP-074 rep-01 중립뿐이므로 memory 성능 promotion 근�
 
 다음 순서:
 
-1. EXP-075로 **empty preview response reliability**를 별도 등록한다. 빈 content에만 최대
-   1회 bounded retry하고 retry count/status를 로그에 남긴다. 규칙 하드코딩 없이 모든
-   gen9ou 상대에 적용되는 인프라 수정이어야 한다.
+1. EXP-075로 **empty preview response reliability**를 별도 등록한다. 현재 구현은 빈
+   content에만 최대 3회 추가 시도하고 전체 1/2/4초 backoff 동안 process 간 capacity-one
+   lease를 유지하며 retry count/status를 기록한다. offline 검증은 완료됐지만 live gate는
+   미실행이다. 상세 후속 판정은 별도 피드백 문서를 따른다.
 2. fixture/offline preview와 N=1/N=10 gate에서 empty response, duplicate charge, token/time
    회귀를 검증한다. 실패를 숨기지 말고 first-response-empty와 retry-success를 모두 기록한다.
 3. reliability fix가 통과한 뒤 새 EXP 번호로 memory replication을 처음부터 재등록한다.

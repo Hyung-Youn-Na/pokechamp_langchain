@@ -1,16 +1,15 @@
 """JSONL/JSON stores with atomic writes, file locking, and read-only guards.
 
-Phase A opens the episode/guide/skill stores **read-only** (the seed store is
-tracked in the repo; a run-time experiment store under ``.temp/`` is
-gitignored). The only thing Phase A writes is the per-decision
-``decisions.jsonl`` telemetry (``TelemetryStore``), which is fail-open: a
-missing/unwritable telemetry dir never breaks a battle.
+Gameplay opens episode/guide/skill stores **read-only**. The only live-process
+writes are append-only decision/terminal telemetry (``TelemetryStore``),
+which is fail-open: a missing or unwritable telemetry directory never breaks
+a battle. Post-battle evolution publishes complete immutable snapshots via
+the separate evolution repository; it never calls these live mutators.
 
 Every read path is fail-open: a missing or corrupt file yields an empty
 result, never an exception that escapes the service. Mutators on a
-read-only store raise ``ReadOnlyError`` — in Phase A they are simply never
-called (``finalize_battle`` is a stub), but the guard keeps future phases
-honest.
+read-only store raise ``ReadOnlyError``. The guard makes the gameplay/evolution
+transaction boundary explicit.
 """
 
 from __future__ import annotations
@@ -40,11 +39,23 @@ class ReadOnlyError(RuntimeError):
     """Raised when a mutator is called on a read-only store."""
 
 
+class StoreSchemaError(ValueError):
+    """A live store contains a record outside its schema/format envelope."""
+
+
+class StoreHashMismatchError(ValueError):
+    """The selected store does not match the requested content hash."""
+
+
+class StoreMutationError(RuntimeError):
+    """A read-only store's content changed after it was opened."""
+
+
 class _FileLock:
     """POSIX ``fcntl.flock`` exclusive lock on a sidecar ``.lock`` file.
 
     Falls back to a no-op on platforms without ``fcntl`` or when the lock
-    file is unwritable (e.g. a read-only tracked seed dir) — Phase A reads
+    file is unwritable (e.g. an immutable snapshot directory) — frozen reads
     are lock-free anyway, and telemetry writes are append-only JSONL where
     a missing lock degrades to last-writer-wins, not corruption.
     """
@@ -89,6 +100,32 @@ def _read_bytes(path: str) -> Optional[bytes]:
         return None
 
 
+def _assert_raw_envelope(
+    record: Any,
+    expected_schema_version: Optional[int],
+    expected_format: Optional[str],
+) -> None:
+    """Strict stores require an explicit provenance envelope on every row."""
+    if not isinstance(record, dict):
+        raise StoreSchemaError("record is not an object")
+    provenance = record.get("provenance")
+    if not isinstance(provenance, dict):
+        raise StoreSchemaError("record has no explicit provenance envelope")
+    if (
+        expected_schema_version is not None
+        and provenance.get("schema_version") != expected_schema_version
+    ):
+        raise StoreSchemaError(
+            "raw schema_version mismatch: "
+            f"{provenance.get('schema_version')} != {expected_schema_version}"
+        )
+    if expected_format is not None and provenance.get("format") != expected_format:
+        raise StoreSchemaError(
+            f"raw format mismatch: {provenance.get('format')!r} "
+            f"!= {expected_format!r}"
+        )
+
+
 # --------------------------------------------------------------------------- #
 # EpisodeStore — append-only JSONL of finished battles (L4)
 # --------------------------------------------------------------------------- #
@@ -100,6 +137,8 @@ class EpisodeStore:
         path: str,
         read_only: bool = True,
         expected_schema_version: Optional[int] = None,
+        expected_format: Optional[str] = None,
+        strict: bool = False,
     ) -> None:
         self._path = path
         self._read_only = read_only
@@ -108,11 +147,19 @@ class EpisodeStore:
         # path (reading a candidate store that may mix schemas). ``None``
         # (default) accepts everything, so the seed read path is unchanged.
         self._expected_schema_version = expected_schema_version
+        self._expected_format = expected_format
+        self._strict = strict
 
     def _passes_schema_gate(self, ep: BattleEpisode) -> bool:
-        if self._expected_schema_version is None:
-            return True
-        return ep.provenance.schema_version == self._expected_schema_version
+        schema_ok = (
+            self._expected_schema_version is None
+            or ep.provenance.schema_version == self._expected_schema_version
+        )
+        format_ok = (
+            self._expected_format is None
+            or ep.provenance.format == self._expected_format
+        )
+        return schema_ok and format_ok
 
     def all(self) -> List[BattleEpisode]:
         """All parseable episodes; corrupt lines are skipped (fail-open)."""
@@ -126,13 +173,56 @@ class EpisodeStore:
                 continue
             try:
                 d = orjson.loads(line)
+                if self._strict:
+                    _assert_raw_envelope(
+                        d, self._expected_schema_version, self._expected_format
+                    )
                 ep = BattleEpisode.from_dict(d)
-            except (orjson.JSONDecodeError, KeyError, ValueError, TypeError):
+                if self._strict:
+                    self._validate_v2_episode(ep)
+            except (orjson.JSONDecodeError, KeyError, ValueError, TypeError) as exc:
+                if self._strict:
+                    raise StoreSchemaError(
+                        f"invalid episode record in {self._path}: {exc}"
+                    ) from exc
                 continue  # skip corrupt line
             if not self._passes_schema_gate(ep):
+                if self._strict:
+                    raise StoreSchemaError(
+                        "episode schema/format mismatch: "
+                        f"{ep.provenance.schema_version}/"
+                        f"{ep.provenance.format}"
+                    )
                 continue  # soft schema gate (future promotion path)
             out.append(ep)
         return out
+
+    @staticmethod
+    def _validate_v2_episode(ep: BattleEpisode) -> None:
+        """Reject result-only or oracle-tainted records in a strict v2 store."""
+
+        from .validation import (
+            assert_episode_no_oracle_fields,
+            assert_snapshot_no_oracle,
+        )
+
+        if not (1 <= len(ep.decision_segments) <= 3):
+            raise StoreSchemaError("strict v2 episode requires 1..3 decision segments")
+        assert_episode_no_oracle_fields(ep)
+        for segment in ep.decision_segments:
+            if not segment.segment_id:
+                raise StoreSchemaError("episode decision segment has no id")
+            if not segment.legal_action_ids:
+                raise StoreSchemaError("episode decision segment has no legal actions")
+            if (
+                not segment.actual_action_id
+                or segment.actual_action_id not in segment.legal_action_ids
+            ):
+                raise StoreSchemaError("episode actual action is absent or illegal")
+            if not segment.public_snapshot or not segment.next_public_snapshot:
+                raise StoreSchemaError("episode decision transition is incomplete")
+            assert_snapshot_no_oracle(segment.public_snapshot)
+            assert_snapshot_no_oracle(segment.next_public_snapshot)
 
     def query(
         self,
@@ -150,10 +240,14 @@ class EpisodeStore:
             eps = [e for e in eps if e.battle_format == battle_format]
         if matchup_key is not None:
             eps = [e for e in eps if e.matchup_key == matchup_key]
-        eps.sort(key=lambda e: e.timestamp, reverse=True)
+        eps.sort(key=lambda e: (-e.experience_index, e.episode_id))
         if limit is not None:
             eps = eps[:limit]
         return eps
+
+    def validate(self) -> None:
+        """Eagerly validate a strict live store."""
+        self.all()
 
     def append(self, episode: BattleEpisode) -> None:
         if self._read_only:
@@ -171,9 +265,34 @@ class EpisodeStore:
 class GuideStore:
     """JSON store of ``MatchupGuide`` records keyed by ``matchup_key``."""
 
-    def __init__(self, path: str, read_only: bool = True) -> None:
+    def __init__(
+        self,
+        path: str,
+        read_only: bool = True,
+        expected_schema_version: Optional[int] = None,
+        expected_format: Optional[str] = None,
+        strict: bool = False,
+    ) -> None:
         self._path = path
         self._read_only = read_only
+        self._expected_schema_version = expected_schema_version
+        self._expected_format = expected_format
+        self._strict = strict
+
+    def _check(self, guide: MatchupGuide) -> bool:
+        ok = (
+            self._expected_schema_version is None
+            or guide.provenance.schema_version == self._expected_schema_version
+        ) and (
+            self._expected_format is None
+            or guide.provenance.format == self._expected_format
+        )
+        if not ok and self._strict:
+            raise StoreSchemaError(
+                "guide schema/format mismatch: "
+                f"{guide.provenance.schema_version}/{guide.provenance.format}"
+            )
+        return ok
 
     def _load(self) -> Dict[str, Dict[str, Any]]:
         raw = _read_bytes(self._path)
@@ -181,9 +300,15 @@ class GuideStore:
             return {}
         try:
             data = orjson.loads(raw)
-        except (orjson.JSONDecodeError, ValueError):
+        except (orjson.JSONDecodeError, ValueError) as exc:
+            if self._strict:
+                raise StoreSchemaError(
+                    f"invalid guides JSON in {self._path}: {exc}"
+                ) from exc
             return {}
         if not isinstance(data, dict):
+            if self._strict:
+                raise StoreSchemaError(f"guides store is not an object: {self._path}")
             return {}
         return data
 
@@ -193,10 +318,33 @@ class GuideStore:
             if not isinstance(val, dict):
                 continue
             try:
-                out.append(MatchupGuide.from_dict(val))
-            except (KeyError, ValueError, TypeError):
+                if self._strict:
+                    _assert_raw_envelope(
+                        val, self._expected_schema_version, self._expected_format
+                    )
+                guide = MatchupGuide.from_dict(val)
+                if not self._key_matches(str(key), guide):
+                    if self._strict:
+                        raise StoreSchemaError(
+                            f"guide outer/record key mismatch: {key!r} != "
+                            f"{guide.matchup_key!r}"
+                        )
+                    continue
+                if self._check(guide):
+                    out.append(guide)
+            except (KeyError, ValueError, TypeError) as exc:
+                if self._strict:
+                    raise StoreSchemaError(
+                        f"invalid guide record in {self._path}: {exc}"
+                    ) from exc
                 continue
         return out
+
+    @staticmethod
+    def _key_matches(key: str, guide: MatchupGuide) -> bool:
+        return key == guide.matchup_key and guide.matchup_key.endswith(
+            f"@{guide.battle_format}"
+        )
 
     def get(self, matchup_key: str) -> Optional[MatchupGuide]:
         data = self._load()
@@ -204,12 +352,32 @@ class GuideStore:
         if not isinstance(val, dict):
             return None
         try:
+            if self._strict:
+                _assert_raw_envelope(
+                    val, self._expected_schema_version, self._expected_format
+                )
             guide = MatchupGuide.from_dict(val)
-        except (KeyError, ValueError, TypeError):
+        except (KeyError, ValueError, TypeError) as exc:
+            if self._strict:
+                raise StoreSchemaError(
+                    f"invalid guide record in {self._path}: {exc}"
+                ) from exc
+            return None
+        if not self._check(guide):
+            return None
+        if not self._key_matches(matchup_key, guide):
+            if self._strict:
+                raise StoreSchemaError(
+                    f"guide outer/record key mismatch: {matchup_key!r} != "
+                    f"{guide.matchup_key!r}"
+                )
             return None
         if guide.confidence < GUIDE_CONFIDENCE_THRESHOLD:
             return None
         return guide
+
+    def validate(self) -> None:
+        self.all()
 
     def save_atomic(self, guide: MatchupGuide) -> None:
         if self._read_only:
@@ -235,9 +403,34 @@ class GuideStore:
 class SkillStore:
     """JSON store of ``Skill`` records (a list)."""
 
-    def __init__(self, path: str, read_only: bool = True) -> None:
+    def __init__(
+        self,
+        path: str,
+        read_only: bool = True,
+        expected_schema_version: Optional[int] = None,
+        expected_format: Optional[str] = None,
+        strict: bool = False,
+    ) -> None:
         self._path = path
         self._read_only = read_only
+        self._expected_schema_version = expected_schema_version
+        self._expected_format = expected_format
+        self._strict = strict
+
+    def _check(self, skill: Skill) -> bool:
+        ok = (
+            self._expected_schema_version is None
+            or skill.provenance.schema_version == self._expected_schema_version
+        ) and (
+            self._expected_format is None
+            or skill.provenance.format == self._expected_format
+        )
+        if not ok and self._strict:
+            raise StoreSchemaError(
+                "skill schema/format mismatch: "
+                f"{skill.provenance.schema_version}/{skill.provenance.format}"
+            )
+        return ok
 
     def _load(self) -> List[Dict[str, Any]]:
         raw = _read_bytes(self._path)
@@ -245,9 +438,15 @@ class SkillStore:
             return []
         try:
             data = orjson.loads(raw)
-        except (orjson.JSONDecodeError, ValueError):
+        except (orjson.JSONDecodeError, ValueError) as exc:
+            if self._strict:
+                raise StoreSchemaError(
+                    f"invalid skills JSON in {self._path}: {exc}"
+                ) from exc
             return []
         if not isinstance(data, list):
+            if self._strict:
+                raise StoreSchemaError(f"skills store is not a list: {self._path}")
             return []
         return [d for d in data if isinstance(d, dict)]
 
@@ -255,10 +454,23 @@ class SkillStore:
         out: List[Skill] = []
         for d in self._load():
             try:
-                out.append(Skill.from_dict(d))
-            except (KeyError, ValueError, TypeError):
+                if self._strict:
+                    _assert_raw_envelope(
+                        d, self._expected_schema_version, self._expected_format
+                    )
+                skill = Skill.from_dict(d)
+                if self._check(skill):
+                    out.append(skill)
+            except (KeyError, ValueError, TypeError) as exc:
+                if self._strict:
+                    raise StoreSchemaError(
+                        f"invalid skill record in {self._path}: {exc}"
+                    ) from exc
                 continue
         return out
+
+    def validate(self) -> None:
+        self.all()
 
     def query(
         self,
@@ -269,13 +481,13 @@ class SkillStore:
         """Return ``(skill, score)`` for triggered, active skills.
 
         Deterministic tie-break ``(score, priority, skill_id)`` replaces
-        AgenticSTS's ``random.uniform`` jitter (Phase A determinism). Seed
-        skills get a slot guarantee (``min(3, avail)``) before non-seed
-        skills (``min(2, avail)``); remaining slots fill by score.
+        jitter. Selection is score-first; if a matching probation/evolved
+        skill exists, one slot is reserved at the head for the best such skill
+        so seed records and token trimming cannot starve exploration.
         """
         matched: List[Tuple[Skill, float]] = []
         for skill in self.all():
-            if skill.status != "active":
+            if not skill.injectable:
                 continue
             if category is not None and skill.category not in (
                 category,
@@ -291,26 +503,20 @@ class SkillStore:
             matched.append((skill, score))
         # Deterministic ordering: score desc, priority desc, skill_id asc.
         matched.sort(key=lambda kv: (-kv[1], -kv[0].priority, kv[0].skill_id))
-        seed = [kv for kv in matched if kv[0].provenance.source == "seed"]
-        nonseed = [kv for kv in matched if kv[0].provenance.source != "seed"]
-        result: List[Tuple[Skill, float]] = []
-        seen: set[str] = set()
+        if limit <= 0:
+            return []
+        evolved = [kv for kv in matched if kv[0].is_evolved]
+        if not evolved:
+            return matched[:limit]
 
-        def _take(kv_list: List[Tuple[Skill, float]], cap: int) -> None:
-            for skill, score in kv_list:
-                if len(result) >= limit:
-                    return
-                if skill.skill_id in seen:
-                    continue
-                seen.add(skill.skill_id)
-                result.append((skill, score))
-                if len(result) >= cap:
-                    return
-
-        # Guarantee seed coverage first, then non-seed, then fill by score.
-        _take(seed, min(3, limit))
-        _take(nonseed, min(2, limit))
-        _take(matched, limit)
+        # Keep the exploration record at the head. Context fitting removes
+        # bucket tails first, so this ordering makes the reserved slot survive
+        # token-pressure trimming as well as the initial top-k selection.
+        reserved = evolved[0]
+        result = [reserved]
+        result.extend(
+            item for item in matched if item[0].skill_id != reserved[0].skill_id
+        )
         return result[:limit]
 
     def save_atomic(self, skills: List[Skill]) -> None:
@@ -322,7 +528,7 @@ class SkillStore:
             with open(tmp, "wb") as fh:
                 fh.write(
                     orjson.dumps(
-                        [s.to_dict() for s in skills],
+                        [s.to_dict() for s in sorted(skills, key=lambda x: x.skill_id)],
                         option=orjson.OPT_INDENT_2 | orjson.OPT_SORT_KEYS,
                     )
                 )
@@ -332,6 +538,31 @@ class SkillStore:
 # --------------------------------------------------------------------------- #
 # TelemetryStore — read-write JSONL of per-decision records (fail-open)
 # --------------------------------------------------------------------------- #
+def _fsync_directory(path: str) -> None:
+    """Best-effort directory fsync after creating a durable log/file."""
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    fd = os.open(path or ".", flags)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _durable_append(path: str, payload: bytes) -> None:
+    parent = os.path.dirname(path) or "."
+    parent_existed = os.path.isdir(parent)
+    file_existed = os.path.exists(path)
+    os.makedirs(parent, exist_ok=True)
+    with _FileLock(path + ".lock"):
+        with open(path, "ab") as fh:
+            fh.write(payload)
+            fh.write(b"\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+    if not parent_existed or not file_existed:
+        _fsync_directory(parent)
+
+
 class TelemetryStore:
     """Append-only JSONL of ``DecisionTelemetry``. Null when path is None."""
 
@@ -346,13 +577,21 @@ class TelemetryStore:
         if self._path is None:
             return True
         try:
-            os.makedirs(os.path.dirname(self._path) or ".", exist_ok=True)
-            with open(self._path, "ab") as fh:
-                fh.write(orjson.dumps(record.to_dict()))
-                fh.write(b"\n")
+            _durable_append(self._path, orjson.dumps(record.to_dict()))
             return True
         except OSError:
             # Fail-open: telemetry is best-effort; never break a battle.
+            return False
+
+    def append_terminal(self, record: Dict[str, Any]) -> bool:
+        """Append a sanitized terminal event beside ``decisions.jsonl``."""
+        if self._path is None:
+            return True
+        path = os.path.join(os.path.dirname(self._path), "terminal.jsonl")
+        try:
+            _durable_append(path, orjson.dumps(record, option=orjson.OPT_SORT_KEYS))
+            return True
+        except OSError:
             return False
 
     def read_all(self) -> List[DecisionTelemetry]:
@@ -376,6 +615,19 @@ class TelemetryStore:
 # --------------------------------------------------------------------------- #
 # compute_store_hash — deterministic content hash for experiment config
 # --------------------------------------------------------------------------- #
+def _without_wall_clock(value: Any) -> Any:
+    """Remove non-behavioural wall-clock fields from content-addressing."""
+    if isinstance(value, dict):
+        return {
+            key: _without_wall_clock(item)
+            for key, item in value.items()
+            if key not in ("timestamp", "updated_at")
+        }
+    if isinstance(value, list):
+        return [_without_wall_clock(item) for item in value]
+    return value
+
+
 def _canonical_bytes(path: str, kind: str) -> bytes:
     raw = _read_bytes(path)
     if not raw:
@@ -386,7 +638,7 @@ def _canonical_bytes(path: str, kind: str) -> bytes:
             for line in raw.splitlines():
                 line = line.strip()
                 if line:
-                    docs.append(orjson.loads(line))
+                    docs.append(_without_wall_clock(orjson.loads(line)))
             # Stable order by first available id field.
             docs.sort(
                 key=lambda d: str(
@@ -401,7 +653,21 @@ def _canonical_bytes(path: str, kind: str) -> bytes:
                 orjson.dumps(d, option=orjson.OPT_SORT_KEYS) for d in docs
             )
         else:  # json
-            return orjson.dumps(orjson.loads(raw), option=orjson.OPT_SORT_KEYS)
+            data = _without_wall_clock(orjson.loads(raw))
+            if isinstance(data, list):
+                data.sort(
+                    key=lambda d: (
+                        str(
+                            d.get("skill_id")
+                            or d.get("guide_id")
+                            or d.get("episode_id")
+                            or ""
+                        )
+                        if isinstance(d, dict)
+                        else str(d)
+                    )
+                )
+            return orjson.dumps(data, option=orjson.OPT_SORT_KEYS)
     except (orjson.JSONDecodeError, ValueError, TypeError):
         # Fall back to raw bytes if the file is not parseable.
         return raw
@@ -428,6 +694,9 @@ def compute_store_hash(store_dir: str) -> str:
 
 __all__ = [
     "ReadOnlyError",
+    "StoreSchemaError",
+    "StoreHashMismatchError",
+    "StoreMutationError",
     "EpisodeStore",
     "GuideStore",
     "SkillStore",

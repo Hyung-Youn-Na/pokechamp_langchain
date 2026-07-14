@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import json
+from types import SimpleNamespace
 
 from .memory_helpers import make_skill, make_snapshot, write_store
 
@@ -124,6 +126,8 @@ def test_per_battle_summary_aggregation(tmp_path):
     assert summary["memory_decisions_total"] == 2
     assert summary["memory_l5_hit_rate"] == 0.5  # 1 of 2 had skills
     assert summary["memory_failopen_count"] == 0
+    assert summary["memory_max_tokens_per_decision"] <= 600
+    assert summary["token_ceiling_violations"] == 0
 
 
 def test_record_decision_is_fail_open(tmp_path):
@@ -140,3 +144,35 @@ def test_record_decision_is_fail_open(tmp_path):
     snap = make_snapshot()
     ctx = service.retrieve(snap)
     assert service.record_decision(snap, ctx) is False  # must not raise
+
+
+def test_terminal_telemetry_uses_abstract_battle_private_format(tmp_path):
+    service = _populated_service(tmp_path)
+    battle = SimpleNamespace(
+        _format="gen9ou",
+        battle_tag="battle-terminal",
+        turn=7,
+        teampreview=False,
+        force_switch=False,
+        active_pokemon=SimpleNamespace(
+            species="Dragonite", current_hp_fraction=0.5, fainted=False
+        ),
+        opponent_active_pokemon=SimpleNamespace(
+            species="Kingambit", moves={}, ability=None
+        ),
+        opponent_team={},
+        team={},
+        weather={},
+        fields={},
+        side_conditions={},
+        opponent_side_conditions={},
+        available_moves=[],
+        available_switches=[],
+        can_tera=False,
+        can_dynamax=False,
+    )
+    assert service.record_terminal(battle, {"outcome": "loss", "turns": 7})
+    terminal_path = tmp_path / "tel" / "terminal.jsonl"
+    row = json.loads(terminal_path.read_text(encoding="utf-8").strip())
+    assert row["battle_format"] == "gen9ou"
+    assert row["snapshot"]["battle_format"] == "gen9ou"

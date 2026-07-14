@@ -257,14 +257,22 @@ def test_langchain_cloud_client_gets_request_timeout(monkeypatch):
         captured.update(kwargs)
         return object()
 
-    monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
+    monkeypatch.setenv("OLLAMA_API_KEY", "test-key")
     monkeypatch.setenv("POKECHAMP_OLLAMA_CLOUD_REQUEST_TIMEOUT_SECONDS", "123")
     monkeypatch.setattr("pokechamp.langchain_backend.ollama.Client", build_client)
 
     _ollama_client_for_model("glm-5.1:cloud")
 
-    assert captured["host"] == "http://localhost:11434"
+    assert captured["host"] == "https://ollama.com"
+    assert captured["headers"] == {"Authorization": "Bearer test-key"}
     assert captured["timeout"] == 123.0
+
+
+def test_langchain_cloud_target_refuses_local_fallback(monkeypatch):
+    monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
+
+    with pytest.raises(RuntimeError, match="requires OLLAMA_API_KEY"):
+        _ollama_client_for_model("glm-5.1:cloud")
 
 
 def test_legacy_cloud_client_gets_request_timeout(monkeypatch):

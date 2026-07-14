@@ -1,0 +1,726 @@
+"""Durable, identity-pinned LLM authoring for offline evolution.
+
+The live battle process never imports this module. Every model response is
+installed durably before JSON parsing, so a crash or parser failure cannot
+erase the material that produced a gate decision.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any, Mapping, Protocol, Sequence
+
+from .artifacts import (
+    atomic_write_json,
+    canonical_json_bytes,
+    read_json,
+    sha256_bytes,
+    sha256_file,
+)
+from .models import Assignment, BattleArtifact, ReplayVerdict
+from .postbattle import ArtifactAuthor
+from .gates import hydrate_mistake_public_evidence
+
+
+class AuthoringError(RuntimeError):
+    pass
+
+
+def canonical_backend_spec(value: str) -> str:
+    """Map legacy slash/bare gameplay specs to LangChain provider specs."""
+
+    raw = str(value or "").strip()
+    if not raw:
+        raise AuthoringError("model backend is required")
+    if raw.startswith("ollama/"):
+        return "ollama:" + raw.removeprefix("ollama/")
+    if raw.startswith("google/"):
+        return "google_genai:" + raw.removeprefix("google/")
+    if raw.startswith("openai/"):
+        return "openai:" + raw.removeprefix("openai/")
+    if raw.startswith("openrouter/"):
+        return "openrouter:" + raw.removeprefix("openrouter/")
+    if ":" in raw:
+        return raw
+    if "gemini" in raw.lower():
+        return f"google_genai:{raw}"
+    if raw.lower().startswith("gpt-"):
+        return f"openai:{raw}"
+    if "/" in raw:
+        return f"openrouter:{raw}"
+    raise AuthoringError(f"ambiguous model backend: {value!r}")
+
+
+def backbone_family(value: str) -> str:
+    spec = canonical_backend_spec(value).lower()
+    provider, model = spec.split(":", 1)
+    model = re.sub(r":cloud$", "", model)
+    return f"{provider}:{model}"
+
+
+def assert_same_backbone(author_backend: str, gameplay_backend: str) -> None:
+    author_family = backbone_family(author_backend)
+    gameplay_family = backbone_family(gameplay_backend)
+    if author_family != gameplay_family:
+        raise AuthoringError(
+            "author/gameplay backbone mismatch: "
+            f"{author_family!r} != {gameplay_family!r}"
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ModelIdentity:
+    backend: str
+    model_version: str
+    temperature: float
+    prompt_hash: str
+
+    def __post_init__(self) -> None:
+        canonical_backend_spec(self.backend)
+        if not self.model_version or not self.prompt_hash:
+            raise AuthoringError("model_version and prompt_hash are required")
+        if not (0.0 <= self.temperature <= 2.0):
+            raise AuthoringError("temperature must be between 0 and 2")
+
+    @property
+    def canonical_backend(self) -> str:
+        return canonical_backend_spec(self.backend)
+
+    @property
+    def family(self) -> str:
+        return backbone_family(self.backend)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "backend": self.canonical_backend,
+            "backbone_family": self.family,
+            "model_version": self.model_version,
+            "temperature": self.temperature,
+            "prompt_hash": self.prompt_hash,
+        }
+
+
+class JsonTextModel(Protocol):
+    def invoke_json(self, system_prompt: str, user_prompt: str) -> str:
+        pass
+
+
+class LangChainJsonTextModel:
+    """Lazy adapter around the repository's unified LangChain backend."""
+
+    def __init__(self, identity: ModelIdentity, *, max_tokens: int = 4096) -> None:
+        from pokechamp.langchain_backend import LangChainBackend
+
+        self._backend = LangChainBackend(
+            identity.canonical_backend,
+            temperature=identity.temperature,
+            max_tokens=max_tokens,
+        )
+        self._temperature = identity.temperature
+        self._max_tokens = max_tokens
+
+    def invoke_json(self, system_prompt: str, user_prompt: str) -> str:
+        output, _json_flag, _raw = self._backend.get_LLM_action(
+            system_prompt,
+            user_prompt,
+            temperature=self._temperature,
+            json_format=True,
+            max_tokens=self._max_tokens,
+        )
+        return str(output)
+
+
+class DurableResponseStore:
+    """Write-once response cache and audit ledger for one assignment."""
+
+    SCHEMA = "pokechamp-evolution-model-response-v1"
+
+    def __init__(self, root: Path | str, identity: ModelIdentity) -> None:
+        self.root = Path(root)
+        self.identity = identity
+
+    def _validated_record(
+        self,
+        path: Path,
+        *,
+        expected_key: str | None = None,
+        expected_input_sha256: str | None = None,
+    ) -> Mapping[str, Any]:
+        if not path.is_file() or path.is_symlink():
+            raise AuthoringError(f"invalid raw response record: {path}")
+        value = read_json(path)
+        if (
+            not isinstance(value, Mapping)
+            or value.get("schema") != self.SCHEMA
+            or value.get("identity") != self.identity.to_dict()
+            or (expected_key is not None and value.get("key") != expected_key)
+            or (
+                expected_input_sha256 is not None
+                and value.get("input_sha256") != expected_input_sha256
+            )
+        ):
+            raise AuthoringError(f"durable model response identity mismatch: {path}")
+        raw = value.get("raw_response")
+        if not isinstance(raw, str) or value.get("raw_response_sha256") != sha256_bytes(
+            raw.encode("utf-8")
+        ):
+            raise AuthoringError(f"durable model response digest mismatch: {path}")
+        return value
+
+    def get_or_invoke(
+        self,
+        key: str,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        model: JsonTextModel,
+    ) -> str:
+        safe = "".join(char if char.isalnum() or char in "-_" else "_" for char in key)
+        if not safe:
+            raise AuthoringError("empty model-response key")
+        path = self.root / f"{safe}.json"
+        prompt_digest = sha256_bytes(
+            canonical_json_bytes(
+                {"system_prompt": system_prompt, "user_prompt": user_prompt}
+            )
+        )
+        if path.exists():
+            record = self._validated_record(
+                path,
+                expected_key=key,
+                expected_input_sha256=prompt_digest,
+            )
+            return record["raw_response"]
+        raw = str(model.invoke_json(system_prompt, user_prompt))
+        record = {
+            "schema": self.SCHEMA,
+            "key": key,
+            "identity": self.identity.to_dict(),
+            "input_sha256": prompt_digest,
+            "raw_response": raw,
+            "raw_response_sha256": sha256_bytes(raw.encode("utf-8")),
+        }
+        atomic_write_json(path, record, exclusive=True)
+        return raw
+
+    def audit_records(self) -> list[dict[str, Any]]:
+        records: list[dict[str, Any]] = []
+        if not self.root.exists():
+            return records
+        for path in sorted(self.root.glob("*.json")):
+            value = self._validated_record(path)
+            records.append(
+                {
+                    "filename": path.name,
+                    "sha256": sha256_file(path),
+                    "key": str(value.get("key", "")),
+                    "identity": dict(value.get("identity", {})),
+                    "input_sha256": str(value.get("input_sha256", "")),
+                    "raw_response_sha256": str(value.get("raw_response_sha256", "")),
+                }
+            )
+        return records
+
+
+def _parse_json_object(raw: str, label: str) -> dict[str, Any]:
+    def reject_constant(value: str) -> None:
+        raise ValueError(f"non-finite JSON number: {value}")
+
+    try:
+        value = json.loads(raw, parse_constant=reject_constant)
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise AuthoringError(f"{label} response is not exact JSON") from exc
+    if not isinstance(value, dict):
+        raise AuthoringError(f"{label} response is not a JSON object")
+    return value
+
+
+def _judge_response_types_valid(value: Mapping[str, Any]) -> bool:
+    return (
+        all(
+            type(value.get(key)) is bool
+            for key in ("parse_valid", "legal", "helpful", "hard_harm")
+        )
+        and isinstance(value.get("action_id"), str)
+        and isinstance(value.get("detail"), str)
+    )
+
+
+class DurableModelAuthor:
+    """LLM critic/consolidator with deterministic episode construction."""
+
+    def __init__(
+        self,
+        *,
+        model: JsonTextModel,
+        identity: ModelIdentity,
+        response_store: DurableResponseStore,
+    ) -> None:
+        self.model = model
+        self.identity = identity
+        self.responses = response_store
+        self.base = ArtifactAuthor()
+        self._battle_response: dict[str, Any] | None = None
+        self._attempt = 1
+
+    def set_postrun_attempt(self, attempt: int) -> None:
+        if attempt <= 0:
+            raise ValueError("postrun attempt must be positive")
+        if attempt != self._attempt:
+            self._battle_response = None
+        self._attempt = attempt
+
+    def assert_gameplay_backbone(self, gameplay_backend: str) -> None:
+        assert_same_backbone(self.identity.backend, gameplay_backend)
+
+    def _invoke_battle(
+        self, artifact: BattleArtifact, assignment: Assignment
+    ) -> dict[str, Any]:
+        if self._battle_response is not None:
+            return self._battle_response
+        system = (
+            "You are a Pokemon post-battle critic. Use only the supplied public "
+            "states and legal actions. Return exact JSON with keys "
+            "segment_annotations (array) and candidate_skill (object or null). "
+            "At most one candidate, citing exactly one segment that has a nonempty "
+            "publicly judgeable mistake and correction. For every such annotation, "
+            "cite actual_action_id plus at least one exact first-level field under "
+            "public_snapshot or next_public_snapshot in public_evidence_paths; give "
+            "that segment high importance so it is retained. Never infer hidden "
+            "item, ability, move, "
+            "or Tera. Do not emit counters, gate history, provenance, or experience "
+            "indices; those fields are system-owned."
+        )
+        user = json.dumps(
+            {
+                "assignment": assignment.to_dict(),
+                "battle": artifact.to_dict(),
+                "response_contract": {
+                    "segment_annotations": [
+                        {
+                            "segment_id": "string",
+                            "mistake": "string",
+                            "correction": "string",
+                            "public_evidence_paths": [
+                                "actual_action_id",
+                                "public_snapshot.my_plan",
+                            ],
+                            "importance": "number",
+                        }
+                    ],
+                    "candidate_skill": "object with these fields, or null",
+                    "candidate_skill_fields": {
+                        "skill_id": "string",
+                        "name": "string",
+                        "category": "string",
+                        "priority": "finite number",
+                        "confidence": "finite number",
+                        "status": "candidate",
+                        "trigger": "non-wildcard typed public trigger object",
+                        "policy": "string",
+                        "content": "same policy string",
+                        "evidence_decision_ids": ["exactly one annotated segment_id"],
+                        "supersedes_skill_ids": ["optional existing skill IDs"],
+                    },
+                },
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        raw = self.responses.get_or_invoke(
+            f"author-battle-attempt-{self._attempt}",
+            system_prompt=system,
+            user_prompt=user,
+            model=self.model,
+        )
+        self._battle_response = _parse_json_object(raw, "author-battle")
+        return self._battle_response
+
+    def _provenance(self, artifact: BattleArtifact) -> dict[str, Any]:
+        return {
+            "schema_version": 2,
+            "format": "pokechamp-memory-v2",
+            "model": self.identity.canonical_backend,
+            "model_version": self.identity.model_version,
+            "temperature": self.identity.temperature,
+            "prompt_hash": self.identity.prompt_hash,
+            "prompt_algo": "postbattle-critic",
+            "source_battle_tag": artifact.battle_tag,
+            "source": "evolved",
+            "public_info_mask": str(artifact.provenance.get("public_info_mask", "")),
+        }
+
+    def build_episode(
+        self, artifact: BattleArtifact, assignment: Assignment
+    ) -> Mapping[str, Any]:
+        response = self._invoke_battle(artifact, assignment)
+        annotations = response.get("segment_annotations", ())
+        if not isinstance(annotations, Sequence) or isinstance(
+            annotations, (str, bytes)
+        ):
+            raise AuthoringError("segment_annotations must be an array")
+        by_id: dict[str, Mapping[str, Any]] = {}
+        for item in annotations:
+            if (
+                not isinstance(item, Mapping)
+                or not isinstance(item.get("segment_id"), str)
+                or not item["segment_id"]
+                or not isinstance(item.get("mistake"), str)
+                or not isinstance(item.get("correction"), str)
+                or not isinstance(item.get("public_evidence_paths", ()), list)
+                or any(
+                    not isinstance(path, str) or not path
+                    for path in item.get("public_evidence_paths", ())
+                )
+                or len(set(item.get("public_evidence_paths", ())))
+                != len(item.get("public_evidence_paths", ()))
+                or isinstance(item.get("importance"), bool)
+                or not isinstance(item.get("importance"), (int, float))
+                or not math.isfinite(float(item["importance"]))
+            ):
+                raise AuthoringError("invalid segment annotation")
+            segment_id = str(item["segment_id"])
+            if segment_id in by_id:
+                raise AuthoringError("duplicate segment annotation")
+            by_id[segment_id] = item
+        known = {str(item.get("segment_id", "")) for item in artifact.decision_segments}
+        if set(by_id) - known:
+            raise AuthoringError("annotation references unknown public decision")
+        segments: list[dict[str, Any]] = []
+        for source in artifact.decision_segments:
+            segment = dict(source)
+            annotation = by_id.get(str(segment.get("segment_id", "")), {})
+            segment["mistake"] = str(annotation.get("mistake", ""))
+            segment["correction"] = str(annotation.get("correction", ""))
+            if annotation:
+                segment["importance"] = float(annotation["importance"])
+                try:
+                    segment["mistake_public_evidence"] = (
+                        hydrate_mistake_public_evidence(
+                            segment,
+                            tuple(annotation.get("public_evidence_paths", ())),
+                        )
+                    )
+                except ValueError as exc:
+                    raise AuthoringError(
+                        "invalid segment public evidence paths"
+                    ) from exc
+            else:
+                segment["mistake_public_evidence"] = {}
+            segments.append(segment)
+        annotated_artifact = replace(artifact, decision_segments=tuple(segments))
+        episode = dict(self.base.build_episode(annotated_artifact, assignment))
+        episode["provenance"] = self._provenance(artifact)
+        return episode
+
+    def propose_skill(
+        self,
+        artifact: BattleArtifact,
+        episode: Mapping[str, Any],
+        assignment: Assignment,
+    ) -> Mapping[str, Any] | None:
+        candidate = self._invoke_battle(artifact, assignment).get("candidate_skill")
+        if candidate is None:
+            return None
+        if not isinstance(candidate, Mapping):
+            raise AuthoringError("candidate_skill must be an object or null")
+        result = dict(candidate)
+        result["provenance"] = self._provenance(artifact)
+        return result
+
+    def consolidate_guide(
+        self,
+        episodes: Sequence[Mapping[str, Any]],
+        artifact: BattleArtifact,
+        assignment: Assignment,
+    ) -> Mapping[str, Any] | None:
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for episode in episodes:
+            episode_id = str(episode.get("episode_id", ""))
+            if not episode_id:
+                continue
+            segments = [
+                segment
+                for segment in episode.get("decision_segments", ())
+                if isinstance(segment, Mapping)
+            ]
+            keys = {str(episode.get("matchup_key", ""))}
+            keys.update(str(segment.get("matchup_key", "")) for segment in segments)
+            for matchup_key in sorted(key for key in keys if key):
+                compact_segments: list[dict[str, Any]] = []
+                for segment in segments:
+                    if str(segment.get("matchup_key", "")) != matchup_key:
+                        continue
+                    public = segment.get("public_snapshot", {})
+                    next_public = segment.get("next_public_snapshot", {})
+                    compact_segments.append(
+                        {
+                            "segment_id": str(segment.get("segment_id", "")),
+                            "turn": int(segment.get("turn", 0)),
+                            "public": {
+                                key: public.get(key)
+                                for key in (
+                                    "active_species",
+                                    "opponent_active_species",
+                                    "weather",
+                                    "terrain",
+                                    "own_hazards",
+                                    "opponent_hazards",
+                                    "can_tera",
+                                    "tera_used",
+                                    "my_plan",
+                                    "opponent_win_condition",
+                                )
+                            },
+                            "legal_action_ids": list(
+                                segment.get("legal_action_ids", ())
+                            ),
+                            "actual_action_id": str(
+                                segment.get("actual_action_id", "")
+                            ),
+                            "next_public": {
+                                key: next_public.get(key)
+                                for key in (
+                                    "active_species",
+                                    "opponent_active_species",
+                                    "own_hazards",
+                                    "opponent_hazards",
+                                )
+                            },
+                            "mistake": str(segment.get("mistake", "")),
+                            "correction": str(segment.get("correction", "")),
+                        }
+                    )
+                grouped.setdefault(matchup_key, []).append(
+                    {
+                        "episode_id": episode_id,
+                        "won": bool(episode.get("won", False)),
+                        "terminal_reason": str(episode.get("terminal_reason", "")),
+                        "segments": compact_segments,
+                    }
+                )
+        eligible = {
+            key: sorted(rows, key=lambda row: row["episode_id"])
+            for key, rows in sorted(grouped.items())
+            if len({row["episode_id"] for row in rows}) >= 3
+        }
+        if not eligible:
+            return None
+        system = (
+            "Consolidate a Pokemon matchup guide using only the supplied public "
+            'episodes. Return exact JSON: {"guide_candidate": object|null}. '
+            "Cite at least three source_episode_ids."
+        )
+        user = json.dumps(
+            {
+                "assignment": assignment.to_dict(),
+                "eligible_directional_matchups": eligible,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        raw = self.responses.get_or_invoke(
+            f"author-guide-attempt-{self._attempt}",
+            system_prompt=system,
+            user_prompt=user,
+            model=self.model,
+        )
+        candidate = _parse_json_object(raw, "author-guide").get("guide_candidate")
+        if candidate is None:
+            return None
+        if not isinstance(candidate, Mapping):
+            raise AuthoringError("guide_candidate must be an object or null")
+        result = dict(candidate)
+        key = str(result.get("matchup_key", ""))
+        source_ids = {str(item) for item in result.get("source_episode_ids", ())}
+        eligible_ids = {row["episode_id"] for row in eligible.get(key, ())}
+        if (
+            key not in eligible
+            or len(source_ids) < 3
+            or not source_ids.issubset(eligible_ids)
+        ):
+            raise AuthoringError(
+                "guide source IDs/key do not match an eligible directional group"
+            )
+        result["provenance"] = self._provenance(artifact)
+        return result
+
+    def audit_records(self) -> Sequence[Mapping[str, Any]]:
+        return self.responses.audit_records()
+
+
+class DurableModelReplayJudge:
+    """Three-call same-state judge that retains every unparsed response."""
+
+    def __init__(
+        self,
+        *,
+        model: JsonTextModel,
+        identity: ModelIdentity,
+        response_store: DurableResponseStore,
+    ) -> None:
+        self.model = model
+        self.identity = identity
+        self.responses = response_store
+        self._attempt = 1
+
+    def set_postrun_attempt(self, attempt: int) -> None:
+        if attempt <= 0:
+            raise ValueError("postrun attempt must be positive")
+        self._attempt = attempt
+
+    def assert_gameplay_backbone(self, gameplay_backend: str) -> None:
+        assert_same_backbone(self.identity.backend, gameplay_backend)
+
+    def evaluate(
+        self,
+        candidate: Mapping[str, Any],
+        evidence: Mapping[str, Any],
+        replicate: int,
+    ) -> ReplayVerdict:
+        system = (
+            "Re-decide the supplied Pokemon public source state with the candidate "
+            "policy. Return exact JSON with action_id, parse_valid, legal, helpful, "
+            "hard_harm, detail. Select only a listed legal action."
+        )
+        user = json.dumps(
+            {"candidate": dict(candidate), "evidence": dict(evidence)},
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        raw = self.responses.get_or_invoke(
+            f"b3-attempt-{self._attempt}-{replicate}",
+            system_prompt=system,
+            user_prompt=user,
+            model=self.model,
+        )
+        try:
+            value = _parse_json_object(raw, f"b3-{replicate}")
+        except AuthoringError as exc:
+            return ReplayVerdict(
+                False,
+                False,
+                False,
+                False,
+                detail=str(exc),
+                raw_response=raw,
+                identity=self.identity.to_dict(),
+            )
+        if not _judge_response_types_valid(value):
+            return ReplayVerdict(
+                False,
+                False,
+                False,
+                False,
+                detail="malformed judge response types",
+                raw_response=raw,
+                identity=self.identity.to_dict(),
+            )
+        legal_actions = {
+            str(action_id)
+            for segment in evidence.values()
+            if isinstance(segment, Mapping)
+            for action_id in segment.get("legal_action_ids", ())
+        }
+        action_id = str(value.get("action_id", ""))
+        legal = value["legal"] and action_id in legal_actions
+        return ReplayVerdict(
+            parse_valid=value["parse_valid"],
+            legal=legal,
+            helpful=value["helpful"],
+            hard_harm=value["hard_harm"],
+            action_id=action_id,
+            detail=str(value.get("detail", "")),
+            raw_response=raw,
+            identity=self.identity.to_dict(),
+        )
+
+    def evaluate_exposure(
+        self,
+        skill: Mapping[str, Any],
+        segment: Mapping[str, Any],
+        artifact: BattleArtifact,
+    ) -> ReplayVerdict:
+        """Judge one actual, trigger-matching probation exposure."""
+
+        system = (
+            "Audit whether the retrieved probation policy helped the executed "
+            "Pokemon decision, using only the public transition and terminal "
+            "outcome. Return exact JSON with action_id, parse_valid, legal, "
+            "helpful, hard_harm, detail. action_id must be the executed action."
+        )
+        user = json.dumps(
+            {
+                "skill": dict(skill),
+                "decision_segment": dict(segment),
+                "battle_outcome": artifact.outcome,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        key = (
+            f"exposure-attempt-{self._attempt}-"
+            f"{skill.get('skill_id', '')}-{segment.get('segment_id', '')}"
+        )
+        raw = self.responses.get_or_invoke(
+            key,
+            system_prompt=system,
+            user_prompt=user,
+            model=self.model,
+        )
+        try:
+            value = _parse_json_object(raw, "probation-exposure")
+        except AuthoringError as exc:
+            return ReplayVerdict(
+                False,
+                False,
+                False,
+                False,
+                detail=str(exc),
+                raw_response=raw,
+                identity=self.identity.to_dict(),
+            )
+        if not _judge_response_types_valid(value):
+            return ReplayVerdict(
+                False,
+                False,
+                False,
+                False,
+                detail="malformed judge response types",
+                raw_response=raw,
+                identity=self.identity.to_dict(),
+            )
+        action_id = str(value.get("action_id", ""))
+        actual_action = str(segment.get("actual_action_id", ""))
+        legal_actions = {str(item) for item in segment.get("legal_action_ids", ())}
+        legal = (
+            value["legal"] and action_id == actual_action and action_id in legal_actions
+        )
+        return ReplayVerdict(
+            parse_valid=value["parse_valid"],
+            legal=legal,
+            helpful=value["helpful"],
+            hard_harm=value["hard_harm"],
+            action_id=action_id,
+            detail=str(value.get("detail", "")),
+            raw_response=raw,
+            identity=self.identity.to_dict(),
+        )
+
+
+__all__ = [
+    "AuthoringError",
+    "DurableModelAuthor",
+    "DurableModelReplayJudge",
+    "DurableResponseStore",
+    "JsonTextModel",
+    "LangChainJsonTextModel",
+    "ModelIdentity",
+    "assert_same_backbone",
+    "backbone_family",
+    "canonical_backend_spec",
+]

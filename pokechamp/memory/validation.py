@@ -89,15 +89,24 @@ def assert_snapshot_no_oracle(snapshot: Optional[Dict[str, Any]]) -> None:
 
 
 def assert_episode_no_oracle_fields(ep: BattleEpisode) -> None:
-    """Reject oracle-only values in an episode's public-state summary.
+    """Reject oracle-only values in all embedded episode public state.
 
     The episode's own ``won`` / ``terminal_reason`` are *legitimate* outcome
     fields (a finished battle's result is public) and are never scanned.
-    Only the embedded public state — ``public_snapshot_summary`` — is scanned,
-    recursively, for forbidden battle fields or ``oracle_``-prefixed keys.
+    The summary and each decision segment's source/next public snapshots are
+    scanned recursively for forbidden battle fields or ``oracle_`` keys.
     A clean episode passes silently.
     """
     bad = _find_forbidden(ep.public_snapshot_summary)
+    for index, segment in enumerate(ep.decision_segments):
+        bad.extend(
+            f"decision_segments[{index}].public_snapshot.{path}"
+            for path in _find_forbidden(segment.public_snapshot)
+        )
+        bad.extend(
+            f"decision_segments[{index}].next_public_snapshot.{path}"
+            for path in _find_forbidden(segment.next_public_snapshot)
+        )
     if bad:
         raise OracleLeakError(f"forbidden fields in episode summary: {sorted(bad)}")
 

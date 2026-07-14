@@ -39,6 +39,7 @@ def test_missing_store_dir_yields_empty_context(tmp_path):
         model="t",
         prompt_algo="react",
         source="seed",
+        strict_schema=False,
     )
     ctx = service.retrieve(make_snapshot())
     assert ctx.is_empty
@@ -112,6 +113,7 @@ def test_retrieve_never_raises_on_mixed_missing_and_corrupt(tmp_path):
         model="t",
         prompt_algo="react",
         source="seed",
+        strict_schema=False,
     )
     ctx = service.retrieve(make_snapshot())  # must not raise
     assert ctx.is_empty

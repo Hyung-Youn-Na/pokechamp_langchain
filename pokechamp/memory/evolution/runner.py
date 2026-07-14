@@ -1,0 +1,941 @@
+"""N=1 subprocess battle-runner contract for evolution assignments."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Mapping, Protocol
+
+from .artifacts import fsync_directory, read_json
+from .models import Assignment, BattleArtifact, RunnerPaths
+from .snapshots import SnapshotRepository
+
+
+class RunnerError(RuntimeError):
+    pass
+
+
+class PreActionTransportError(RunnerError):
+    pass
+
+
+class BattleStartedWithoutResultError(RunnerError):
+    pass
+
+
+class RunnerContractError(RunnerError):
+    pass
+
+
+class BattleRunner(Protocol):
+    def run(self, assignment: Assignment, paths: RunnerPaths) -> BattleArtifact:
+        pass
+
+
+@dataclass(frozen=True, slots=True)
+class SubprocessRunnerConfig:
+    snapshot_root: Path
+    team_manifest: Path
+    script: Path = Path("scripts/battles/local_1v1_langchain.py")
+    python: str = sys.executable
+    cwd: Path = Path(".")
+    timeout_seconds: int = 4 * 60 * 60
+    memory_layers: str = "both"
+    base_args: tuple[str, ...] = ()
+    showdown_port: int | None = None
+
+
+class SubprocessBattleRunner:
+    """Launch one battle and consume runner-owned lifecycle/result artifacts."""
+
+    _RESERVED = frozenset(
+        {
+            "--N",
+            "--team_mode",
+            "--team_manifest",
+            "--team_offset",
+            "--seed",
+            "--log_dir",
+            "--memory_mode",
+            "--memory_layers",
+            "--memory_store",
+            "--memory_snapshot",
+            "--memory_experience_index",
+            "--assignment_id",
+            "--result_path",
+            "--lifecycle_path",
+        }
+    )
+
+    def __init__(self, config: SubprocessRunnerConfig) -> None:
+        self.config = config
+        self.snapshots = SnapshotRepository(config.snapshot_root)
+        overlap = self._RESERVED & {
+            str(token).split("=", 1)[0] for token in config.base_args
+        }
+        if overlap:
+            raise ValueError(
+                f"base_args contains orchestrator-owned flags: {sorted(overlap)}"
+            )
+        if config.memory_layers not in {"none", "l4", "l5", "both"}:
+            raise ValueError("invalid memory_layers")
+        if config.showdown_port is not None and not (
+            isinstance(config.showdown_port, int)
+            and not isinstance(config.showdown_port, bool)
+            and 1 <= config.showdown_port <= 65535
+        ):
+            raise ValueError("invalid showdown_port")
+
+    def build_command(self, assignment: Assignment, paths: RunnerPaths) -> list[str]:
+        parent = self.snapshots.open(assignment.parent_hash)
+        manifest = (
+            Path(assignment.manifest_path)
+            if assignment.manifest_path
+            else self.config.team_manifest
+        )
+        return [
+            self.config.python,
+            str(self.config.script),
+            *self.config.base_args,
+            "--N",
+            "1",
+            "--team_mode",
+            "fixed",
+            "--team_manifest",
+            str(manifest),
+            "--team_offset",
+            str(assignment.team_offset),
+            "--seed",
+            str(assignment.seed),
+            "--log_dir",
+            str(paths.log_dir),
+            "--memory_mode",
+            "read_only",
+            "--memory_layers",
+            self.config.memory_layers,
+            "--memory_store",
+            str(self.config.snapshot_root),
+            "--memory_snapshot",
+            parent.snapshot_hash,
+            "--memory_experience_index",
+            str(assignment.experience_index),
+            "--assignment_id",
+            assignment.assignment_id,
+            "--result_path",
+            str(paths.result_path),
+            "--lifecycle_path",
+            str(paths.lifecycle_path),
+        ]
+
+    @staticmethod
+    def lifecycle_events(path: Path) -> list[dict[str, Any]]:
+        if not path.exists():
+            return []
+        events: list[dict[str, Any]] = []
+        with path.open("r", encoding="utf-8") as stream:
+            for line_number, raw in enumerate(stream, start=1):
+                if not raw.strip():
+                    continue
+                try:
+                    value = json.loads(raw)
+                except json.JSONDecodeError as exc:
+                    raise RunnerContractError(
+                        f"invalid lifecycle JSON at {path}:{line_number}: {exc}"
+                    ) from exc
+                if not isinstance(value, dict) or not value.get("event_type"):
+                    raise RunnerContractError(
+                        f"invalid lifecycle event at {path}:{line_number}"
+                    )
+                events.append(value)
+        return events
+
+    @classmethod
+    def battle_started(cls, path: Path, assignment: Assignment | None = None) -> bool:
+        events = cls.lifecycle_events(path)
+        if assignment is not None:
+            wrong = [
+                event
+                for event in events
+                if event.get("assignment_id") != assignment.assignment_id
+            ]
+            if wrong:
+                raise RunnerContractError("lifecycle assignment mismatch")
+        return any(event.get("event_type") == "battle_started" for event in events)
+
+    @staticmethod
+    def _sha256(path: Path) -> str:
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+
+    @classmethod
+    def _artifact_path(
+        cls,
+        value: Any,
+        *,
+        label: str,
+        expected: Path,
+    ) -> Path:
+        path = cls._optional_artifact_path(
+            value,
+            label=label,
+            expected=expected,
+            required=True,
+        )
+        assert path is not None
+        return path
+
+    @classmethod
+    def _optional_artifact_path(
+        cls,
+        value: Any,
+        *,
+        label: str,
+        expected: Path,
+        required: bool,
+    ) -> Path | None:
+        if not isinstance(value, Mapping):
+            raise RunnerContractError(f"missing {label} artifact descriptor")
+        raw_path = value.get("path")
+        if not isinstance(raw_path, str) or not raw_path:
+            raise RunnerContractError(f"{label} descriptor has no path")
+        path = Path(raw_path)
+        if path.resolve(strict=False) != expected.resolve(strict=False):
+            raise RunnerContractError(f"{label} path escapes assignment log dir")
+        exists = value.get("exists")
+        if type(exists) is not bool:
+            raise RunnerContractError(f"{label} descriptor exists is malformed")
+        if not exists:
+            if value.get("bytes") != 0 or value.get("sha256") is not None:
+                raise RunnerContractError(f"{label} absent descriptor is malformed")
+            if path.exists() or path.is_symlink():
+                raise RunnerContractError(f"{label} descriptor says absent")
+            if required:
+                raise RunnerContractError(f"{label} was not durably recorded")
+            return None
+        try:
+            if path.resolve(strict=True) != expected.resolve(strict=True):
+                raise RunnerContractError(f"{label} path escapes assignment log dir")
+        except FileNotFoundError as exc:
+            raise RunnerContractError(f"missing {label}: {path}") from exc
+        if not path.is_file() or path.is_symlink():
+            raise RunnerContractError(f"invalid {label}: {path}")
+        if type(value.get("bytes")) is not int or value["bytes"] < 0:
+            raise RunnerContractError(f"{label} byte count is malformed")
+        if value.get("bytes") != path.stat().st_size:
+            raise RunnerContractError(f"{label} size mismatch")
+        digest = value.get("sha256")
+        if (
+            not isinstance(digest, str)
+            or len(digest) != 64
+            or any(char not in "0123456789abcdef" for char in digest)
+            or digest != cls._sha256(path)
+        ):
+            raise RunnerContractError(f"{label} digest mismatch")
+        return path
+
+    @staticmethod
+    def _read_jsonl_strict(path: Path) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        with path.open("r", encoding="utf-8") as stream:
+            for line_number, raw in enumerate(stream, start=1):
+                if not raw.strip():
+                    continue
+                try:
+                    value = json.loads(raw)
+                except json.JSONDecodeError as exc:
+                    raise RunnerContractError(
+                        f"invalid JSONL at {path}:{line_number}"
+                    ) from exc
+                if not isinstance(value, dict):
+                    raise RunnerContractError(
+                        f"non-object JSONL row at {path}:{line_number}"
+                    )
+                rows.append(value)
+        return rows
+
+    @staticmethod
+    def _normalise_hash(value: Any) -> str:
+        if not isinstance(value, str):
+            raise RunnerContractError("SHA-256 digest must be a string")
+        digest = value.removeprefix("sha256:")
+        if len(digest) != 64 or any(
+            character not in "0123456789abcdef" for character in digest
+        ):
+            raise RunnerContractError(f"invalid SHA-256 digest: {value!r}")
+        return digest
+
+    @staticmethod
+    def _exact_int(value: Any, label: str) -> int:
+        if type(value) is not int:
+            raise RunnerContractError(f"{label} must be an integer")
+        return value
+
+    @staticmethod
+    def _string_ids(value: Any, label: str) -> tuple[str, ...]:
+        if not isinstance(value, (list, tuple)) or any(
+            not isinstance(item, str) or not item for item in value
+        ):
+            raise RunnerContractError(f"{label} must be an array of nonempty strings")
+        return tuple(value)
+
+    @staticmethod
+    def _decision_identity(row: Mapping[str, Any]) -> tuple[str, int, int] | None:
+        tag = row.get("battle_tag")
+        turn = row.get("turn")
+        index = row.get("decision_index")
+        if (
+            not isinstance(tag, str)
+            or not tag
+            or type(turn) is not int
+            or turn < 0
+            or type(index) is not int
+            or index < 0
+        ):
+            return None
+        return tag, turn, index
+
+    @staticmethod
+    def _is_deterministic_decision(row: Mapping[str, Any]) -> bool:
+        if row.get("fallback_reason") not in {
+            "forced_single_switch",
+            "single_legal_move",
+            "single_legal_action",
+        }:
+            return False
+        if row.get("legal_action_count") != 1 or row.get("legal") is not True:
+            return False
+        actual = row.get("actual_action_id")
+        if (
+            not isinstance(actual, str)
+            or not actual
+            or row.get("proposed_action_id") != actual
+        ):
+            return False
+        fingerprint = row.get("snapshot_fingerprint")
+        prompt_hash = row.get("prompt_hash")
+        if not isinstance(fingerprint, str) or not isinstance(prompt_hash, str):
+            return False
+        expected = hashlib.sha256(
+            ("deterministic-single-action-v1\0" + fingerprint + "\0" + actual).encode(
+                "utf-8"
+            )
+        ).hexdigest()
+        return prompt_hash == expected
+
+    @staticmethod
+    def _action_target(action_id: Any) -> str:
+        if not isinstance(action_id, str) or ":" not in action_id:
+            return ""
+        return "".join(
+            character
+            for character in action_id.split(":", 1)[1].lower()
+            if character.isalnum()
+        )
+
+    @classmethod
+    def _validate_prompt_telemetry(
+        cls,
+        *,
+        artifacts: Mapping[str, Any],
+        config: Mapping[str, Any],
+        battle: Mapping[str, Any],
+        battle_tag: str,
+        decision_rows: list[dict[str, Any]],
+        log_dir: Path,
+    ) -> None:
+        claimed_log_dir = artifacts.get("log_dir")
+        if not isinstance(claimed_log_dir, str) or Path(claimed_log_dir).resolve(
+            strict=False
+        ) != log_dir.resolve(strict=False):
+            raise RunnerContractError("result artifact log_dir mismatch")
+
+        decisions = {
+            identity: row
+            for row in decision_rows
+            if (identity := cls._decision_identity(row)) is not None
+        }
+        if len(decisions) != len(decision_rows):
+            raise RunnerContractError("decision telemetry identity is malformed")
+        nondeterministic = {
+            identity: row
+            for identity, row in decisions.items()
+            if not cls._is_deterministic_decision(row)
+        }
+
+        in_turn_calls = cls._exact_int(battle.get("llm_calls"), "LLM call count")
+        if in_turn_calls < 0:
+            raise RunnerContractError("LLM call count cannot be negative")
+        llm_path = cls._optional_artifact_path(
+            artifacts.get("langgraph_llm_log"),
+            label="langgraph_llm_log",
+            expected=log_dir / "langgraph_llm_log.jsonl",
+            required=in_turn_calls > 0,
+        )
+        llm_rows = cls._read_jsonl_strict(llm_path) if llm_path is not None else []
+        if len(llm_rows) != in_turn_calls:
+            raise RunnerContractError("LangGraph prompt telemetry cardinality mismatch")
+
+        by_identity: dict[tuple[str, int, int], list[dict[str, Any]]] = {}
+        call_ids: set[tuple[tuple[str, int, int], int]] = set()
+        expected_tools: Counter[str] = Counter()
+        for row in llm_rows:
+            identity = cls._decision_identity(row)
+            if identity is None or identity not in nondeterministic:
+                raise RunnerContractError("LLM telemetry decision identity mismatch")
+            call_index = cls._exact_int(
+                row.get("llm_call_in_turn"), "LLM call-in-turn index"
+            )
+            key = (identity, call_index)
+            if call_index <= 0 or key in call_ids:
+                raise RunnerContractError("duplicate/invalid LLM call identity")
+            call_ids.add(key)
+            by_identity.setdefault(identity, []).append(row)
+            system_prompt = row.get("system_prompt")
+            user_prompt = row.get("user_prompt")
+            response = row.get("llm_response")
+            if (
+                not isinstance(system_prompt, str)
+                or not isinstance(user_prompt, str)
+                or not (system_prompt or user_prompt)
+                or not isinstance(response, str)
+            ):
+                raise RunnerContractError("LLM prompt/response telemetry is incomplete")
+            provider = row.get("provider_metadata")
+            if (
+                not isinstance(provider, Mapping)
+                or provider.get("provider_model") != "glm-5.1:cloud"
+                or provider.get("endpoint_mode") != "cloud"
+            ):
+                raise RunnerContractError("LLM provider telemetry mismatch")
+            tool_calls = row.get("tool_calls")
+            if tool_calls is not None and not isinstance(tool_calls, list):
+                raise RunnerContractError("LLM tool_calls telemetry is malformed")
+            for call in tool_calls or ():
+                if (
+                    not isinstance(call, Mapping)
+                    or not isinstance(call.get("name"), str)
+                    or not call.get("name")
+                ):
+                    raise RunnerContractError("LLM tool call is malformed")
+                expected_tools[str(call["name"])] += 1
+
+        for identity, decision in nondeterministic.items():
+            joined = by_identity.get(identity, ())
+            if not joined:
+                raise RunnerContractError("decision has no durable original prompt")
+            prompt_hash = decision.get("prompt_hash")
+            if (
+                not isinstance(prompt_hash, str)
+                or len(prompt_hash) != 64
+                or any(character not in "0123456789abcdef" for character in prompt_hash)
+            ):
+                raise RunnerContractError("decision prompt hash is malformed")
+            if (
+                not decision.get("raw_action")
+                and not decision.get("action_chosen")
+                and decision.get("fallback_used") is not True
+            ):
+                raise RunnerContractError("decision raw action telemetry is missing")
+            proposed = decision.get("proposed_action_id")
+            target = cls._action_target(proposed)
+            response_text = "".join(
+                character
+                for row in joined
+                for character in str(row.get("llm_response", "")).lower()
+                if character.isalnum()
+            )
+            if target and target not in response_text:
+                raise RunnerContractError("proposed action is absent from LLM response")
+
+        tool_path = cls._optional_artifact_path(
+            artifacts.get("langgraph_tool_log"),
+            label="langgraph_tool_log",
+            expected=log_dir / "langgraph_tool_log.jsonl",
+            required=bool(expected_tools),
+        )
+        tool_rows = cls._read_jsonl_strict(tool_path) if tool_path is not None else []
+        tool_starts: Counter[str] = Counter()
+        tool_results = 0
+        for row in tool_rows:
+            identity = cls._decision_identity(row)
+            if identity is None or identity not in nondeterministic:
+                raise RunnerContractError("tool telemetry decision identity mismatch")
+            call = row.get("tool_call")
+            if isinstance(call, Mapping):
+                name = call.get("tool")
+                if not isinstance(name, str) or not name:
+                    raise RunnerContractError("tool start telemetry is malformed")
+                tool_starts[name] += 1
+            elif "tool_result" in row:
+                tool_results += 1
+            else:
+                raise RunnerContractError("tool telemetry row is malformed")
+        if tool_starts != expected_tools or tool_results != sum(
+            expected_tools.values()
+        ):
+            raise RunnerContractError("tool telemetry cardinality mismatch")
+
+        preview_required = config.get("enable_llm_lead_selection") is True
+        preview_path = cls._optional_artifact_path(
+            artifacts.get("preview_llm_log"),
+            label="preview_llm_log",
+            expected=log_dir / "preview_llm_log.jsonl",
+            required=preview_required,
+        )
+        preview_rows = (
+            cls._read_jsonl_strict(preview_path) if preview_path is not None else []
+        )
+        if preview_required and len(preview_rows) != 1:
+            raise RunnerContractError("preview prompt telemetry cardinality mismatch")
+        if len(preview_rows) > 1:
+            raise RunnerContractError("duplicate preview prompt telemetry")
+        for row in preview_rows:
+            retry = battle.get("preview_retry")
+            if not isinstance(retry, Mapping):
+                raise RunnerContractError("preview retry telemetry is missing")
+            attempts = cls._exact_int(
+                retry.get("attempt_count"), "preview attempt count"
+            )
+            usage = row.get("attempt_usage")
+            if (
+                row.get("battle_tag") != battle_tag
+                or row.get("status") != battle.get("preview_status")
+                or row.get("attempt_count") != attempts
+                or not isinstance(usage, list)
+                or len(usage) != attempts
+                or usage != retry.get("attempt_usage")
+                or not isinstance(row.get("user_prompt"), str)
+                or not row.get("user_prompt")
+                or not isinstance(row.get("response"), str)
+            ):
+                raise RunnerContractError("preview prompt telemetry is incomplete")
+            for expected_attempt, attempt in enumerate(usage, start=1):
+                if (
+                    not isinstance(attempt, Mapping)
+                    or attempt.get("attempt") != expected_attempt
+                ):
+                    raise RunnerContractError("preview attempt telemetry is malformed")
+                for field in ("prompt_tokens", "completion_tokens"):
+                    value = attempt.get(field)
+                    if type(value) is not int or value < 0:
+                        raise RunnerContractError(
+                            "preview token telemetry is malformed"
+                        )
+                if attempt.get("error_type") is None and (
+                    attempt.get("provider_model") != "glm-5.1:cloud"
+                    or attempt.get("endpoint_mode") != "cloud"
+                ):
+                    raise RunnerContractError("preview provider telemetry mismatch")
+        if preview_required and (
+            battle.get("preview_usage_complete") is not True
+            or battle.get("token_accounting_verified") is not True
+        ):
+            raise RunnerContractError("preview/token telemetry is incomplete")
+
+    @classmethod
+    def _validate_envelope_contract(
+        cls, value: Mapping[str, Any], assignment: Assignment
+    ) -> tuple[Mapping[str, Any], Mapping[str, Any]]:
+        if value.get("schema") != "pokechamp-evolution-battle-result-v1":
+            raise RunnerContractError("unsupported battle-result schema")
+        if value.get("assignment_id") != assignment.assignment_id:
+            raise RunnerContractError("result assignment mismatch")
+        config = value.get("config")
+        battle = value.get("battle")
+        if not isinstance(config, Mapping) or not isinstance(battle, Mapping):
+            raise RunnerContractError("result config/battle object missing")
+        if battle.get("finished") is not True:
+            raise RunnerContractError("unresolved battle cannot be learned from")
+        if battle.get("memory_store_mutated") is not False:
+            raise RunnerContractError("frozen memory store mutation/failure")
+        if battle.get("team_integrity_verified") is not True:
+            raise RunnerContractError("fixed team integrity was not verified")
+        if battle.get("terminal_telemetry_recorded") is not True:
+            raise RunnerContractError("terminal public state was not recorded")
+        if config.get("memory_mode") != "read_only":
+            raise RunnerContractError("evolution battle did not use read-only memory")
+        if cls._exact_int(config.get("team_offset"), "result team offset") != (
+            assignment.team_offset
+        ):
+            raise RunnerContractError("result team offset mismatch")
+        if cls._exact_int(config.get("seed"), "result seed") != assignment.seed:
+            raise RunnerContractError("result seed mismatch")
+        parent = assignment.parent_hash.removeprefix("sha256:")
+        if cls._normalise_hash(config.get("memory_snapshot")) != parent:
+            raise RunnerContractError("result memory snapshot mismatch")
+        if cls._normalise_hash(config.get("memory_snapshot_hash")) != parent:
+            raise RunnerContractError("resolved config memory snapshot mismatch")
+        if cls._normalise_hash(battle.get("memory_snapshot_hash")) != parent:
+            raise RunnerContractError("resolved battle memory snapshot mismatch")
+        store_start = str(battle.get("memory_store_hash_start", "") or "")
+        store_end = str(battle.get("memory_store_hash_end", "") or "")
+        if not store_start or store_start != store_end:
+            raise RunnerContractError("memory store start/end hash mismatch")
+        if str(config.get("memory_store_hash_start", "") or "") != store_start:
+            raise RunnerContractError("config/battle memory store hash mismatch")
+        if (
+            cls._exact_int(
+                config.get("memory_experience_index"),
+                "result memory experience index",
+            )
+            != assignment.experience_index
+        ):
+            raise RunnerContractError("result memory experience index mismatch")
+        if assignment.manifest_hash and cls._normalise_hash(
+            config.get("team_manifest_hash")
+        ) != cls._normalise_hash(assignment.manifest_hash):
+            raise RunnerContractError("result team manifest hash mismatch")
+        fingerprint_groups = (
+            (
+                assignment.player_team_fingerprint,
+                battle.get("expected_player_team_fingerprint"),
+                battle.get("actual_player_team_fingerprint"),
+            ),
+            (
+                assignment.opponent_team_fingerprint,
+                battle.get("expected_opponent_team_fingerprint"),
+                battle.get("actual_opponent_team_fingerprint"),
+            ),
+        )
+        for assigned, expected, actual in fingerprint_groups:
+            if assigned and (
+                cls._normalise_hash(assigned) != cls._normalise_hash(expected)
+                or cls._normalise_hash(assigned) != cls._normalise_hash(actual)
+            ):
+                raise RunnerContractError("result team fingerprint mismatch")
+        return config, battle
+
+    @classmethod
+    def _from_envelope(
+        cls,
+        value: Mapping[str, Any],
+        path: Path,
+        assignment: Assignment,
+    ) -> BattleArtifact:
+        config, battle = cls._validate_envelope_contract(value, assignment)
+        artifacts = value.get("artifacts")
+        if not isinstance(artifacts, Mapping):
+            raise RunnerContractError("result artifacts object missing")
+        expected_memory = path.parent / "battle" / "memory"
+        decisions_path = cls._artifact_path(
+            artifacts.get("decisions_jsonl"),
+            label="decisions_jsonl",
+            expected=expected_memory / "decisions.jsonl",
+        )
+        terminal_path = cls._artifact_path(
+            artifacts.get("terminal_jsonl"),
+            label="terminal_jsonl",
+            expected=expected_memory / "terminal.jsonl",
+        )
+        battle_tag = str(battle.get("battle_tag", ""))
+        if not battle_tag:
+            raise RunnerContractError("battle result has no battle_tag")
+        all_rows = cls._read_jsonl_strict(decisions_path)
+        if any(str(row.get("battle_tag", "")) != battle_tag for row in all_rows):
+            raise RunnerContractError("decisions telemetry contains another battle")
+        rows = list(all_rows)
+        for row in rows:
+            cls._exact_int(row.get("turn"), "decision turn")
+            cls._exact_int(row.get("decision_index"), "decision index")
+        rows.sort(key=lambda row: (row["turn"], row["decision_index"]))
+        positions = [(row["turn"], row["decision_index"]) for row in rows]
+        if len(positions) != len(set(positions)):
+            raise RunnerContractError("duplicate decision telemetry position")
+        all_terminal_rows = cls._read_jsonl_strict(terminal_path)
+        if any(
+            str(row.get("battle_tag", "")) != battle_tag for row in all_terminal_rows
+        ):
+            raise RunnerContractError("terminal telemetry contains another battle")
+        terminal_rows = list(all_terminal_rows)
+        if not rows or len(terminal_rows) != 1:
+            raise RunnerContractError(
+                "battle decision/terminal telemetry is incomplete"
+            )
+        if terminal_rows[0].get("event_type") != "terminal":
+            raise RunnerContractError("terminal telemetry row has the wrong event type")
+        memory_summary = battle.get("memory")
+        if not isinstance(memory_summary, Mapping) or cls._exact_int(
+            memory_summary.get("memory_decisions_total"),
+            "memory decision count",
+        ) != len(rows):
+            raise RunnerContractError("decision telemetry cardinality mismatch")
+        error_counts = {
+            "memory_failopen_count": memory_summary.get("memory_failopen_count", 0),
+            "memory_retrieval_errors": battle.get("memory_retrieval_errors", 0),
+            "memory_telemetry_errors": battle.get("memory_telemetry_errors", 0),
+        }
+        if any(
+            cls._exact_int(value, label) != 0 for label, value in error_counts.items()
+        ):
+            raise RunnerContractError("memory fail-open/telemetry error in battle")
+        if any(
+            cls._exact_int(row.get("experience_index"), "telemetry experience index")
+            != assignment.experience_index
+            for row in rows + terminal_rows
+        ):
+            raise RunnerContractError("telemetry experience index mismatch")
+        cls._validate_prompt_telemetry(
+            artifacts=artifacts,
+            config=config,
+            battle=battle,
+            battle_tag=battle_tag,
+            decision_rows=rows,
+            log_dir=expected_memory.parent,
+        )
+        terminal_snapshot = terminal_rows[0].get("snapshot")
+        if not isinstance(terminal_snapshot, Mapping) or not terminal_snapshot:
+            raise RunnerContractError("terminal public snapshot missing")
+        expected_format = str(config.get("battle_format", ""))
+        if (
+            str(terminal_rows[0].get("battle_format", "")) != expected_format
+            or str(terminal_snapshot.get("battle_format", "")) != expected_format
+        ):
+            raise RunnerContractError("terminal battle format mismatch")
+        terminal_result = terminal_rows[0].get("result")
+        if not isinstance(terminal_result, Mapping) or str(
+            terminal_result.get("outcome", "")
+        ) != str(battle.get("outcome", "")):
+            raise RunnerContractError("terminal outcome mismatch")
+
+        from pokechamp.memory.models import BattleMemorySnapshot
+        from pokechamp.memory.validation import assert_snapshot_no_oracle
+
+        transitions: list[dict[str, Any]] = []
+        skill_exposures: list[dict[str, Any]] = []
+        for index, row in enumerate(rows):
+            snapshot = row.get("snapshot")
+            next_snapshot = (
+                rows[index + 1].get("snapshot")
+                if index + 1 < len(rows)
+                else terminal_snapshot
+            )
+            if not isinstance(snapshot, Mapping) or not isinstance(
+                next_snapshot, Mapping
+            ):
+                raise RunnerContractError("decision transition public snapshot missing")
+            try:
+                assert_snapshot_no_oracle(dict(snapshot))
+                assert_snapshot_no_oracle(dict(next_snapshot))
+                parsed = BattleMemorySnapshot.from_dict(dict(snapshot))
+                next_parsed = BattleMemorySnapshot.from_dict(dict(next_snapshot))
+            except Exception as exc:
+                raise RunnerContractError("invalid public decision transition") from exc
+            if (
+                str(row.get("battle_format", "")) != expected_format
+                or row.get("memory_mode") != "read_only"
+            ):
+                raise RunnerContractError("decision telemetry mode/format mismatch")
+            if (
+                parsed.battle_format != expected_format
+                or next_parsed.battle_format != expected_format
+            ):
+                raise RunnerContractError("decision battle format mismatch")
+            if (
+                parsed.battle_tag != battle_tag
+                or next_parsed.battle_tag != battle_tag
+                or parsed.experience_index != assignment.experience_index
+                or next_parsed.experience_index != assignment.experience_index
+            ):
+                raise RunnerContractError("decision snapshot provenance mismatch")
+            legal_ids = tuple(action.action_id for action in parsed.legal_actions)
+            actual = str(row.get("actual_action_id", "") or "")
+            if not legal_ids or not actual or actual not in legal_ids:
+                raise RunnerContractError("decision actual action is absent/illegal")
+            proposed = str(row.get("proposed_action_id", "") or "") or None
+            importance = 1.0
+            if row.get("fallback_used") or row.get("legal") is False:
+                importance += 3.0
+            if proposed and proposed != actual:
+                importance += 2.0
+            retrieved_skill_ids = cls._string_ids(
+                row.get("retrieved_skill_ids", []), "retrieved_skill_ids"
+            )
+            cls._string_ids(
+                row.get("retrieved_episode_ids", []), "retrieved_episode_ids"
+            )
+            segment_id = f"{battle_tag}:{row['turn']}:{row['decision_index']}"
+            transitions.append(
+                {
+                    "segment_id": segment_id,
+                    "turn": row["turn"],
+                    "decision_index": row["decision_index"],
+                    "matchup_key": parsed.matchup_key,
+                    "public_snapshot": dict(snapshot),
+                    "legal_action_ids": list(legal_ids),
+                    "proposed_action_id": proposed,
+                    "actual_action_id": actual,
+                    "next_public_snapshot": dict(next_snapshot),
+                    "next_snapshot_fingerprint": next_parsed.fingerprint(),
+                    "battle_outcome": str(battle.get("outcome", "")),
+                    "mistake": "",
+                    "correction": "",
+                    "importance": importance,
+                }
+            )
+            skill_exposures.extend(
+                {
+                    "skill_id": str(skill_id),
+                    "segment_id": segment_id,
+                    "source": "retrieval_telemetry",
+                }
+                for skill_id in retrieved_skill_ids
+            )
+        retrieved_skills = sorted(
+            {
+                str(skill_id)
+                for row in rows
+                for skill_id in cls._string_ids(
+                    row.get("retrieved_skill_ids", []), "retrieved_skill_ids"
+                )
+            }
+        )
+        retrieved_episodes = sorted(
+            {
+                str(episode_id)
+                for row in rows
+                for episode_id in cls._string_ids(
+                    row.get("retrieved_episode_ids", []), "retrieved_episode_ids"
+                )
+            }
+        )
+        provenance = dict(value.get("provenance", {}))
+        if provenance.get("model") not in (None, "", config.get("backend")):
+            raise RunnerContractError("result provenance/backend mismatch")
+        if provenance.get("prompt_algo") not in (
+            None,
+            "",
+            config.get("algorithm"),
+        ):
+            raise RunnerContractError("result provenance/prompt mismatch")
+        provenance.setdefault("model", str(config.get("backend", "")))
+        provenance.setdefault("model_version", str(config.get("backend", "")))
+        provenance.setdefault("temperature", config.get("temperature"))
+        provenance.setdefault(
+            "prompt_hash", str(config.get("prompt_contract_hash", ""))
+        )
+        flattened = {
+            "assignment_id": assignment.assignment_id,
+            "battle_tag": battle_tag,
+            "battle_format": str(config.get("battle_format", "")),
+            "outcome": str(battle.get("outcome", "")),
+            "turns": int(battle.get("turns", 0)),
+            "decision_count": len(rows),
+            "decision_segments": transitions,
+            "retrieved_skill_ids": retrieved_skills,
+            "retrieved_episode_ids": retrieved_episodes,
+            "skill_exposures": skill_exposures,
+            "provenance": provenance,
+            "raw_envelope": dict(value),
+        }
+        return BattleArtifact.from_mapping(flattened)
+
+    def _base_arg_value(self, flag: str) -> str | None:
+        tokens = list(self.config.base_args)
+        for index, token in enumerate(tokens):
+            if token == flag and index + 1 < len(tokens):
+                return str(tokens[index + 1])
+            if str(token).startswith(flag + "="):
+                return str(token).split("=", 1)[1]
+        return None
+
+    def _base_arg_present(self, flag: str) -> bool:
+        return any(
+            str(token) == flag or str(token).startswith(flag + "=")
+            for token in self.config.base_args
+        )
+
+    def read_result(self, path: Path, assignment: Assignment) -> BattleArtifact:
+        value = read_json(path)
+        if not isinstance(value, Mapping):
+            raise RunnerContractError(f"runner result is not an object: {path}")
+        if value.get("schema") != "pokechamp-evolution-battle-result-v1":
+            raise RunnerContractError(
+                "subprocess result must use the evolution envelope"
+            )
+        config = value.get("config", {})
+        expected = {
+            "backend": self._base_arg_value("--player_backend"),
+            "player_name": self._base_arg_value("--player_name"),
+            "algorithm": self._base_arg_value("--player_prompt_algo"),
+            "opponent_name": self._base_arg_value("--opponent_name"),
+            "temperature": self._base_arg_value("--temperature"),
+            "max_tokens": self._base_arg_value("--max_tokens"),
+            "max_tool_calls": self._base_arg_value("--max_tool_calls"),
+            "battle_format": self._base_arg_value("--battle_format"),
+            "memory_layers": self.config.memory_layers,
+        }
+        if not isinstance(config, Mapping) or any(
+            wanted is not None and str(config.get(key, "")) != wanted
+            for key, wanted in expected.items()
+        ):
+            raise RunnerContractError("result gameplay configuration mismatch")
+        if config.get("enable_llm_lead_selection") is not self._base_arg_present(
+            "--enable_llm_lead_selection"
+        ):
+            raise RunnerContractError("result gameplay configuration mismatch")
+        artifact = self._from_envelope(value, path, assignment)
+        if artifact.assignment_id != assignment.assignment_id:
+            raise RunnerContractError("runner result assignment mismatch")
+        if not artifact.battle_tag:
+            raise RunnerContractError("runner result has no battle_tag")
+        return artifact
+
+    def run(self, assignment: Assignment, paths: RunnerPaths) -> BattleArtifact:
+        paths.assignment_dir.mkdir(parents=True, exist_ok=True)
+        paths.log_dir.mkdir(parents=True, exist_ok=True)
+        command = self.build_command(assignment, paths)
+        environment = None
+        if self.config.showdown_port is not None:
+            environment = dict(os.environ)
+            environment["SHOWDOWN_PORT"] = str(self.config.showdown_port)
+        output_path = paths.assignment_dir / "runner.log"
+        with output_path.open("ab") as output:
+            try:
+                completed = subprocess.run(
+                    command,
+                    cwd=self.config.cwd,
+                    env=environment,
+                    stdout=output,
+                    stderr=subprocess.STDOUT,
+                    timeout=self.config.timeout_seconds,
+                    check=False,
+                )
+                returncode = completed.returncode
+            except subprocess.TimeoutExpired as exc:
+                returncode = -1
+                output.write(f"\nrunner timeout: {exc}\n".encode("utf-8"))
+            output.flush()
+            os.fsync(output.fileno())
+        fsync_directory(output_path.parent)
+
+        if paths.result_path.is_file():
+            # A terminal result remains authoritative even if later cleanup made
+            # the subprocess exit non-zero.
+            return self.read_result(paths.result_path, assignment)
+        if self.battle_started(paths.lifecycle_path, assignment):
+            raise BattleStartedWithoutResultError(
+                f"battle started but no durable result (exit={returncode})"
+            )
+        raise PreActionTransportError(
+            f"runner failed before battle start (exit={returncode})"
+        )
+
+
+__all__ = [
+    "BattleRunner",
+    "BattleStartedWithoutResultError",
+    "PreActionTransportError",
+    "RunnerContractError",
+    "RunnerError",
+    "SubprocessBattleRunner",
+    "SubprocessRunnerConfig",
+]

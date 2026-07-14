@@ -138,7 +138,10 @@ def test_decision_telemetry_snapshot_roundtrip():
     )
     rt = DecisionTelemetry.from_dict(dt.to_dict())
     assert rt.snapshot == snap
-    assert rt.snapshot["available_actions"] == ["earthquake", "extremespeed"]
+    assert rt.snapshot["available_actions"] == [
+        "move:earthquake",
+        "move:extremespeed",
+    ]
 
 
 def test_decision_telemetry_none_snapshot_roundtrip():
