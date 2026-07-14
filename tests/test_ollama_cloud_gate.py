@@ -20,6 +20,7 @@ from pokechamp.ollama_cloud_gate import (
     cloud_retry_delay_seconds,
     is_ollama_cloud_target,
     ollama_cloud_semaphore,
+    ollama_provider_model,
 )
 from pokechamp.ollama_player import OllamaPlayer
 
@@ -227,6 +228,25 @@ def test_cloud_target_detection(monkeypatch, target, api_key, expected):
     assert is_ollama_cloud_target(target) is expected
 
 
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [
+        ("glm-5.1:cloud", "glm-5.1"),
+        ("gpt-oss:120b-cloud", "gpt-oss:120b"),
+        ("ollama:glm-5.1:cloud", "glm-5.1"),
+        ("glm-5.1", "glm-5.1"),
+    ],
+)
+def test_direct_cloud_uses_provider_model_name(monkeypatch, target, expected):
+    monkeypatch.setenv("OLLAMA_API_KEY", "direct-key")
+    assert ollama_provider_model(target) == expected
+
+
+def test_local_proxy_preserves_cloud_tag(monkeypatch):
+    monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
+    assert ollama_provider_model("glm-5.1:cloud") == "glm-5.1:cloud"
+
+
 def test_default_retry_and_timeout_configuration(monkeypatch):
     monkeypatch.delenv("POKECHAMP_OLLAMA_CLOUD_LOCK_TIMEOUT_SECONDS", raising=False)
     monkeypatch.delenv("POKECHAMP_OLLAMA_CLOUD_MAX_EMPTY_RETRIES", raising=False)
@@ -296,9 +316,11 @@ class _LockCheckingClient:
     def __init__(self, lock_path):
         self.lock_path = lock_path
         self.saw_locked = False
+        self.models = []
 
     def chat(self, **kwargs):
         self.saw_locked = not _can_acquire(self.lock_path)
+        self.models.append(kwargs.get("model"))
         return SimpleNamespace(
             message=SimpleNamespace(content="ok", thinking="", tool_calls=[]),
             prompt_eval_count=1,
@@ -309,6 +331,7 @@ class _LockCheckingClient:
 def test_langchain_sdk_call_uses_shared_gate(tmp_path, monkeypatch):
     lock_path = str(tmp_path / "cloud.lock")
     monkeypatch.setenv("POKECHAMP_OLLAMA_CLOUD_LOCK_PATH", lock_path)
+    monkeypatch.setenv("OLLAMA_API_KEY", "direct-key")
     client = _LockCheckingClient(lock_path)
     monkeypatch.setattr(
         "pokechamp.langchain_backend._ollama_client_for_model",
@@ -320,11 +343,13 @@ def test_langchain_sdk_call_uses_shared_gate(tmp_path, monkeypatch):
 
     assert result.generations[0].message.content == "ok"
     assert client.saw_locked is True
+    assert client.models == ["glm-5.1"]
 
 
 def test_legacy_sdk_call_uses_shared_gate(tmp_path, monkeypatch):
     lock_path = str(tmp_path / "cloud.lock")
     monkeypatch.setenv("POKECHAMP_OLLAMA_CLOUD_LOCK_PATH", lock_path)
+    monkeypatch.setenv("OLLAMA_API_KEY", "direct-key")
     client = _LockCheckingClient(lock_path)
     player = OllamaPlayer.__new__(OllamaPlayer)
     player.model = "glm-5.1:cloud"
@@ -344,3 +369,4 @@ def test_legacy_sdk_call_uses_shared_gate(tmp_path, monkeypatch):
 
     assert response == "ok"
     assert client.saw_locked is True
+    assert client.models == ["glm-5.1"]

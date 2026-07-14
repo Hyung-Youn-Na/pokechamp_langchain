@@ -45,6 +45,7 @@ from pokechamp.ollama_cloud_gate import (
     cloud_request_timeout_seconds,
     is_ollama_cloud_target,
     ollama_cloud_semaphore,
+    ollama_provider_model,
 )
 
 # ---------------------------------------------------------------------------
@@ -210,7 +211,7 @@ class OllamaChatModel(BaseChatModel):
 
         with ollama_cloud_semaphore(self.model, label="langchain-sdk"):
             response = client.chat(
-                model=self.model,
+                model=ollama_provider_model(self.model),
                 messages=ollama_messages,
                 tools=ollama_tools,
                 options=options,

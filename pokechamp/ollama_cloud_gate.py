@@ -165,6 +165,27 @@ def is_ollama_cloud_target(target: str) -> bool:
     return tag == "cloud" or tag.endswith("-cloud")
 
 
+def ollama_provider_model(target: str) -> str:
+    """Return the model identifier expected by the selected Ollama endpoint.
+
+    Local Ollama uses proxy tags such as ``glm-5.1:cloud`` or
+    ``gpt-oss:120b-cloud``.  The direct ``https://ollama.com`` API exposes the
+    same models without the trailing cloud marker.  Preserve the local tag
+    when no API key is configured and strip only that marker for direct Cloud
+    calls.
+    """
+
+    raw = str(target or "").strip()
+    model = raw.removeprefix("ollama:")
+    if not os.getenv("OLLAMA_API_KEY", ""):
+        return model
+    if model.endswith(":cloud"):
+        model = model[: -len(":cloud")]
+    elif model.endswith("-cloud"):
+        model = model[: -len("-cloud")]
+    return model
+
+
 def _thread_states() -> dict:
     states = getattr(_THREAD_STATE, "states", None)
     if states is None:
