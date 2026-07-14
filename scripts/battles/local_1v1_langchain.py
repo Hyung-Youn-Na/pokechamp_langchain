@@ -737,6 +737,21 @@ async def main():
     preview_retry_failures = sum(
         m.get("preview_retry", {}).get("retry_success") is False for m in battle_metrics
     )
+    preview_retry_exhausted = sum(
+        bool(m.get("preview_retry", {}).get("retry_exhausted")) for m in battle_metrics
+    )
+    preview_gate_timeouts = sum(
+        bool(m.get("preview_retry", {}).get("cloud_gate_timed_out"))
+        for m in battle_metrics
+    )
+    preview_gate_wait_seconds = sum(
+        float(m.get("preview_retry", {}).get("cloud_gate_wait_seconds", 0) or 0)
+        for m in battle_metrics
+    )
+    preview_gate_hold_seconds = sum(
+        float(m.get("preview_retry", {}).get("cloud_gate_hold_seconds", 0) or 0)
+        for m in battle_metrics
+    )
     avg_elapsed = (
         sum(m["elapsed_seconds"] for m in battle_metrics) / n_battles
         if n_battles > 0
@@ -781,7 +796,9 @@ async def main():
         f"JSON Parse Failures:   {total_parse_failures}\n"
         f"Preview Empty/Retry:   {preview_first_empty}/{preview_retry_attempts} "
         f"(nonempty {preview_retry_successes}, empty/error "
-        f"{preview_retry_failures})\n"
+        f"{preview_retry_failures}, exhausted {preview_retry_exhausted})\n"
+        f"Preview Cloud Gate:    wait {preview_gate_wait_seconds:.1f}s, "
+        f"hold {preview_gate_hold_seconds:.1f}s, timeout {preview_gate_timeouts}\n"
         f"Avg Prompt Tokens:     {avg_prompt:.0f}\n"
         f"Avg Completion Tokens: {avg_completion:.0f}\n"
         f"Avg Time per Battle:   {avg_elapsed:.1f}s\n"
@@ -872,6 +889,16 @@ async def main():
             "preview_retry_attempts": preview_retry_attempts,
             "preview_retry_successes": preview_retry_successes,
             "preview_retry_failures": preview_retry_failures,
+            "preview_retry_exhausted": preview_retry_exhausted,
+            "preview_cloud_gate_timeouts": preview_gate_timeouts,
+            "preview_cloud_gate_wait_seconds": round(
+                preview_gate_wait_seconds,
+                3,
+            ),
+            "preview_cloud_gate_hold_seconds": round(
+                preview_gate_hold_seconds,
+                3,
+            ),
         },
         "battles": battle_metrics,
         "meta": build_meta(REPO, patch_file),

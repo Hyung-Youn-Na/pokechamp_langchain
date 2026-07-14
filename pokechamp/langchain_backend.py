@@ -41,6 +41,12 @@ from langchain_core.messages import (
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import BaseTool
 
+from pokechamp.ollama_cloud_gate import (
+    cloud_request_timeout_seconds,
+    is_ollama_cloud_target,
+    ollama_cloud_semaphore,
+)
+
 # ---------------------------------------------------------------------------
 # Ollama ChatModel — works with Ollama Cloud *and* local Ollama
 # ---------------------------------------------------------------------------
@@ -54,14 +60,20 @@ def _ollama_client_for_model(model: str) -> ollama.Client:
     it falls back to ``http://localhost:11434``.
     """
     ollama_api_key = os.getenv("OLLAMA_API_KEY", "")
+    client_kwargs = (
+        {"timeout": cloud_request_timeout_seconds()}
+        if is_ollama_cloud_target(model)
+        else {}
+    )
     if ollama_api_key:
         client = ollama.Client(
             host="https://ollama.com",
             headers={"Authorization": "Bearer " + ollama_api_key},
+            **client_kwargs,
         )
         print(f"[OllamaChatModel] Cloud mode — model: {model}")
     else:
-        client = ollama.Client(host="http://localhost:11434")
+        client = ollama.Client(host="http://localhost:11434", **client_kwargs)
         print(f"[OllamaChatModel] Local mode — model: {model}")
     return client
 
@@ -191,14 +203,15 @@ class OllamaChatModel(BaseChatModel):
         if "tools" in kwargs and kwargs["tools"]:
             ollama_tools = _lc_tools_to_ollama(kwargs["tools"])
 
-        response = client.chat(
-            model=self.model,
-            messages=ollama_messages,
-            tools=ollama_tools,
-            options=options,
-            think=self.think,
-            stream=False,
-        )
+        with ollama_cloud_semaphore(self.model, label="langchain-sdk"):
+            response = client.chat(
+                model=self.model,
+                messages=ollama_messages,
+                tools=ollama_tools,
+                options=options,
+                think=self.think,
+                stream=False,
+            )
 
         # Extract content
         content = ""

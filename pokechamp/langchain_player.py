@@ -24,8 +24,8 @@ Usage::
 from __future__ import annotations
 
 import json
-import os
 import re
+import time
 import traceback
 from typing import Optional
 
@@ -54,6 +54,15 @@ from pokechamp.battle_memory import (
 )
 from pokechamp.battle_tools import BattleContext, set_battle_context
 from pokechamp.llm_player import LLMPlayer
+from pokechamp.ollama_cloud_gate import (
+    OllamaCloudSemaphoreTimeout,
+    cloud_max_empty_retries,
+    cloud_request_timeout_seconds,
+    cloud_retry_delay_seconds,
+    is_ollama_cloud_target,
+    ollama_cloud_semaphore,
+)
+from pokechamp.ollama_player import OllamaPlayer
 
 
 _PREVIEW_RETRY_FIELDS = (
@@ -61,6 +70,19 @@ _PREVIEW_RETRY_FIELDS = (
     "retry_attempted",
     "retry_count",
     "retry_success",
+    "attempt_count",
+    "empty_response_count",
+    "final_response_empty",
+    "retry_exhausted",
+    "retry_limit",
+    "retry_backoff_seconds",
+    "cloud_gate_enabled",
+    "cloud_gate_acquired",
+    "cloud_gate_timed_out",
+    "cloud_gate_wait_seconds",
+    "cloud_gate_hold_seconds",
+    "cloud_gate_timeout_seconds",
+    "cloud_request_timeout_seconds",
 )
 
 
@@ -165,8 +187,10 @@ class LangChainPlayer(LLMPlayer):
                     think=True,
                 )
         except Exception as e:
-            print(f"[preview backend] could not build separate think=True "
-                  f"backend ({e}); falling back to self.llm (no thinking).")
+            print(
+                f"[preview backend] could not build separate think=True "
+                f"backend ({e}); falling back to self.llm (no thinking)."
+            )
             self.preview_llm = None
 
     def _get_chat_model(self) -> BaseChatModel:
@@ -253,10 +277,10 @@ class LangChainPlayer(LLMPlayer):
         "species, types, base stats, and possible abilities, but NOT their "
         "exact moves, items, or abilities.\n\n"
         "my_plan must describe how you win the WHOLE battle, NOT the first "
-        "turn. GOOD: \"Set Stealth Rock with Ting-Lu early, then sweep with "
+        'turn. GOOD: "Set Stealth Rock with Ting-Lu early, then sweep with '
         "Gholdengo once the opponent's special wall is removed.\" "
-        "BAD (this is one turn, not a plan): \"Lead with Ting-Lu and use "
-        "Stealth Rock.\"\n\n"
+        'BAD (this is one turn, not a plan): "Lead with Ting-Lu and use '
+        'Stealth Rock."\n\n'
         "Respond with ONLY a JSON object, no prose, no code fences:\n"
         '{"team_order": "<6-digit order, FIRST digit is your lead>", '
         '"my_plan": "<your long-term win path>", '
@@ -334,6 +358,19 @@ class LangChainPlayer(LLMPlayer):
             "retry_attempted": False,
             "retry_count": 0,
             "retry_success": None,
+            "attempt_count": 0,
+            "empty_response_count": 0,
+            "final_response_empty": None,
+            "retry_exhausted": False,
+            "retry_limit": 0,
+            "retry_backoff_seconds": 0.0,
+            "cloud_gate_enabled": False,
+            "cloud_gate_acquired": False,
+            "cloud_gate_timed_out": False,
+            "cloud_gate_wait_seconds": 0.0,
+            "cloud_gate_hold_seconds": 0.0,
+            "cloud_gate_timeout_seconds": None,
+            "cloud_request_timeout_seconds": None,
         }
 
     @staticmethod
@@ -350,13 +387,14 @@ class LangChainPlayer(LLMPlayer):
     def _is_ollama_cloud_preview_backend(preview_backend) -> bool:
         """Detect direct Cloud routing and local-daemon Cloud model tags."""
         spec = str(getattr(preview_backend, "model_spec", "") or "")
-        if not spec.startswith("ollama:"):
-            return False
-        if bool(os.getenv("OLLAMA_API_KEY", "")):
-            return True
-        model = spec[len("ollama:") :].lower()
-        tag = model.rsplit(":", 1)[-1]
-        return tag == "cloud" or tag.endswith("-cloud")
+        if spec:
+            return spec.startswith("ollama:") and is_ollama_cloud_target(spec)
+        model = str(getattr(preview_backend, "model", "") or "")
+        return (
+            isinstance(preview_backend, OllamaPlayer)
+            and bool(model)
+            and (is_ollama_cloud_target(model))
+        )
 
     def _invoke_preview_with_empty_retry(
         self,
@@ -364,12 +402,13 @@ class LangChainPlayer(LLMPlayer):
         user_prompt: str,
         retry_info: dict,
     ):
-        """Invoke teampreview and retry the identical request at most once.
+        """Hold the Cloud slot while retrying empty teampreview responses.
 
         EXP-075 targets a transport-level empty final response. Non-empty
         malformed output and exceptions retain the existing fallback policy;
         retries do not leak into ReAct/tool calls, where empty content can be
-        a valid tool-call response.
+        a valid tool-call response. The default is three additional attempts
+        with 1/2/4-second backoff, all under one outer cross-process lease.
         """
         call_kwargs = {
             "system_prompt": self._PREVIEW_SYSTEM_PROMPT,
@@ -377,26 +416,80 @@ class LangChainPlayer(LLMPlayer):
             "temperature": 0.3,
             "max_tokens": min(self._max_tokens, 8192),
         }
+        spec = str(getattr(preview_backend, "model_spec", "") or "")
+        model = str(getattr(preview_backend, "model", "") or "")
+        cloud_enabled = self._is_ollama_cloud_preview_backend(preview_backend)
+        retry_limit = cloud_max_empty_retries() if cloud_enabled else 0
+        retry_info["retry_limit"] = retry_limit
+        retry_info["cloud_request_timeout_seconds"] = (
+            cloud_request_timeout_seconds() if cloud_enabled else None
+        )
+        gate_target = (spec or model) if cloud_enabled else ""
+        gate = ollama_cloud_semaphore(
+            gate_target,
+            label="preview-retry-sequence",
+        )
+        lease = gate.lease
         try:
-            first = preview_backend.get_LLM_action(**call_kwargs)
-            response = self._preview_response(first)
-            first_empty = self._is_empty_preview_response(response)
-            retry_info["first_response_empty"] = first_empty
-            if not first_empty or not self._is_ollama_cloud_preview_backend(
-                preview_backend
-            ):
-                return response
+            try:
+                with gate as lease:
+                    retry_info["cloud_gate_enabled"] = lease.enabled
+                    retry_info["cloud_gate_acquired"] = lease.acquired
+                    retry_info["cloud_gate_wait_seconds"] = round(
+                        lease.wait_seconds,
+                        6,
+                    )
+                    retry_info["cloud_gate_timeout_seconds"] = lease.timeout_seconds
 
-            retry_info["retry_attempted"] = True
-            retry_info["retry_count"] = 1
-            retry_info["retry_success"] = False
-            print("[teampreview EXP-075] empty response; retrying once")
-            second = preview_backend.get_LLM_action(**call_kwargs)
-            response = self._preview_response(second)
-            retry_info["retry_success"] = not self._is_empty_preview_response(response)
-            return response
+                    response = None
+                    for attempt_index in range(retry_limit + 1):
+                        if attempt_index > 0:
+                            retry_info["retry_attempted"] = True
+                            retry_info["retry_count"] = attempt_index
+                            retry_info["retry_success"] = False
+                            delay = cloud_retry_delay_seconds(attempt_index)
+                            retry_info["retry_backoff_seconds"] += delay
+                            print(
+                                "[teampreview EXP-075] empty response; "
+                                f"holding Cloud slot for retry "
+                                f"{attempt_index}/{retry_limit}"
+                            )
+                            if delay > 0:
+                                time.sleep(delay)
+
+                        retry_info["attempt_count"] += 1
+                        result = preview_backend.get_LLM_action(**call_kwargs)
+                        response = self._preview_response(result)
+                        is_empty = self._is_empty_preview_response(response)
+                        retry_info["final_response_empty"] = is_empty
+                        if attempt_index == 0:
+                            retry_info["first_response_empty"] = is_empty
+                        if not is_empty:
+                            if attempt_index > 0:
+                                retry_info["retry_success"] = True
+                            return response
+
+                        retry_info["empty_response_count"] += 1
+                        if attempt_index == retry_limit:
+                            retry_info["retry_exhausted"] = cloud_enabled
+                            return response
+            except OllamaCloudSemaphoreTimeout:
+                retry_info["cloud_gate_timed_out"] = True
+                retry_info["cloud_gate_enabled"] = lease.enabled
+                retry_info["cloud_gate_acquired"] = lease.acquired
+                retry_info["cloud_gate_wait_seconds"] = round(
+                    lease.wait_seconds,
+                    6,
+                )
+                retry_info["cloud_gate_timeout_seconds"] = lease.timeout_seconds
+                raise
         finally:
-            # Both attempts accumulate on the dedicated preview backend.
+            if lease is not None:
+                retry_info["cloud_gate_hold_seconds"] = round(
+                    lease.hold_seconds,
+                    6,
+                )
+            # All attempts accumulate on the dedicated preview backend.
             # Fold once after the bounded request so no attempt is omitted or
             # counted twice in experiment token totals.
             if preview_backend is not self.llm:
@@ -552,6 +645,7 @@ class LangChainPlayer(LLMPlayer):
                 return f"/team {order}"
         except Exception as e:
             import traceback
+
             tb = traceback.format_exc()
             print(f"[teampreview 050a] Error: {e}\n{tb}")
             self._log_preview(
@@ -605,8 +699,10 @@ class LangChainPlayer(LLMPlayer):
         for i, mon in enumerate(own_team, start=1):
             pack = getattr(mon, "_own_pack_set", None)
             ability = (
-                getattr(pack, "ability", None) if pack else None
-            ) or getattr(mon, "ability", None) or "Unknown"
+                (getattr(pack, "ability", None) if pack else None)
+                or getattr(mon, "ability", None)
+                or "Unknown"
+            )
             species = getattr(mon, "species", "") or "?"
             lines.append(f"  {i}: {species} | {ability}")
         lines.append("OPPONENT TEAM (slot: species):")
@@ -616,9 +712,7 @@ class LangChainPlayer(LLMPlayer):
         lines.append("ANALYST'S DECISION:")
         lines.append(f"  team_order: {order}  (FIRST digit = lead)")
         lines.append(f"  my_plan: {seed.get('my_plan', '')}")
-        lines.append(
-            f"  opp_win_condition: {seed.get('opp_win_condition', '')}"
-        )
+        lines.append(f"  opp_win_condition: {seed.get('opp_win_condition', '')}")
         lines.append(
             "Review for internal consistency. If the plan's premise needs a "
             "teammate/condition the order does NOT put in place at the start, "
@@ -649,9 +743,7 @@ class LangChainPlayer(LLMPlayer):
         except (json.JSONDecodeError, ValueError):
             # Fallback: scan for a permutation anywhere in the text.
             m = re.search(r"\b(\d{%d})\b" % team_size, raw)
-            if m and LangChainPlayer._is_valid_team_order(
-                m.group(1), team_size
-            ):
+            if m and LangChainPlayer._is_valid_team_order(m.group(1), team_size):
                 out["consistent"] = False
                 out["revised_order"] = m.group(1)
             return out
@@ -851,9 +943,7 @@ class LangChainPlayer(LLMPlayer):
         lines = ["## Preview Analysis (structured — ground your win plan here)"]
 
         if opp_leads:
-            lines.append(
-                "\nLikely opponent leads (speed tier + role + type threat):"
-            )
+            lines.append("\nLikely opponent leads (speed tier + role + type threat):")
             for d in opp_leads:
                 roles = ", ".join(d.get("roles") or []) or "n/a"
                 lines.append(

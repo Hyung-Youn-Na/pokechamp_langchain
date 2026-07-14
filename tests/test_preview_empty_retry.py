@@ -8,12 +8,26 @@ from unittest.mock import patch
 
 import pytest
 
+from pokechamp.langchain_backend import LangChainBackend
 from pokechamp.langchain_player import LangChainPlayer
+from pokechamp.ollama_cloud_gate import OllamaCloudSemaphoreTimeout
+from pokechamp.ollama_player import OllamaPlayer
 
 
 VALID_PREVIEW = (
     '{"team_order":"123456","my_plan":"pressure",' '"opp_win_condition":"setup"}'
 )
+
+
+@pytest.fixture(autouse=True)
+def _cloud_retry_config(monkeypatch, tmp_path):
+    monkeypatch.setenv(
+        "POKECHAMP_OLLAMA_CLOUD_LOCK_PATH",
+        str(tmp_path / "cloud.lock"),
+    )
+    monkeypatch.setenv("POKECHAMP_OLLAMA_CLOUD_LOCK_TIMEOUT_SECONDS", "5")
+    monkeypatch.setenv("POKECHAMP_OLLAMA_CLOUD_MAX_EMPTY_RETRIES", "3")
+    monkeypatch.setenv("POKECHAMP_OLLAMA_CLOUD_RETRY_BASE_DELAY_SECONDS", "0")
 
 
 class _FakeBackend:
@@ -40,6 +54,10 @@ class _FakeBackend:
         if isinstance(response, BaseException):
             raise response
         return response, False, response
+
+
+class _FakeLegacyOllamaBackend(_FakeBackend, OllamaPlayer):
+    pass
 
 
 def _player():
@@ -104,12 +122,12 @@ def test_nonempty_preview_response_is_not_retried():
 
     assert response == VALID_PREVIEW
     assert len(backend.calls) == 1
-    assert retry == {
-        "first_response_empty": False,
-        "retry_attempted": False,
-        "retry_count": 0,
-        "retry_success": None,
-    }
+    assert retry["first_response_empty"] is False
+    assert retry["retry_attempted"] is False
+    assert retry["retry_count"] == 0
+    assert retry["retry_success"] is None
+    assert retry["attempt_count"] == 1
+    assert retry["cloud_gate_acquired"] is True
 
 
 def test_empty_preview_response_retries_the_identical_request_once():
@@ -124,12 +142,12 @@ def test_empty_preview_response_retries_the_identical_request_once():
         "temperature": 0.3,
         "max_tokens": 8192,
     }
-    assert retry == {
-        "first_response_empty": True,
-        "retry_attempted": True,
-        "retry_count": 1,
-        "retry_success": True,
-    }
+    assert retry["first_response_empty"] is True
+    assert retry["retry_attempted"] is True
+    assert retry["retry_count"] == 1
+    assert retry["retry_success"] is True
+    assert retry["attempt_count"] == 2
+    assert retry["retry_exhausted"] is False
 
 
 @pytest.mark.parametrize("empty", [None, "", "  \n\t"])
@@ -142,13 +160,16 @@ def test_absent_or_whitespace_preview_response_is_empty(empty):
     assert retry["retry_success"] is True
 
 
-def test_second_empty_preview_response_stops_after_one_retry():
-    _, backend, response, retry = _invoke(["", "  "])
+def test_empty_preview_responses_stop_at_configured_retry_limit():
+    _, backend, response, retry = _invoke(["", "  ", "", "\n"])
 
-    assert response == "  "
-    assert len(backend.calls) == 2
-    assert retry["retry_count"] == 1
+    assert response == "\n"
+    assert len(backend.calls) == 4
+    assert retry["retry_count"] == 3
     assert retry["retry_success"] is False
+    assert retry["attempt_count"] == 4
+    assert retry["empty_response_count"] == 4
+    assert retry["retry_exhausted"] is True
 
 
 def test_nonempty_malformed_preview_response_is_not_retried():
@@ -184,6 +205,64 @@ def test_empty_response_is_not_retried_outside_ollama_cloud(
     assert len(backend.calls) == 1
     assert retry_info["first_response_empty"] is True
     assert retry_info["retry_attempted"] is False
+
+
+def test_ollama_api_key_does_not_gate_non_ollama_preview(monkeypatch):
+    monkeypatch.setenv("OLLAMA_API_KEY", "test-key")
+    player = _player()
+    backend = _FakeBackend(
+        ["", VALID_PREVIEW],
+        model_spec="openai:gpt-4o",
+    )
+    retry_info = player._new_preview_retry_info()
+
+    response = player._invoke_preview_with_empty_retry(
+        backend,
+        "same preview prompt",
+        retry_info,
+    )
+
+    assert response == ""
+    assert len(backend.calls) == 1
+    assert retry_info["cloud_gate_enabled"] is False
+    assert retry_info["cloud_gate_acquired"] is False
+
+
+def test_legacy_ollama_backend_without_model_spec_uses_cloud_gate():
+    player = _player()
+    backend = _FakeLegacyOllamaBackend(["", VALID_PREVIEW])
+    del backend.model_spec
+    backend.model = "glm-5.1:cloud"
+    retry_info = player._new_preview_retry_info()
+
+    response = player._invoke_preview_with_empty_retry(
+        backend,
+        "same preview prompt",
+        retry_info,
+    )
+
+    assert response == VALID_PREVIEW
+    assert len(backend.calls) == 2
+    assert retry_info["cloud_gate_enabled"] is True
+    assert retry_info["cloud_gate_acquired"] is True
+
+
+def test_model_only_non_ollama_backend_is_not_gated_by_ollama_key(monkeypatch):
+    monkeypatch.setenv("OLLAMA_API_KEY", "test-key")
+    player = _player()
+    backend = _FakeBackend(["", VALID_PREVIEW], model_spec="")
+    backend.model = "some-provider-model"
+    retry_info = player._new_preview_retry_info()
+
+    response = player._invoke_preview_with_empty_retry(
+        backend,
+        "same preview prompt",
+        retry_info,
+    )
+
+    assert response == ""
+    assert len(backend.calls) == 1
+    assert retry_info["cloud_gate_enabled"] is False
 
 
 def test_direct_ollama_cloud_route_retries_without_cloud_model_tag(monkeypatch):
@@ -245,12 +324,11 @@ def test_exception_on_retry_records_failed_bounded_attempt():
         )
 
     assert len(backend.calls) == 2
-    assert retry_info == {
-        "first_response_empty": True,
-        "retry_attempted": True,
-        "retry_count": 1,
-        "retry_success": False,
-    }
+    assert retry_info["first_response_empty"] is True
+    assert retry_info["retry_attempted"] is True
+    assert retry_info["retry_count"] == 1
+    assert retry_info["retry_success"] is False
+    assert retry_info["attempt_count"] == 2
 
 
 def test_both_retry_attempts_are_included_in_token_accounting_once():
@@ -307,13 +385,71 @@ def test_retry_exception_still_folds_both_attempt_token_usage():
     assert backend.completion_tokens == 0
 
 
+def test_three_attempts_are_included_in_token_accounting_once():
+    player, backend, response, retry_info = _invoke(
+        ["", " ", VALID_PREVIEW],
+        usages=[(3, 4), (5, 6), (7, 8)],
+    )
+
+    assert response == VALID_PREVIEW
+    assert retry_info["attempt_count"] == 3
+    assert retry_info["retry_count"] == 2
+    assert player.llm.prompt_tokens == 215
+    assert player.llm.completion_tokens == 118
+    assert backend.prompt_tokens == 0
+    assert backend.completion_tokens == 0
+
+
+def test_gate_timeout_is_recorded_before_context_enter(monkeypatch):
+    class _TimeoutGate:
+        lease = SimpleNamespace(
+            enabled=True,
+            acquired=False,
+            wait_seconds=2.5,
+            hold_seconds=0.0,
+            timeout_seconds=2.5,
+        )
+
+        def __enter__(self):
+            raise OllamaCloudSemaphoreTimeout("busy")
+
+        def __exit__(self, *exc):
+            raise AssertionError("failed enter must not call exit")
+
+    monkeypatch.setattr(
+        "pokechamp.langchain_player.ollama_cloud_semaphore",
+        lambda *args, **kwargs: _TimeoutGate(),
+    )
+    player = _player()
+    backend = _FakeBackend([VALID_PREVIEW])
+    retry_info = player._new_preview_retry_info()
+
+    with pytest.raises(OllamaCloudSemaphoreTimeout, match="busy"):
+        player._invoke_preview_with_empty_retry(
+            backend,
+            "same preview prompt",
+            retry_info,
+        )
+
+    assert len(backend.calls) == 0
+    assert retry_info["cloud_gate_timed_out"] is True
+    assert retry_info["cloud_gate_enabled"] is True
+    assert retry_info["cloud_gate_acquired"] is False
+    assert retry_info["cloud_gate_wait_seconds"] == 2.5
+    assert retry_info["cloud_gate_timeout_seconds"] == 2.5
+
+
 def test_preview_retry_fields_are_logged_and_kept_without_log_file(tmp_path):
-    retry_info = {
-        "first_response_empty": True,
-        "retry_attempted": True,
-        "retry_count": 1,
-        "retry_success": True,
-    }
+    retry_info = LangChainPlayer._new_preview_retry_info()
+    retry_info.update(
+        {
+            "first_response_empty": True,
+            "retry_attempted": True,
+            "retry_count": 2,
+            "retry_success": True,
+            "attempt_count": 3,
+        }
+    )
     battle = SimpleNamespace(battle_tag="battle-1")
     player = SimpleNamespace(
         _preview_status_by_battle={},
@@ -332,7 +468,7 @@ def test_preview_retry_fields_are_logged_and_kept_without_log_file(tmp_path):
     record = json.loads((tmp_path / "preview_llm_log.jsonl").read_text())
     assert record["status"] == "llm_ok"
     assert record["first_response_empty"] is True
-    assert record["retry_count"] == 1
+    assert record["retry_count"] == 2
     assert record["retry_success"] is True
     assert player._preview_retry_by_battle["battle-1"] == retry_info
 
@@ -358,12 +494,103 @@ def test_teampreview_empty_then_valid_keeps_llm_ok_status(tmp_path):
     assert player._preview_retry_by_battle["battle-1"]["retry_success"] is True
 
 
-def test_teampreview_two_empty_responses_preserve_random_fallback(tmp_path):
-    player = _preview_player(tmp_path, ["", ""])
+def test_teampreview_all_empty_responses_preserve_random_fallback(tmp_path):
+    player = _preview_player(tmp_path, ["", "", "", ""])
 
     order = _run_teampreview(player)
 
     assert order == "/team 654321"
-    assert len(player.preview_llm.calls) == 2
+    assert len(player.preview_llm.calls) == 4
     assert player._preview_status_by_battle["battle-1"] == "parse_fail_fallback"
     assert player._preview_retry_by_battle["battle-1"]["retry_success"] is False
+
+
+def test_preview_holds_one_outer_gate_across_multiple_retries(monkeypatch):
+    events = []
+
+    class _Lease:
+        enabled = True
+        acquired = True
+        wait_seconds = 0.25
+        hold_seconds = 0.0
+        timeout_seconds = 5.0
+
+    class _RecordingGate:
+        lease = _Lease()
+
+        def __enter__(self):
+            events.append("enter")
+            return self.lease
+
+        def __exit__(self, *exc):
+            events.append("exit")
+
+    class _RecordingBackend(_FakeBackend):
+        def get_LLM_action(self, **kwargs):
+            events.append("call")
+            return super().get_LLM_action(**kwargs)
+
+    monkeypatch.setattr(
+        "pokechamp.langchain_player.ollama_cloud_semaphore",
+        lambda *args, **kwargs: _RecordingGate(),
+    )
+    player = _player()
+    backend = _RecordingBackend(["", " ", VALID_PREVIEW])
+    retry_info = player._new_preview_retry_info()
+
+    response = player._invoke_preview_with_empty_retry(
+        backend,
+        "same preview prompt",
+        retry_info,
+    )
+
+    assert response == VALID_PREVIEW
+    assert events == ["enter", "call", "call", "call", "exit"]
+    assert retry_info["retry_count"] == 2
+    assert retry_info["attempt_count"] == 3
+    assert retry_info["retry_success"] is True
+
+
+def test_preview_outer_gate_is_reentrant_with_real_langchain_backend(monkeypatch):
+    responses = ["", " ", VALID_PREVIEW]
+
+    class _Client:
+        calls = 0
+
+        def chat(self, **kwargs):
+            content = responses[self.calls]
+            self.calls += 1
+            return SimpleNamespace(
+                message=SimpleNamespace(
+                    content=content,
+                    thinking="",
+                    tool_calls=[],
+                ),
+                prompt_eval_count=1,
+                eval_count=1,
+            )
+
+    client = _Client()
+    monkeypatch.setattr(
+        "pokechamp.langchain_backend._ollama_client_for_model",
+        lambda model: client,
+    )
+    player = _player()
+    backend = LangChainBackend(
+        "ollama:glm-5.1:cloud",
+        temperature=0.3,
+        max_tokens=8192,
+        think=True,
+    )
+    retry_info = player._new_preview_retry_info()
+
+    response = player._invoke_preview_with_empty_retry(
+        backend,
+        "same preview prompt",
+        retry_info,
+    )
+
+    assert response == VALID_PREVIEW
+    assert client.calls == 3
+    assert retry_info["retry_count"] == 2
+    assert retry_info["retry_success"] is True
