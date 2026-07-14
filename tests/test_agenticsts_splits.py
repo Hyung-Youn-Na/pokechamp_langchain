@@ -8,6 +8,7 @@ from pokechamp.memory.splits import (
     SPLITS,
     SplitFreezeError,
     TeamRecord,
+    allocate_showdown_legal_splits,
     allocate_stratified_splits,
     assign_rank_quintiles,
     build_authoring_protected_ledger,
@@ -213,3 +214,55 @@ def test_selected_team_validation_runs_once_per_hash_and_fails_closed(tmp_path):
             showdown_dir=tmp_path,
             validator=invalid_one,
         )
+
+    nonfatal = validate_selected_teams(
+        allocation,
+        battle_format="gen9ou",
+        showdown_dir=tmp_path,
+        validator=invalid_one,
+        fail_on_invalid=False,
+    )
+    assert nonfatal[rejected]["valid"] is False
+
+
+def test_split_allocation_deterministically_rejects_illegal_candidates(tmp_path):
+    records = assign_rank_quintiles(_records(200))
+    initial = allocate_stratified_splits(records, seed=20260714)
+    initially_selected = [
+        record for split in SPLITS for role in ROLES for record in initial[split][role]
+    ]
+    rejected_packed = {
+        initially_selected[0].packed_team,
+        initially_selected[-1].packed_team,
+    }
+    calls = Counter()
+
+    def validator(packed, battle_format, showdown_dir):
+        calls[packed] += 1
+        if packed in rejected_packed:
+            return False, "fixture illegal"
+        return True, ""
+
+    allocation, validation, rejections, iterations = allocate_showdown_legal_splits(
+        records,
+        seed=20260714,
+        battle_format="gen9ou",
+        showdown_dir=tmp_path,
+        validator=validator,
+    )
+    selected = [
+        record
+        for split in SPLITS
+        for role in ROLES
+        for record in allocation[split][role]
+    ]
+
+    assert iterations == 2
+    assert len(selected) == len(validation) == 130
+    assert all(result["valid"] is True for result in validation.values())
+    assert set(rejections) == {
+        initially_selected[0].packed_sha256,
+        initially_selected[-1].packed_sha256,
+    }
+    assert not ({record.packed_team for record in selected} & rejected_packed)
+    assert max(calls.values()) == 1

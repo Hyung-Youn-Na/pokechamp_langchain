@@ -658,8 +658,14 @@ def validate_selected_teams(
     battle_format: str,
     showdown_dir: Path,
     validator: Callable[[str, str, Path], tuple[bool, str]] = validate_showdown_team,
+    fail_on_invalid: bool = True,
 ) -> dict[str, dict[str, Any]]:
-    """Validate every selected content identity exactly once and fail closed."""
+    """Validate every selected content identity exactly once.
+
+    ``fail_on_invalid=False`` is used only by the freezer's deterministic
+    rejection-sampling loop.  The default remains fail-closed for callers that
+    are validating an already-frozen allocation.
+    """
     unique = {
         record.packed_sha256: record
         for split in SPLITS
@@ -667,14 +673,89 @@ def validate_selected_teams(
         for record in allocation[split][role]
     }
     results: dict[str, dict[str, Any]] = {}
+    first_rejection: tuple[TeamRecord, str] | None = None
     for digest, record in sorted(unique.items()):
         valid, detail = validator(record.packed_team, battle_format, showdown_dir)
         results[digest] = {"valid": bool(valid), "detail": detail}
-        if not valid:
-            raise SplitFreezeError(
-                f"Showdown rejected selected team {record.path}: {detail}"
-            )
+        if not valid and first_rejection is None:
+            first_rejection = (record, detail)
+    if fail_on_invalid and first_rejection is not None:
+        record, detail = first_rejection
+        raise SplitFreezeError(
+            f"Showdown rejected selected team {record.path}: {detail}"
+        )
     return results
+
+
+def allocate_showdown_legal_splits(
+    records: Sequence[TeamRecord],
+    *,
+    protected_packed_sha256: Iterable[str] = (),
+    seed: int = SPLIT_SEED,
+    battle_format: str,
+    showdown_dir: Path,
+    validator: Callable[[str, str, Path], tuple[bool, str]] = validate_showdown_team,
+) -> tuple[
+    dict[str, dict[str, list[TeamRecord]]],
+    dict[str, dict[str, Any]],
+    dict[str, dict[str, Any]],
+    int,
+]:
+    """Allocate with a fixed seed while deterministically rejecting illegal teams.
+
+    The source pool and its rank quintiles remain unchanged.  If a selected
+    candidate is rejected by the pinned Showdown validator, its packed hash is
+    added to an explicit exclusion set and the allocation is replayed with the
+    same seed.  Validation results are cached by content hash, so a candidate is
+    never billed to the validator twice across iterations.
+    """
+
+    protected = {normalize_sha256(value) for value in protected_packed_sha256}
+    rejected: dict[str, dict[str, Any]] = {}
+    validation_cache: dict[str, tuple[bool, str]] = {}
+
+    def cached_validator(
+        packed_team: str,
+        selected_format: str,
+        selected_showdown_dir: Path,
+    ) -> tuple[bool, str]:
+        digest = sha256_bytes(packed_team.encode("utf-8"))
+        if digest not in validation_cache:
+            validation_cache[digest] = validator(
+                packed_team,
+                selected_format,
+                selected_showdown_dir,
+            )
+        return validation_cache[digest]
+
+    for iteration in range(1, len(records) + 2):
+        allocation = allocate_stratified_splits(
+            records,
+            protected_packed_sha256=protected | set(rejected),
+            seed=seed,
+        )
+        validation = validate_selected_teams(
+            allocation,
+            battle_format=battle_format,
+            showdown_dir=showdown_dir,
+            validator=cached_validator,
+            fail_on_invalid=False,
+        )
+        invalid = {
+            digest: dict(result)
+            for digest, result in validation.items()
+            if result.get("valid") is not True
+        }
+        if not invalid:
+            return allocation, validation, rejected, iteration
+        new_invalid = set(invalid) - set(rejected)
+        if not new_invalid:
+            raise SplitFreezeError(
+                "Showdown legality rejection sampling made no progress"
+            )
+        rejected.update({digest: invalid[digest] for digest in sorted(new_invalid)})
+
+    raise SplitFreezeError("Showdown legality rejection sampling did not converge")
 
 
 __all__ = [
@@ -689,6 +770,7 @@ __all__ = [
     "SplitFreezeError",
     "TeamRecord",
     "allocate_stratified_splits",
+    "allocate_showdown_legal_splits",
     "assign_rank_quintiles",
     "build_authoring_protected_ledger",
     "build_protected_ledger",

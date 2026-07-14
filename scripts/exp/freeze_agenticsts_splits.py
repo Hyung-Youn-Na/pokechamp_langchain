@@ -34,6 +34,7 @@ from pokechamp.memory.splits import (
     SPLITS,
     SPLIT_SEED,
     SplitFreezeError,
+    allocate_showdown_legal_splits,
     allocate_stratified_splits,
     assign_rank_quintiles,
     build_authoring_protected_ledger,
@@ -47,7 +48,6 @@ from pokechamp.memory.splits import (
     sha256_bytes,
     showdown_node_runtime_identity,
     showdown_runtime_sha256,
-    validate_selected_teams,
     write_immutable,
 )
 from scripts.exp.select_dynamic_teams import score_team
@@ -299,25 +299,20 @@ def main(argv: list[str] | None = None) -> int:
         )
         protected_bytes = canonical_json_bytes(protected_ledger)
         protected_hash = sha256_bytes(protected_bytes)
-        allocation = allocate_stratified_splits(
-            records,
-            protected_packed_sha256=protected_hashes,
-            seed=args.seed,
-        )
-
-        selected_hashes = sorted(
-            record.packed_sha256
-            for split in SPLITS
-            for role in ROLES
-            for record in allocation[split][role]
-        )
         _build_showdown(args.showdown_dir.resolve())
         showdown_commit = _showdown_commit(args.showdown_dir.resolve())
         showdown_runtime_hash = showdown_runtime_sha256(args.showdown_dir.resolve())
         node_runtime = showdown_node_runtime_identity(args.showdown_dir.resolve())
         if args.validate_showdown:
-            validation = validate_selected_teams(
+            (
                 allocation,
+                validation,
+                selection_rejections,
+                selection_iterations,
+            ) = allocate_showdown_legal_splits(
+                records,
+                protected_packed_sha256=protected_hashes,
+                seed=args.seed,
                 battle_format=args.battle_format,
                 showdown_dir=args.showdown_dir.resolve(),
             )
@@ -330,8 +325,23 @@ def main(argv: list[str] | None = None) -> int:
                 "battle_format": args.battle_format,
                 "status": "passed",
                 "teams": validation,
+                "selection_iterations": selection_iterations,
+                "selection_rejections": selection_rejections,
             }
         else:
+            allocation = allocate_stratified_splits(
+                records,
+                protected_packed_sha256=protected_hashes,
+                seed=args.seed,
+            )
+            selection_rejections = {}
+            selection_iterations = 1
+            selected_hashes = sorted(
+                record.packed_sha256
+                for split in SPLITS
+                for role in ROLES
+                for record in allocation[split][role]
+            )
             legality = {
                 "schema": "pokechamp-showdown-legality-v1",
                 "validator": "not-run",
@@ -340,11 +350,20 @@ def main(argv: list[str] | None = None) -> int:
                 "node_runtime": node_runtime,
                 "battle_format": args.battle_format,
                 "status": "not_run",
+                "selection_iterations": selection_iterations,
+                "selection_rejections": selection_rejections,
                 "teams": {
                     digest: {"valid": None, "detail": "validation disabled"}
                     for digest in selected_hashes
                 },
             }
+
+        selected_hashes = sorted(
+            record.packed_sha256
+            for split in SPLITS
+            for role in ROLES
+            for record in allocation[split][role]
+        )
 
         pool_bytes = pool_ledger_bytes(records)
         pool_hash = sha256_bytes(pool_bytes)
@@ -404,6 +423,8 @@ def main(argv: list[str] | None = None) -> int:
             "selected_unique_team_count": len(set(selected_hashes)),
             "schedule_jobs": schedule["total_jobs"],
             "showdown_validation": legality["status"],
+            "showdown_selection_iterations": selection_iterations,
+            "showdown_rejected_candidate_count": len(selection_rejections),
             "showdown_build": "node build",
             "pokemon_showdown_commit": showdown_commit,
             "pokemon_showdown_runtime_sha256": showdown_runtime_hash,
