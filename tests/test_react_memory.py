@@ -11,7 +11,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from pokechamp.agents.common import build_battle_state, parse_action_json
+from pokechamp.agents.common import (
+    action_to_battle_order,
+    build_battle_state,
+    parse_action_json,
+)
 from pokechamp.agents.react_agent import _format_memory_brief
 from pokechamp.battle_memory import (
     BattleMemory,
@@ -70,9 +74,9 @@ def test_species_key_consistent_with_strategies():
     assert strategies, "Smogon strategies JSON must be loadable"
     for key, entry in strategies.items():
         display = entry.get("display_name", "") or ""
-        assert to_species_key(display) == key, (
-            f"display_name {display!r} -> {to_species_key(display)!r} != key {key!r}"
-        )
+        assert (
+            to_species_key(display) == key
+        ), f"display_name {display!r} -> {to_species_key(display)!r} != key {key!r}"
 
 
 # ---------------------------------------------------------------------------
@@ -267,6 +271,46 @@ def test_parse_action_json_strategy_keys_need_action():
         '{"win_condition_opponent": "sweep", "my_plan": "something"}', None
     )
     assert out is None
+
+
+def test_parse_action_json_strips_copied_move_choice_annotation():
+    out = parse_action_json(
+        '{"move":"calmmind [SETUP — +1 SpA/+1 SpD ' '(special sweep/tank setup)]"}',
+        None,
+    )
+
+    assert out == {"move": "calmmind"}
+
+    move = SimpleNamespace(id="calmmind")
+    battle = SimpleNamespace(available_moves=[move], available_switches=[])
+    order = action_to_battle_order(out, battle)
+    assert order is not None
+    assert order.order is move
+
+
+def test_parse_action_json_strips_annotation_for_tera_move():
+    out = parse_action_json('{"terastallize":"calmmind [SETUP — +1 SpA/+1 SpD]"}', None)
+
+    assert out == {"move": "calmmind", "tera": True}
+
+
+def test_parse_action_json_keeps_non_trailing_or_nested_brackets_fail_closed():
+    nested = parse_action_json('{"move":"calmmind [SETUP [nested]]"}', None)
+    followed = parse_action_json('{"move":"calmmind [SETUP] extra"}', None)
+
+    assert nested == {"move": "calmmind [SETUP [nested]]"}
+    assert followed == {"move": "calmmind [SETUP] extra"}
+
+
+def test_copied_annotation_does_not_make_an_unknown_move_legal():
+    action = parse_action_json('{"move":"notamove [SETUP — unknown]"}', None)
+    battle = SimpleNamespace(
+        available_moves=[SimpleNamespace(id="calmmind")],
+        available_switches=[],
+    )
+
+    assert action == {"move": "notamove"}
+    assert action_to_battle_order(action, battle) is None
 
 
 # ---------------------------------------------------------------------------

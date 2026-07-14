@@ -101,6 +101,10 @@ class LLMLoggingCallback(BaseCallbackHandler):
         self.log_file_name = log_file_name
         self._lock = threading.Lock()
         self._call_counter = 0
+        # These logs are part of the experiment's audit boundary.  LangChain
+        # callback errors are fail-open by default, which could let gameplay
+        # continue after a canonical tool resolution failed to reach disk.
+        self.raise_error = True
 
         # Stash prompts from on_llm_start so on_llm_end can pair them
         self._pending_prompts: Dict[str, List[str]] = {}

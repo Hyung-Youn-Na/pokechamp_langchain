@@ -54,6 +54,35 @@ def _dispatch_tool_resolution(
     )
 
 
+def _resolve_terminal_tool_calls(
+    response: AIMessage,
+    *,
+    max_tool_calls: int,
+) -> None:
+    """Resolve tool calls emitted by the terminal strategy node.
+
+    ``strategy_synthesis`` is deliberately outside the tool loop.  Some
+    providers can nevertheless return structured tool calls from that node,
+    including action-shaped calls such as ``move(...)``.  They must not be
+    executed or injected into the graph as ``ToolMessage`` objects, but each
+    model proposal still needs a canonical resolution for the audit join.
+    """
+
+    for tool_call in response.tool_calls:
+        content = (
+            "Tool call skipped — strategy synthesis is the terminal decision "
+            "phase and has no tool-execution budget. The preceding analysis "
+            f"loop has a per-turn cap of {max_tool_calls}. No tool was executed; "
+            "use the response content as the battle action."
+        )
+        _dispatch_tool_resolution(
+            tool_call,
+            result=content,
+            disposition="budget_exceeded",
+            counts_toward_budget=False,
+        )
+
+
 # ---------------------------------------------------------------------------
 # System prompt for the ReAct agent
 # ---------------------------------------------------------------------------
@@ -638,6 +667,7 @@ def _make_strategy_synthesis(max_tool_calls: int):
         ]
         json_llm = llm.bind(response_format={"type": "json_object"})
         response = json_llm.invoke(clean_messages)
+        _resolve_terminal_tool_calls(response, max_tool_calls=max_tool_calls)
         completed_responses = [response]
 
         # Retry once if the response isn't parseable JSON.
@@ -655,6 +685,7 @@ def _make_strategy_synthesis(max_tool_calls: int):
                 ),
             ]
             response = json_llm.invoke(retry_messages)
+            _resolve_terminal_tool_calls(response, max_tool_calls=max_tool_calls)
             completed_responses.append(response)
 
         result: Dict[str, Any] = {

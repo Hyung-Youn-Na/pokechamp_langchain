@@ -287,6 +287,25 @@ def parse_action_json(
     #   {"decision": "switch"}
     result: Dict[str, Any] = {}
 
+    def _strip_prompt_choice_annotation(value: Any) -> str:
+        """Remove one trailing ``[label]`` copied from a move choice.
+
+        Status moves are rendered in the prompt as, for example,
+        ``calmmind [SETUP — +1 SpA/+1 SpD]``.  Some models copy that entire
+        display label into the JSON value.  Treat the bracketed suffix as
+        presentation metadata only; ``action_to_battle_order`` still requires
+        the remaining move id to match an actually available move exactly.
+
+        Requiring one whitespace-delimited, non-nested trailing bracket pair
+        keeps malformed or compound values fail-closed.
+        """
+
+        text = str(value).strip()
+        match = re.fullmatch(r"(.+?)\s+\[([^\[\]\r\n]+)\]", text)
+        if match is None:
+            return text
+        return match.group(1).strip()
+
     # Determine action type
     action_type = (
         action.get("action", "").lower()
@@ -306,13 +325,13 @@ def parse_action_json(
 
     # Move / Dynamax / Terastallize
     if "terastallize" in action and action["terastallize"] is not None:
-        result["move"] = str(action["terastallize"]).strip()
+        result["move"] = _strip_prompt_choice_annotation(action["terastallize"])
         result["tera"] = True
     elif "dynamax" in action and action["dynamax"] is not None:
-        result["move"] = str(action["dynamax"]).strip()
+        result["move"] = _strip_prompt_choice_annotation(action["dynamax"])
         result["dynamax"] = True
     elif move_value is not None:
-        result["move"] = str(move_value).strip()
+        result["move"] = _strip_prompt_choice_annotation(move_value)
 
     # Switch — support "switch", "chosen_switch", and "switch_target" keys
     if switch_value is not None:
