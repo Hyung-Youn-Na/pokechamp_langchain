@@ -42,6 +42,10 @@ _LOG_WRITE_LOCK = threading.Lock()
 TOOL_RESOLUTION_EVENT_NAME = "pokechamp_tool_resolution_v1"
 
 
+class TelemetryWriteError(RuntimeError):
+    """Raised when an audit telemetry record cannot be durably appended."""
+
+
 def _json_fallback(value: Any) -> Dict[str, str]:
     """Preserve the identity of callback objects that are not JSON-native."""
 
@@ -364,20 +368,26 @@ class LLMLoggingCallback(BaseCallbackHandler):
         """Append a JSON log entry to the log file (thread-safe)."""
         fname = file_name or self.log_file_name
         log_path = os.path.join(self.log_dir, fname)
-        with self._lock, _LOG_WRITE_LOCK:
-            existed = os.path.exists(log_path)
-            with open(log_path, "a", encoding="utf-8") as f:
-                f.write(
-                    json.dumps(entry, ensure_ascii=False, default=_json_fallback) + "\n"
-                )
-                f.flush()
-                os.fsync(f.fileno())
-            if not existed:
-                directory = os.open(
-                    self.log_dir,
-                    os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
-                )
-                try:
-                    os.fsync(directory)
-                finally:
-                    os.close(directory)
+        try:
+            with self._lock, _LOG_WRITE_LOCK:
+                existed = os.path.exists(log_path)
+                with open(log_path, "a", encoding="utf-8") as f:
+                    f.write(
+                        json.dumps(entry, ensure_ascii=False, default=_json_fallback)
+                        + "\n"
+                    )
+                    f.flush()
+                    os.fsync(f.fileno())
+                if not existed:
+                    directory = os.open(
+                        self.log_dir,
+                        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
+                    )
+                    try:
+                        os.fsync(directory)
+                    finally:
+                        os.close(directory)
+        except Exception as exc:
+            raise TelemetryWriteError(
+                f"Failed to durably append telemetry to {log_path}"
+            ) from exc

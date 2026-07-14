@@ -25,7 +25,10 @@ from langgraph.graph import END, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
 from pokechamp.agents.state import BattleAgentState
-from pokechamp.agents.llm_logging import TOOL_RESOLUTION_EVENT_NAME
+from pokechamp.agents.llm_logging import (
+    TOOL_RESOLUTION_EVENT_NAME,
+    TelemetryWriteError,
+)
 from pokechamp.battle_tools import ALL_BATTLE_TOOLS
 
 # Default maximum tool calls per turn to enforce time limits
@@ -58,22 +61,24 @@ def _resolve_terminal_tool_calls(
     response: AIMessage,
     *,
     max_tool_calls: int,
+    source: str,
 ) -> None:
-    """Resolve tool calls emitted by the terminal strategy node.
+    """Resolve tool calls from an LLM response routed past execution.
 
-    ``strategy_synthesis`` is deliberately outside the tool loop.  Some
-    providers can nevertheless return structured tool calls from that node,
-    including action-shaped calls such as ``move(...)``.  They must not be
-    executed or injected into the graph as ``ToolMessage`` objects, but each
-    model proposal still needs a canonical resolution for the audit join.
+    A zero-budget ``tool_agent`` response, ``plan_reconcile``, and every
+    ``strategy_synthesis`` response route directly toward the final decision
+    instead of through ``tool_execution``.  Providers can nevertheless emit
+    structured tool calls in any of these phases.  They must not be executed
+    or injected as ``ToolMessage`` objects, but every proposal still needs a
+    canonical resolution for the audit join.
     """
 
     for tool_call in response.tool_calls:
         content = (
-            "Tool call skipped — strategy synthesis is the terminal decision "
-            "phase and has no tool-execution budget. The preceding analysis "
-            f"loop has a per-turn cap of {max_tool_calls}. No tool was executed; "
-            "use the response content as the battle action."
+            f"Tool call skipped — {source} has no tool-execution budget. "
+            f"The analysis loop has a per-turn cap of {max_tool_calls}. "
+            "No tool was executed; the response continues unchanged to the "
+            "terminal decision."
         )
         _dispatch_tool_resolution(
             tool_call,
@@ -480,6 +485,8 @@ def _make_plan_reconcile(max_tool_calls: int):
                     HumanMessage(content=brief),
                 ]
             )
+        except TelemetryWriteError:
+            raise
         except Exception as e:
             return {
                 "plan_status": "keep",
@@ -488,6 +495,11 @@ def _make_plan_reconcile(max_tool_calls: int):
                 "plan_reconcile_signals": signals,
             }
 
+        _resolve_terminal_tool_calls(
+            response,
+            max_tool_calls=max_tool_calls,
+            source="plan reconciliation",
+        )
         verdict = _parse_plan_reconcile(response.content or "")
         result: Dict[str, Any] = {
             "plan_status": verdict["plan_status"],
@@ -589,6 +601,12 @@ def _make_tool_agent(max_tool_calls: int):
 
         llm_with_tools = llm.bind_tools(tools)
         response = llm_with_tools.invoke(messages)
+        if remaining <= 0:
+            _resolve_terminal_tool_calls(
+                response,
+                max_tool_calls=max_tool_calls,
+                source="the terminal tool-agent response",
+            )
 
         result: Dict[str, Any] = {"messages": [response]}
         result.update(extract_llm_usage(response))
@@ -667,7 +685,11 @@ def _make_strategy_synthesis(max_tool_calls: int):
         ]
         json_llm = llm.bind(response_format={"type": "json_object"})
         response = json_llm.invoke(clean_messages)
-        _resolve_terminal_tool_calls(response, max_tool_calls=max_tool_calls)
+        _resolve_terminal_tool_calls(
+            response,
+            max_tool_calls=max_tool_calls,
+            source="strategy synthesis",
+        )
         completed_responses = [response]
 
         # Retry once if the response isn't parseable JSON.
@@ -685,7 +707,11 @@ def _make_strategy_synthesis(max_tool_calls: int):
                 ),
             ]
             response = json_llm.invoke(retry_messages)
-            _resolve_terminal_tool_calls(response, max_tool_calls=max_tool_calls)
+            _resolve_terminal_tool_calls(
+                response,
+                max_tool_calls=max_tool_calls,
+                source="strategy synthesis",
+            )
             completed_responses.append(response)
 
         result: Dict[str, Any] = {

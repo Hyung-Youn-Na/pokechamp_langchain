@@ -7,25 +7,39 @@ pilot의 구현 계약과 실행 절차를 설명한다. 구현의 진입점은
 일반 배틀 러너의 기본 메모리 모드는 계속 `off`다.
 
 > 현재 상태(2026-07-14): frozen split/P0에서 EXP-075 N=1 + continuous N=10
-> reliability를 두 개의 immutable protocol root에서 수행했으며 두 실행 모두 Gate 0에서
+> reliability를 세 개의 immutable protocol root에서 수행했으며 세 실행 모두 Gate 0에서
 > 중단되어 TRAIN은 시작하지 않았다. 첫 실행(N=1 1승/27턴, N=10 5승 5패)은
 > `.temp/experiments/agenticsts-evolution/protocol-local-client`에 보존한다. 이 실행에서
-> local-client metadata를 direct-API 계약으로 오판한 1,266건, 누락된 tool-resolution/
-> retry-call 결합 15건, 실제 parse/legal action fallback 7건을 분리하고 evaluator,
-> retry usage accounting, canonical tool-call 결합을 교정했다.
+> local-client metadata를 direct-API 계약으로 오판한 1,266건, 11개 row의 tool-set
+> mismatch와 4개 row의 retry-call mismatch, 실제 parse/legal action fallback 7건을
+> 분리하고 evaluator, retry usage accounting, canonical tool-call 결합을 교정했다.
 >
 > 교정 commit `c7410c0`의 fresh 실행은
 > `.temp/experiments/agenticsts-evolution/protocol-local-client-c7410c0`에 보존한다.
 > N=1은 1승/14턴, N=10은 5승 5패로 합계 6승 5패/214턴이었다. in-turn 1,179건과
 > preview 11건 모두 `provider_model=glm-5.1`, `endpoint_mode=local_client`였고 transport,
-> empty response, retry, timeout, graph, memory, store, team 오류는 0이었다. 그러나 terminal
-> strategy synthesis가 낸 31개 tool proposal을 실행하지도 canonical resolution으로
-> 기록하지도 않은 결함으로 11개 row 모두 prompt telemetry gate를 실패했다. 또한 한
+> semantically-empty response, retry, timeout, graph, memory, store, team 오류는 0이었다.
+> content가 비어 있어도 valid tool call을 가진 응답은 오류로 세지 않는다. 그러나 tool
+> loop의 terminal 경계가 낸 31개 proposal을 실행하지도 canonical resolution으로 기록하지도
+> 않은 결함으로 11개 row 모두 prompt telemetry gate를 실패했다. 또한 한
 > 응답이 prompt 표시값 `calmmind [SETUP — ...]`을 그대로 복사해 action fallback 1건이
-> 발생했다. 현재 구현은 terminal proposal을 실행하지 않고 `budget_exceeded` resolution으로
-> 기록하며, 단일 trailing `[설명]`만 제거한 뒤 기존 legal-action exact match를 적용한다.
-> 다음 live 검증도 기존 실패 artifact를 고치지 않고 새 protocol root에서 수행해야 한다.
-> 아직 326 live battle의 `complete.json`이나 promotion 결과는 없다.
+> 발생했다.
+>
+> 후속 commit `bff5b89`의 prospective 실행은
+> `.temp/experiments/agenticsts-evolution/protocol-local-client-bff5b89`에 보존한다.
+> N=1은 1패/22턴, N=10은 6승 4패로 합계 6승 5패/216턴이었다. in-turn 1,220건과
+> preview 11건 모두 `glm-5.1`/`local_client`였고, 258개 decision의 parse/legal은 전부
+> 통과해 action fallback은 0이었다. 하지만 이 commit은 `strategy_synthesis` 응답만
+> terminal resolution 처리했다. 실제 누락은 budget이 이미 0인 마지막 `tool_agent`
+> 응답을 router가 `tool_execution` 없이 strategy로 넘기는 경로였으므로 1,045 proposal 중
+> 34개가 다시 누락되어 11개 중 10개 row가 prompt telemetry gate를 실패했다.
+>
+> 현재 구현은 budget 0의 `tool_agent`, `plan_reconcile`, `strategy_synthesis` 응답의 모든
+> tool proposal을 실행하지 않고 `budget_exceeded` resolution으로 기록한다. 단일 trailing
+> `[설명]`만 제거한 뒤 기존 legal-action exact match를 적용하는 action 정규화도 유지한다.
+> 이 최종 수정은 regression test로 검증했지만 이 문서 상태 시점에는 추가 live run으로
+> 검증하지 않았다. 다음 live 검증은 기존 실패 artifact를 고치지 않고 새 protocol root에서
+> 수행해야 한다. 아직 326 live battle의 `complete.json`이나 promotion 결과는 없다.
 
 > **현재 환경의 LLM transport 계약:** 실험은 Ollama 직접 API가 아니라
 > `http://127.0.0.1:11434`의 로컬 Ollama client를 경유하며, 모델명은
@@ -340,16 +354,18 @@ dry-run과 live 모두 frozen `--authoring-protected-ledger`, `--pool-ledger`,
 Gate 0는 terminal outcome, hard-failure counter, parse/action fallback, graph/memory
 오류, preview parse/retry/local-client gate 상태, preview를 포함한 token accounting을 모두
 검사한다. 하나라도 실패하면 `gate0.json`과 `failure.json`을 남기고 TRAIN을 시작하지
-않는다.
+않는다. LLM/tool-resolution telemetry의 open·write·flush·fsync 실패는 provider 오류
+fallback으로 흡수하지 않고 즉시 전파한다.
 
-모델이 terminal `strategy_synthesis` 단계에서 구조화된 tool call을 함께 반환해도 해당
-도구를 다시 실행하지 않는다. 대신 각 proposal ID에 `budget_exceeded`,
-`counts_toward_budget=false`인 canonical resolution을 즉시 durable append한다. 따라서
-LLM log의 모든 tool proposal은 실행·duplicate·unknown·budget 등 정확히 하나의 disposition을
-가져야 한다. 프롬프트가 status move를 `move_id [전략 설명]`으로 표시하므로 모델이 이
-표시값을 JSON에 복사한 경우, parser는 공백으로 구분된 단일 trailing bracket 설명만
-제거한다. 남은 move ID는 여전히 현재 public legal-action set과 exact match해야 하며,
-일치하지 않으면 기존처럼 fallback과 Gate 0 실패로 남는다.
+모델이 budget 0인 마지막 `tool_agent`, `plan_reconcile`, terminal `strategy_synthesis`
+응답에서 구조화된 tool call을 함께 반환해도 해당 도구를 다시 실행하지 않는다. 대신 각
+proposal ID에 `budget_exceeded`, `counts_toward_budget=false`인 canonical resolution을
+즉시 durable append한다. 따라서 LLM log의 모든 tool proposal은
+실행·duplicate·unknown·budget 등 정확히 하나의 disposition을 가져야 한다. 프롬프트가
+status move를 `move_id [전략 설명]`으로 표시하므로 모델이 이 표시값을 JSON에 복사한
+경우, parser는 공백으로 구분된 단일 trailing bracket 설명만 제거한다. 남은 move ID는
+여전히 현재 public legal-action set과 exact match해야 하며, 일치하지 않으면 기존처럼
+fallback과 Gate 0 실패로 남는다.
 
 성공하면 다음 핵심 산출물이 생긴다.
 

@@ -1,6 +1,9 @@
 import json
 
-from pokechamp.agents.llm_logging import LLMLoggingCallback
+import pytest
+
+from pokechamp.agents import llm_logging
+from pokechamp.agents.llm_logging import LLMLoggingCallback, TelemetryWriteError
 
 
 class _NonJsonTool:
@@ -27,3 +30,25 @@ def test_llm_error_logging_serializes_callback_tool_objects(tmp_path):
     encoded = rows[0]["invocation_params"]["tools"][0]
     assert encoded["python_type"].endswith("._NonJsonTool")
     assert "_NonJsonTool" in encoded["repr"]
+
+
+def test_new_log_directory_fsync_failure_preserves_cause(tmp_path, monkeypatch):
+    callback = LLMLoggingCallback(str(tmp_path), battle_tag="battle-test", turn=3)
+    real_fsync = llm_logging.os.fsync
+    failure = OSError("directory fsync failed")
+    fsync_calls = 0
+
+    def fail_second_fsync(fd):
+        nonlocal fsync_calls
+        fsync_calls += 1
+        if fsync_calls == 2:
+            raise failure
+        return real_fsync(fd)
+
+    monkeypatch.setattr(llm_logging.os, "fsync", fail_second_fsync)
+
+    with pytest.raises(TelemetryWriteError) as exc_info:
+        callback._write_log({"event": "new-log"})
+
+    assert fsync_calls == 2
+    assert exc_info.value.__cause__ is failure
