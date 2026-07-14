@@ -593,6 +593,11 @@ async def main():
             if hasattr(player, "preview_status_for_battle")
             else "not_available"
         )
+        preview_retry = (
+            player.preview_retry_for_battle(battle_tag)
+            if hasattr(player, "preview_retry_for_battle")
+            else {}
+        )
 
         # Explicitly save HTML replay as a safety net.  The replay-write step
         # inside ``AbstractBattle._finish_battle`` may be skipped when the
@@ -648,6 +653,7 @@ async def main():
                 ),
                 "memory": getattr(player, "last_battle_memory_telemetry", {}),
                 "preview_status": preview_status,
+                "preview_retry": preview_retry,
                 **team_integrity,
             }
         )
@@ -717,6 +723,20 @@ async def main():
         m.get("player_team_rejections", 0) + m.get("opponent_team_rejections", 0)
         for m in battle_metrics
     )
+    preview_first_empty = sum(
+        bool(m.get("preview_retry", {}).get("first_response_empty"))
+        for m in battle_metrics
+    )
+    preview_retry_attempts = sum(
+        int(m.get("preview_retry", {}).get("retry_count", 0) or 0)
+        for m in battle_metrics
+    )
+    preview_retry_successes = sum(
+        m.get("preview_retry", {}).get("retry_success") is True for m in battle_metrics
+    )
+    preview_retry_failures = sum(
+        m.get("preview_retry", {}).get("retry_success") is False for m in battle_metrics
+    )
     avg_elapsed = (
         sum(m["elapsed_seconds"] for m in battle_metrics) / n_battles
         if n_battles > 0
@@ -759,6 +779,9 @@ async def main():
         f"Avg Turns per Battle:  {avg_turns:.1f}\n"
         f"Avg LLM Calls/Battle:  {avg_calls:.1f}\n"
         f"JSON Parse Failures:   {total_parse_failures}\n"
+        f"Preview Empty/Retry:   {preview_first_empty}/{preview_retry_attempts} "
+        f"(nonempty {preview_retry_successes}, empty/error "
+        f"{preview_retry_failures})\n"
         f"Avg Prompt Tokens:     {avg_prompt:.0f}\n"
         f"Avg Completion Tokens: {avg_completion:.0f}\n"
         f"Avg Time per Battle:   {avg_elapsed:.1f}s\n"
@@ -845,6 +868,10 @@ async def main():
             "memory_avg_retrieval_latency_ms": round(mem_avg_latency, 3),
             "team_integrity_failures": team_integrity_failures,
             "team_rejections": total_team_rejections,
+            "preview_first_response_empty": preview_first_empty,
+            "preview_retry_attempts": preview_retry_attempts,
+            "preview_retry_successes": preview_retry_successes,
+            "preview_retry_failures": preview_retry_failures,
         },
         "battles": battle_metrics,
         "meta": build_meta(REPO, patch_file),

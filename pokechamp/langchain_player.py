@@ -24,6 +24,7 @@ Usage::
 from __future__ import annotations
 
 import json
+import os
 import re
 import traceback
 from typing import Optional
@@ -53,6 +54,14 @@ from pokechamp.battle_memory import (
 )
 from pokechamp.battle_tools import BattleContext, set_battle_context
 from pokechamp.llm_player import LLMPlayer
+
+
+_PREVIEW_RETRY_FIELDS = (
+    "first_response_empty",
+    "retry_attempted",
+    "retry_count",
+    "retry_success",
+)
 
 
 def _fold_usage(main_backend, aux_backend) -> None:
@@ -130,6 +139,7 @@ class LangChainPlayer(LLMPlayer):
         self.memory_retrieval_errors = 0
         self.memory_telemetry_errors = 0
         self._preview_status_by_battle: dict[str, str] = {}
+        self._preview_retry_by_battle: dict[str, dict] = {}
 
         # EXP-060 feedback A1: dedicated PREVIEW backend (think=True), a
         # separate object from the in-turn ``self.llm`` (think=False).
@@ -316,6 +326,82 @@ class LangChainPlayer(LLMPlayer):
             if key in pack_map:
                 mon._own_pack_set = pack_map[key]
 
+    @staticmethod
+    def _new_preview_retry_info() -> dict:
+        """Return the stable telemetry shape for one preview request."""
+        return {
+            "first_response_empty": False,
+            "retry_attempted": False,
+            "retry_count": 0,
+            "retry_success": None,
+        }
+
+    @staticmethod
+    def _preview_response(result):
+        """Extract response content from the backend compatibility tuple."""
+        return result[0] if isinstance(result, tuple) else result
+
+    @staticmethod
+    def _is_empty_preview_response(response) -> bool:
+        """Treat only absent or whitespace-only final content as empty."""
+        return response is None or (isinstance(response, str) and not response.strip())
+
+    @staticmethod
+    def _is_ollama_cloud_preview_backend(preview_backend) -> bool:
+        """Detect direct Cloud routing and local-daemon Cloud model tags."""
+        spec = str(getattr(preview_backend, "model_spec", "") or "")
+        if not spec.startswith("ollama:"):
+            return False
+        if bool(os.getenv("OLLAMA_API_KEY", "")):
+            return True
+        model = spec[len("ollama:") :].lower()
+        tag = model.rsplit(":", 1)[-1]
+        return tag == "cloud" or tag.endswith("-cloud")
+
+    def _invoke_preview_with_empty_retry(
+        self,
+        preview_backend,
+        user_prompt: str,
+        retry_info: dict,
+    ):
+        """Invoke teampreview and retry the identical request at most once.
+
+        EXP-075 targets a transport-level empty final response. Non-empty
+        malformed output and exceptions retain the existing fallback policy;
+        retries do not leak into ReAct/tool calls, where empty content can be
+        a valid tool-call response.
+        """
+        call_kwargs = {
+            "system_prompt": self._PREVIEW_SYSTEM_PROMPT,
+            "user_prompt": user_prompt,
+            "temperature": 0.3,
+            "max_tokens": min(self._max_tokens, 8192),
+        }
+        try:
+            first = preview_backend.get_LLM_action(**call_kwargs)
+            response = self._preview_response(first)
+            first_empty = self._is_empty_preview_response(response)
+            retry_info["first_response_empty"] = first_empty
+            if not first_empty or not self._is_ollama_cloud_preview_backend(
+                preview_backend
+            ):
+                return response
+
+            retry_info["retry_attempted"] = True
+            retry_info["retry_count"] = 1
+            retry_info["retry_success"] = False
+            print("[teampreview EXP-075] empty response; retrying once")
+            second = preview_backend.get_LLM_action(**call_kwargs)
+            response = self._preview_response(second)
+            retry_info["retry_success"] = not self._is_empty_preview_response(response)
+            return response
+        finally:
+            # Both attempts accumulate on the dedicated preview backend.
+            # Fold once after the bounded request so no attempt is omitted or
+            # counted twice in experiment token totals.
+            if preview_backend is not self.llm:
+                _fold_usage(self.llm, preview_backend)
+
     def teampreview(self, battle: AbstractBattle) -> str:
         """Team preview: LLM oneshot -> /team order + BattleMemory win-plan seed.
 
@@ -329,6 +415,7 @@ class LangChainPlayer(LLMPlayer):
             self._log_preview(battle, status="lead_selection_disabled")
             return self.random_teampreview(battle)
 
+        retry_info = self._new_preview_retry_info()
         try:
             own_team = list(battle.team.values())
             opp_team = list(battle._teampreview_opponent_team)
@@ -395,15 +482,11 @@ class LangChainPlayer(LLMPlayer):
             # main backend counters so the experiment script (which reads
             # ``player.llm.completion_tokens``) still captures preview cost.
             preview_backend = self.preview_llm or self.llm
-            _resp = preview_backend.get_LLM_action(
-                system_prompt=self._PREVIEW_SYSTEM_PROMPT,
-                user_prompt=user_prompt,
-                temperature=0.3,
-                max_tokens=min(self._max_tokens, 8192),
+            response = self._invoke_preview_with_empty_retry(
+                preview_backend,
+                user_prompt,
+                retry_info,
             )
-            response = _resp[0] if isinstance(_resp, tuple) else _resp
-            if self.preview_llm is not None:
-                _fold_usage(self.llm, self.preview_llm)
 
             order, seed = self._parse_preview_response(response, len(own_team))
 
@@ -430,7 +513,10 @@ class LangChainPlayer(LLMPlayer):
                 seed=seed,
                 response=response,
                 user_prompt=user_prompt,
-                extra=self._preview_trace_extra(critic_info),
+                extra={
+                    **self._preview_trace_extra(critic_info),
+                    **retry_info,
+                },
             )
             if order:
                 if seed.get("my_plan"):
@@ -468,7 +554,15 @@ class LangChainPlayer(LLMPlayer):
             import traceback
             tb = traceback.format_exc()
             print(f"[teampreview 050a] Error: {e}\n{tb}")
-            self._log_preview(battle, status="exception_fallback", error=tb)
+            self._log_preview(
+                battle,
+                status="exception_fallback",
+                error=tb,
+                extra={
+                    **self._preview_trace_extra(None),
+                    **retry_info,
+                },
+            )
 
         return self.random_teampreview(battle)
 
@@ -681,6 +775,14 @@ class LangChainPlayer(LLMPlayer):
                 statuses = {}
                 self._preview_status_by_battle = statuses
             statuses[battle_tag] = status
+            if extra and any(key in extra for key in _PREVIEW_RETRY_FIELDS):
+                retries = getattr(self, "_preview_retry_by_battle", None)
+                if not isinstance(retries, dict):
+                    retries = {}
+                    self._preview_retry_by_battle = retries
+                retries[battle_tag] = {
+                    key: extra.get(key) for key in _PREVIEW_RETRY_FIELDS
+                }
         log_dir = getattr(self, "log_dir", None)
         if not log_dir:
             return
@@ -877,6 +979,10 @@ class LangChainPlayer(LLMPlayer):
     def preview_status_for_battle(self, battle_tag: str) -> str:
         """Return the explicit teampreview result used for one battle."""
         return self._preview_status_by_battle.get(battle_tag, "missing")
+
+    def preview_retry_for_battle(self, battle_tag: str) -> dict:
+        """Return bounded empty-response retry telemetry for one battle."""
+        return dict(self._preview_retry_by_battle.get(battle_tag, {}))
 
     def _run_langgraph_agent(self, battle: AbstractBattle, algo: str) -> BattleOrder:
         """Run a LangGraph agent and return a BattleOrder."""
