@@ -41,6 +41,15 @@ from langchain_core.outputs import LLMResult
 _LOG_WRITE_LOCK = threading.Lock()
 
 
+def _json_fallback(value: Any) -> Dict[str, str]:
+    """Preserve the identity of callback objects that are not JSON-native."""
+
+    return {
+        "python_type": f"{type(value).__module__}.{type(value).__qualname__}",
+        "repr": repr(value),
+    }
+
+
 def _messages_to_dict(messages: Sequence[BaseMessage]) -> List[Dict[str, Any]]:
     """Convert LangChain messages to a serialisable list of dicts."""
     result = []
@@ -301,7 +310,9 @@ class LLMLoggingCallback(BaseCallbackHandler):
         with self._lock, _LOG_WRITE_LOCK:
             existed = os.path.exists(log_path)
             with open(log_path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                f.write(
+                    json.dumps(entry, ensure_ascii=False, default=_json_fallback) + "\n"
+                )
                 f.flush()
                 os.fsync(f.fileno())
             if not existed:

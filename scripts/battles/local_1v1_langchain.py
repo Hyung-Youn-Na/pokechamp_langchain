@@ -606,11 +606,6 @@ def _get_langchain_player(
     # 8000 — used to run an experiment on a second server (e.g. alongside
     # another running experiment) without contention.
     _showdown_port = os.environ.get("SHOWDOWN_PORT")
-    try:
-        effective_showdown_port = int(_showdown_port or "8000")
-    except ValueError as exc:
-        raise SystemExit("SHOWDOWN_PORT must be an integer") from exc
-    llm_endpoint_mode = "cloud" if bool(os.environ.get("OLLAMA_API_KEY")) else "local"
     if _showdown_port:
         from poke_env.ps_client.server_configuration import ServerConfiguration
 
@@ -685,6 +680,13 @@ def _get_langchain_player(
 
 
 async def main():
+    _showdown_port = os.environ.get("SHOWDOWN_PORT")
+    try:
+        effective_showdown_port = int(_showdown_port or "8000")
+    except ValueError as exc:
+        raise SystemExit("SHOWDOWN_PORT must be an integer") from exc
+    llm_endpoint_mode = "cloud" if bool(os.environ.get("OLLAMA_API_KEY")) else "local"
+
     print(f"\n{'='*50}")
     print("LANGCHAIN BATTLE")
     print(f"{'='*50}")
