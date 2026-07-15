@@ -1,10 +1,17 @@
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from tests.memory_helpers import make_snapshot
 
 from pokechamp.memory.config import PREVIEW_PUBLIC_INFO_MASK
+from pokechamp.memory.evolution.authoring import (
+    DurableModelAuthor,
+    DurableResponseStore,
+    ModelIdentity,
+)
 from pokechamp.memory.evolution.gates import (
     AcceptingMechanicsValidator,
     BuiltinPokemonMechanicsValidator,
@@ -95,7 +102,8 @@ def _assignment(parent, index: int) -> Assignment:
     )
 
 
-def _segment(index: int = 1) -> dict:
+def _segment(index: int = 1, *, experience_index: int | None = None) -> dict:
+    experience = index if experience_index is None else experience_index
     snapshot = make_snapshot(
         snapshot_id=f"s-{index}",
         turn=index,
@@ -105,14 +113,14 @@ def _segment(index: int = 1) -> dict:
         can_tera=True,
         tera_used=False,
         my_plan="preserve Dragonite",
-        experience_index=index,
+        experience_index=experience,
     )
     next_snapshot = make_snapshot(
         snapshot_id=f"s-{index}-next",
         turn=index + 1,
         decision_index=0,
         available_actions=("earthquake",),
-        experience_index=index,
+        experience_index=experience,
     )
     return {
         "segment_id": f"seg-{index}",
@@ -660,6 +668,175 @@ def test_episode_reserves_exactly_one_preview_slot_and_keeps_combat_identity():
         episode["opponent_team_key"]
         == first_combat["public_snapshot"]["opponent_team_key"]
     )
+
+
+def test_artifact_author_reserves_embedded_candidate_source_with_preview(tmp_path):
+    repository = SnapshotRepository(tmp_path / "snapshots")
+    parent = _parent_at(repository, 0)
+    assignment = _assignment(parent, 1)
+    candidate = _candidate(10)
+    artifact = BattleArtifact.from_mapping(
+        {
+            **_artifact(assignment, candidate=candidate).to_dict(),
+            "decision_count": 4,
+            "decision_segments": [
+                _preview_segment(1),
+                _segment(1, experience_index=1),
+                _segment(2, experience_index=1),
+                _segment(10, experience_index=1),
+            ],
+        }
+    )
+    updater = PostBattleUpdater(
+        author=ArtifactAuthor(),
+        mechanics=BuiltinPokemonMechanicsValidator(),
+        replay_judge=StaticReplayJudge({}),
+        evolution_policy=EVOLUTION_POLICY_DIAGNOSTIC_FORCE_ACTIVE,
+    )
+
+    draft = updater.update(parent, artifact, assignment)
+
+    retained_ids = [
+        segment["segment_id"] for segment in draft.episodes[0]["decision_segments"]
+    ]
+    assert retained_ids == ["preview-seg-1", "seg-1", "seg-10"]
+    source_gate = next(
+        gate
+        for gate in draft.audit["candidate_attempts"][0]["gates"]
+        if gate["gate"] == "source_trigger"
+    )
+    assert source_gate["passed"] is True
+    assert source_gate["evidence_ids"] == ["seg-10"]
+
+
+def test_force_active_cited_late_segment_is_persisted_with_preview(tmp_path):
+    class CapturingModel:
+        def __init__(self, response):
+            self.response = response
+            self.prompts = []
+
+        def invoke_json(self, system_prompt, user_prompt):
+            self.prompts.append((system_prompt, user_prompt))
+            return self.response
+
+    repository = SnapshotRepository(tmp_path / "snapshots")
+    parent = _parent_at(repository, 0)
+    assignment = _assignment(parent, 1)
+    artifact = BattleArtifact.from_mapping(
+        {
+            **_artifact(assignment).to_dict(),
+            "decision_count": 4,
+            "decision_segments": [
+                _preview_segment(1),
+                _segment(1, experience_index=1),
+                _segment(2, experience_index=1),
+                _segment(10, experience_index=1),
+            ],
+        }
+    )
+    response = {
+        "segment_annotations": [
+            {
+                "segment_id": "seg-10",
+                "mistake": "",
+                "correction": "",
+                "public_evidence_paths": [],
+                "importance": 1.0,
+            }
+        ],
+        "candidate_skill": {
+            "name": "Compare the late decision",
+            "category": "combat",
+            "priority": 1.0,
+            "confidence": 0.8,
+            "status": "candidate",
+            "trigger": {"decision_type": "normal_move"},
+            "policy": (
+                "At a normal move decision, compare every legal action against "
+                "the current public win plan before acting."
+            ),
+            "evidence_decision_ids": ["seg-10"],
+            "supersedes_skill_ids": [],
+        },
+    }
+    identity = ModelIdentity(
+        backend="ollama:glm-5.2:cloud",
+        model_version="glm-5.2",
+        temperature=0.3,
+        prompt_hash="q" * 64,
+    )
+    model = CapturingModel(json.dumps(response))
+    author = DurableModelAuthor(
+        model=model,
+        identity=identity,
+        response_store=DurableResponseStore(tmp_path / "responses", identity),
+        require_skill_candidate=True,
+        allow_cross_backbone=True,
+    )
+    updater = PostBattleUpdater(
+        author=author,
+        mechanics=BuiltinPokemonMechanicsValidator(),
+        replay_judge=StaticReplayJudge({}),
+        evolution_policy=EVOLUTION_POLICY_DIAGNOSTIC_FORCE_ACTIVE,
+    )
+
+    draft = updater.update(parent, artifact, assignment)
+
+    retained_ids = [
+        segment["segment_id"] for segment in draft.episodes[0]["decision_segments"]
+    ]
+    assert retained_ids == ["preview-seg-1", "seg-1", "seg-10"]
+    assert len(retained_ids) == 3
+    assert (
+        sum(
+            segment["public_snapshot"]["decision_type"] == "lead"
+            for segment in draft.episodes[0]["decision_segments"]
+        )
+        == 1
+    )
+    assert "seg-2" not in retained_ids
+    assert draft.candidate_disposition == "forced_active"
+
+    attempt = draft.audit["candidate_attempts"][0]
+    gates = {gate["gate"]: gate for gate in attempt["gates"]}
+    assert gates["source_trigger"]["passed"] is True
+    assert gates["source_trigger"]["evidence_ids"] == ["seg-10"]
+    active_skill = next(
+        skill for skill in draft.skills if skill["skill_id"] == "forced-L1-1"
+    )
+    assert active_skill["evidence_decision_ids"] == ["seg-10"]
+
+    child = repository.publish(
+        parent_hash=parent.snapshot_hash,
+        experience_index=assignment.experience_index,
+        lineage_id=assignment.lineage_id,
+        assignment_id=assignment.assignment_id,
+        episodes=draft.episodes,
+        guides=draft.guides,
+        skills=draft.skills,
+        audit=draft.audit,
+        allowed_changes=draft.changed_layers,
+        require_one_episode=True,
+        relationship="lineage_child",
+    )
+    persisted = repository.open(child.snapshot_hash)
+    persisted_skill = next(
+        skill for skill in persisted.skills if skill["skill_id"] == "forced-L1-1"
+    )
+    persisted_ids = {
+        segment["segment_id"]
+        for episode in persisted.episodes
+        for segment in episode["decision_segments"]
+    }
+    gate_ids = set(gates["source_trigger"]["evidence_ids"])
+    skill_ids = set(persisted_skill["evidence_decision_ids"])
+    assert gate_ids == skill_ids
+    assert skill_ids <= persisted_ids
+
+    request = json.loads(model.prompts[0][1])
+    assert {
+        segment["segment_id"] for segment in request["battle"]["decision_segments"]
+    } == {"preview-seg-1", "seg-1", "seg-2", "seg-10"}
 
 
 def test_lead_candidate_requires_lead_category_and_roster_condition():

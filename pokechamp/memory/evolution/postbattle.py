@@ -75,6 +75,26 @@ _AUTHOR_CANDIDATE_FIELDS = frozenset(
 )
 
 
+def _single_evidence_decision_id(
+    candidate: Any,
+    *,
+    allow_scalar: bool = False,
+) -> str | None:
+    if not isinstance(candidate, Mapping):
+        return None
+    raw = candidate.get("evidence_decision_ids")
+    if allow_scalar and isinstance(raw, str):
+        return raw or None
+    if (
+        isinstance(raw, (list, tuple))
+        and len(raw) == 1
+        and isinstance(raw[0], str)
+        and raw[0]
+    ):
+        return raw[0]
+    return None
+
+
 class EvolutionAuthor(Protocol):
     def build_episode(
         self, artifact: BattleArtifact, assignment: Assignment
@@ -106,7 +126,11 @@ class ArtifactAuthor:
     """
 
     @staticmethod
-    def _important_segments(artifact: BattleArtifact) -> list[dict[str, Any]]:
+    def _important_segments(
+        artifact: BattleArtifact,
+        *,
+        reserved_segment_id: str | None = None,
+    ) -> list[dict[str, Any]]:
         if not artifact.decision_segments:
             raise ValueError("battle has no decision transitions")
         parsed = [
@@ -132,12 +156,48 @@ class ArtifactAuthor:
             == "lead"
         ]
         non_lead_segments = [item for item in parsed if item not in lead_segments]
+        # A skill must never cite evidence that its durable L4 episode pruned.
+        # Reserve that source independently of the model-authored importance
+        # scale, then use the remaining slots for the normal deterministic rank.
+        reserved = None
+        if reserved_segment_id is not None:
+            reserved = next(
+                (
+                    item
+                    for item in parsed
+                    if str(item.get("segment_id", "")) == reserved_segment_id
+                ),
+                None,
+            )
+            if reserved is None:
+                raise ValueError(
+                    f"reserved decision segment is absent: {reserved_segment_id}"
+                )
         ranked: list[dict[str, Any]] = []
         if lead_segments:
-            ranked.append(sorted(lead_segments, key=rank_key)[0])
-            ranked.extend(sorted(non_lead_segments, key=rank_key)[:2])
+            reserved_is_lead = reserved is not None and reserved in lead_segments
+            lead = (
+                reserved
+                if reserved_is_lead and reserved is not None
+                else sorted(lead_segments, key=rank_key)[0]
+            )
+            ranked.append(lead)
+            if reserved is not None and not reserved_is_lead:
+                ranked.append(reserved)
+            ranked.extend(
+                item
+                for item in sorted(non_lead_segments, key=rank_key)
+                if item is not reserved
+            )
         else:
-            ranked.extend(sorted(non_lead_segments, key=rank_key)[:3])
+            if reserved is not None:
+                ranked.append(reserved)
+            ranked.extend(
+                item
+                for item in sorted(non_lead_segments, key=rank_key)
+                if item is not reserved
+            )
+        ranked = ranked[:3]
         return sorted(
             ranked,
             key=lambda item: (
@@ -148,9 +208,26 @@ class ArtifactAuthor:
         )
 
     def build_episode(
-        self, artifact: BattleArtifact, assignment: Assignment
+        self,
+        artifact: BattleArtifact,
+        assignment: Assignment,
+        *,
+        reserved_segment_id: str | None = None,
     ) -> Mapping[str, Any]:
-        segments = self._important_segments(artifact)
+        if reserved_segment_id is None:
+            candidate_segment_id = _single_evidence_decision_id(
+                artifact.candidate_skill
+            )
+            known_segment_ids = {
+                str(segment.get("segment_id", ""))
+                for segment in artifact.decision_segments
+            }
+            if candidate_segment_id in known_segment_ids:
+                reserved_segment_id = candidate_segment_id
+        segments = self._important_segments(
+            artifact,
+            reserved_segment_id=reserved_segment_id,
+        )
         first_snapshot = segments[0].get("public_snapshot", {})
         # A retained turn-0 preview segment sorts first chronologically, but
         # the episode's legacy top-level matchup remains the first combat

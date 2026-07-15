@@ -22,7 +22,7 @@ from .artifacts import (
     sha256_file,
 )
 from .models import Assignment, BattleArtifact, ReplayVerdict
-from .postbattle import ArtifactAuthor
+from .postbattle import ArtifactAuthor, _single_evidence_decision_id
 from .gates import hydrate_mistake_public_evidence, project_source_evidence
 
 
@@ -796,6 +796,17 @@ class DurableModelAuthor:
         known = {str(item.get("segment_id", "")) for item in artifact.decision_segments}
         if set(by_id) - known:
             raise AuthoringError("annotation references unknown public decision")
+        # The author sees every public transition, while L4 stores at most three.
+        # Carry a valid candidate source into the selector explicitly instead of
+        # assuming the model's numeric importance scale exceeds the baseline.
+        candidate = response.get("candidate_skill")
+        candidate_segment_id = _single_evidence_decision_id(
+            candidate,
+            allow_scalar=self.require_skill_candidate,
+        )
+        reserved_segment_id = (
+            candidate_segment_id if candidate_segment_id in known else None
+        )
         segments: list[dict[str, Any]] = []
         for source in artifact.decision_segments:
             segment = dict(source)
@@ -819,7 +830,22 @@ class DurableModelAuthor:
                 segment["mistake_public_evidence"] = {}
             segments.append(segment)
         annotated_artifact = replace(artifact, decision_segments=tuple(segments))
-        episode = dict(self.base.build_episode(annotated_artifact, assignment))
+        episode = dict(
+            self.base.build_episode(
+                annotated_artifact,
+                assignment,
+                reserved_segment_id=reserved_segment_id,
+            )
+        )
+        if reserved_segment_id is not None and reserved_segment_id not in {
+            str(segment.get("segment_id", ""))
+            for segment in episode.get("decision_segments", ())
+            if isinstance(segment, Mapping)
+        }:
+            raise AuthoringError(
+                "candidate evidence decision was not retained in the episode: "
+                f"{reserved_segment_id}"
+            )
         episode["provenance"] = self._provenance(artifact)
         return episode
 
