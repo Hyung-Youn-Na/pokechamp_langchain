@@ -569,6 +569,11 @@ source-mistake 결과는 advisory audit에 그대로 남고,
 후보는 즉시 `active`가 되어 다음 battle부터 검색 가능하다. 후보가 null이거나 hard boundary를
 통과하지 못하면 parent를 그대로 둔 채 postrun을 실패시킨다.
 
+여기서 mechanics advisory는 L5 후보뿐 아니라 L4 episode annotation에도 동일하게 적용한다.
+L4의 public-only/schema gate는 계속 hard이고, episode mechanics 실패 수는 child audit와
+정규화 telemetry, 최종 `advisory_mechanics_failures` 합계에 남긴다. 기본 gated evolution은
+L4/L5 mechanics를 모두 계속 hard gate로 사용한다.
+
 Cloud critic이 JSON mode에서도 object 하나를 Markdown fence로 감싸는 경우를 위해
 `forced_efficacy` author에만 좁은 transport 정규화를 둔다. 앞뒤에 다른 prose가 전혀 없는
 단일 `json` fence만 제거하며, canonical `decision_type`이 없을 때 단 하나의
@@ -577,6 +582,11 @@ Cloud critic이 JSON mode에서도 object 하나를 Markdown fence로 감싸는 
 `policy/content`를 보내면 hard schema 실패로 남긴다. 적용 내역은 `author_records`에 남고 이후
 동일한 public/schema/source-trigger hard gate를 다시 통과해야 한다. 등록 gated
 author의 exact-JSON parser와 prompt bytes는 바뀌지 않는다.
+
+forced critic에는 `SkillTrigger`가 허용하는 key를 response contract에 열거한다. 추가 공개
+조건을 확신하지 못하면 source의 `decision_type` 하나만 사용하고, lead만 pre-decision preview
+roster 조건을 최소 하나 더 요구한다. `own_active_species`처럼 schema에 없는 key를 추측해서
+postrun 재시도를 소모하지 않게 하기 위한 forced-only 지시이며, trigger gate를 우회하지 않는다.
 
 `evidence_decision_ids`가 비어 있지 않은 단일 문자열로 온 경우에만 한 원소 배열로 감싸고
 이 보정도 audit한다. diagnostic `skill_id`는 모델 출력을 신뢰하지 않고 assignment ID에
