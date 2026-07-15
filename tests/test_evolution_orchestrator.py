@@ -14,6 +14,7 @@ from pokechamp.memory.evolution.authoring import (
     DurableModelReplayJudge,
     DurableResponseStore,
     ModelIdentity,
+    _parse_single_fenced_json_object,
 )
 from pokechamp.memory.evolution.gates import (
     AcceptingMechanicsValidator,
@@ -31,6 +32,7 @@ from pokechamp.memory.evolution.orchestrator import (
 )
 from pokechamp.memory.evolution.postbattle import (
     ArtifactAuthor,
+    EVOLUTION_POLICY_DIAGNOSTIC_FORCE_ACTIVE,
     PostBattleUpdater,
     StaticReplayJudge,
 )
@@ -609,6 +611,179 @@ def test_force_active_model_author_requires_one_candidate(tmp_path):
 
     assert "Emit exactly one candidate_skill object" in model.prompts[0][0]
     assert "required object" in model.prompts[0][1]
+
+
+def test_force_active_author_normalizes_single_fence_and_redundant_aliases(tmp_path):
+    repository = SnapshotRepository(tmp_path / "snapshots")
+    parent = _root(repository)
+    manifest = tmp_path / "train.json"
+    digest = _write_manifest(manifest)
+    assignment = _assignment(parent, manifest, digest)
+    identity = ModelIdentity(
+        backend="ollama:glm-5.1:cloud",
+        model_version="glm-5.1",
+        temperature=0.3,
+        prompt_hash="q" * 64,
+    )
+    response = {
+        "segment_annotations": [
+            {
+                "segment_id": "seg-1",
+                "mistake": "",
+                "correction": "",
+                "public_evidence_paths": [],
+                "importance": 1.0,
+            }
+        ],
+        "candidate_skill": {
+            "skill_id": "L1-1-normalized",
+            "name": "Ground the action",
+            "category": "combat",
+            "priority": 1.0,
+            "confidence": 0.8,
+            "status": "candidate",
+            "trigger": {
+                "type": "normal_move",
+                "opponent_species_prefix": ["kingambit"],
+            },
+            "policy": "Prefer the grounded line.",
+            "evidence_decision_ids": ["seg-1"],
+            "supersedes_skill_ids": [],
+        },
+    }
+    raw = "```json\n" + json.dumps(response) + "\n```"
+    model = CapturingModel([raw])
+    author = DurableModelAuthor(
+        model=model,
+        identity=identity,
+        response_store=DurableResponseStore(tmp_path / "responses", identity),
+        require_skill_candidate=True,
+    )
+
+    episode = author.build_episode(_artifact(assignment), assignment)
+    candidate = author.propose_skill(_artifact(assignment), episode, assignment)
+
+    assert candidate is not None
+    assert "content" not in candidate
+    assert candidate["trigger"] == {
+        "decision_type": "normal_move",
+        "opponent_species_prefix": ["kingambit"],
+    }
+    records = author.audit_records()
+    assert records[0]["diagnostic_normalizations"] == [
+        "single_json_markdown_fence_removed",
+        "trigger_alias_type_to_decision_type",
+    ]
+    durable = json.loads(
+        (tmp_path / "responses/author-battle-attempt-1.json").read_text()
+    )
+    assert durable["raw_response"] == raw
+    assert durable["raw_response_sha256"] == hashlib.sha256(raw.encode()).hexdigest()
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        'prefix\n```json\n{"x":1}\n```',
+        '```json\n{"x":1}\n```\nsuffix',
+        '```json\n{"x":1}\n```\n```json\n{"x":2}\n```',
+        "```json\n[]\n```",
+        '```json\n{"x":NaN}\n```',
+        '```JSON\n{"x":1}\n```',
+        '```\n{"x":1}\n```',
+    ],
+)
+def test_force_active_fenced_json_adapter_is_fail_closed(raw):
+    with pytest.raises(AuthoringError):
+        _parse_single_fenced_json_object(raw, "fixture")
+
+
+def test_fenced_force_active_response_publishes_one_active_skill(tmp_path):
+    repository = SnapshotRepository(tmp_path / "snapshots")
+    parent = _root(repository)
+    manifest = tmp_path / "train.json"
+    digest = _write_manifest(manifest)
+    assignment = _assignment(parent, manifest, digest)
+    identity = ModelIdentity(
+        backend="ollama:glm-5.1:cloud",
+        model_version="glm-5.1",
+        temperature=0.3,
+        prompt_hash="q" * 64,
+    )
+    response = {
+        "segment_annotations": [
+            {
+                "segment_id": "seg-1",
+                "mistake": "",
+                "correction": "",
+                "public_evidence_paths": [],
+                "importance": 1.0,
+            }
+        ],
+        "candidate_skill": {
+            "skill_id": "L1-1-forced",
+            "name": "Ground the action",
+            "category": "combat",
+            "priority": 1.0,
+            "confidence": 0.8,
+            "status": "candidate",
+            "trigger": {
+                "decision_type": "normal_move",
+                "opponent_species_prefix": ["kingambit"],
+            },
+            "policy": "Prefer the grounded legal action.",
+            "evidence_decision_ids": ["seg-1"],
+            "supersedes_skill_ids": [],
+        },
+    }
+    model = CapturingModel(["```json\n" + json.dumps(response) + "\n```"])
+    author = DurableModelAuthor(
+        model=model,
+        identity=identity,
+        response_store=DurableResponseStore(tmp_path / "responses", identity),
+        require_skill_candidate=True,
+    )
+    updater = PostBattleUpdater(
+        author=author,
+        mechanics=BuiltinPokemonMechanicsValidator(),
+        replay_judge=StaticReplayJudge({}),
+        evolution_policy=EVOLUTION_POLICY_DIAGNOSTIC_FORCE_ACTIVE,
+    )
+
+    draft = updater.update(parent, _artifact(assignment), assignment)
+
+    assert draft.candidate_disposition == "forced_active"
+    assert len(draft.skills) == 1
+    assert draft.skills[0]["status"] == "active"
+    assert draft.skills[0]["content"] == draft.skills[0]["policy"]
+    assert draft.audit["author_records"][0]["diagnostic_normalizations"] == [
+        "single_json_markdown_fence_removed"
+    ]
+
+
+def test_registered_author_still_rejects_fenced_json(tmp_path):
+    repository = SnapshotRepository(tmp_path / "snapshots")
+    parent = _root(repository)
+    manifest = tmp_path / "train.json"
+    digest = _write_manifest(manifest)
+    assignment = _assignment(parent, manifest, digest)
+    identity = ModelIdentity(
+        backend="ollama:glm-5.1:cloud",
+        model_version="glm-5.1",
+        temperature=0.3,
+        prompt_hash="q" * 64,
+    )
+    model = CapturingModel(
+        ['```json\n{"segment_annotations":[],"candidate_skill":null}\n```']
+    )
+    author = DurableModelAuthor(
+        model=model,
+        identity=identity,
+        response_store=DurableResponseStore(tmp_path / "responses", identity),
+    )
+
+    with pytest.raises(AuthoringError, match="not exact JSON"):
+        author.build_episode(_artifact(assignment), assignment)
 
 
 def test_default_model_author_keeps_registered_prompt_bytes(tmp_path):

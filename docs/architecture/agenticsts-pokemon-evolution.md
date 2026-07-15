@@ -567,6 +567,15 @@ promotion에 사용할 수 없다.
 후보는 즉시 `active`가 되어 다음 battle부터 검색 가능하다. 후보가 null이거나 hard boundary를
 통과하지 못하면 parent를 그대로 둔 채 postrun을 실패시킨다.
 
+Cloud critic이 JSON mode에서도 object 하나를 Markdown fence로 감싸는 경우를 위해
+`forced_efficacy` author에만 좁은 transport 정규화를 둔다. 앞뒤에 다른 prose가 전혀 없는
+단일 `json` fence만 제거하며, canonical `decision_type`이 없을 때 단 하나의
+`type` 또는 `category` alias만 `decision_type`으로 바꾼다. forced contract는 `content`를
+요구하지 않고 누락 시 system이 `policy`와 같은 migration alias를 만들지만, 모델이 서로 다른
+`policy/content`를 보내면 hard schema 실패로 남긴다. 적용 내역은 `author_records`에 남고 이후
+동일한 public/schema/mechanics/source-trigger hard gate를 다시 통과해야 한다. 등록 gated
+author의 exact-JSON parser와 prompt bytes는 바뀌지 않는다.
+
 기본 방향 확인 실험은 frozen TRAIN 앞 10 pairing으로 `P0→forced S10`을 만든 뒤, 그 lineage가
 학습하지 않은 다음 TRAIN 5 pairing에서 `P0`와 `S10`을 paired 비교한다. 총 battle 수는
 `10 + 5×2 = 20`이다. 등록 DEV/HOLDOUT은 열지 않으며 snapshot repository도 별도로 만든다.

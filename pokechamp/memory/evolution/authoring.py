@@ -239,6 +239,29 @@ def _parse_json_object(raw: str, label: str) -> dict[str, Any]:
     return value
 
 
+def _parse_single_fenced_json_object(
+    raw: str, label: str
+) -> tuple[dict[str, Any], bool]:
+    """Parse exact JSON or one otherwise-empty Markdown JSON fence.
+
+    The registered author remains exact-JSON-only. This narrow adapter is
+    reserved for the force-active diagnostic, whose Cloud model can wrap an
+    otherwise valid object despite being invoked in JSON mode.
+    """
+
+    try:
+        return _parse_json_object(raw, label), False
+    except AuthoringError as exact_error:
+        match = re.fullmatch(
+            r"\s*```json[ \t]*\r?\n(?P<body>.*?)\r?\n```[ \t]*\s*",
+            raw,
+            flags=re.DOTALL,
+        )
+        if match is None:
+            raise exact_error
+        return _parse_json_object(match.group("body"), label), True
+
+
 def _judge_response_types_valid(value: Mapping[str, Any]) -> bool:
     return (
         all(
@@ -268,6 +291,7 @@ class DurableModelAuthor:
         self.base = ArtifactAuthor()
         self._battle_response: dict[str, Any] | None = None
         self._attempt = 1
+        self._diagnostic_normalizations: dict[int, list[str]] = {}
 
     def set_postrun_attempt(self, attempt: int) -> None:
         if attempt <= 0:
@@ -298,6 +322,10 @@ class DurableModelAuthor:
                 "use empty mistake/correction strings and an empty "
                 "public_evidence_paths array. Make skill_id unique by incorporating "
                 "assignment_id, and set supersedes_skill_ids to an empty array. For "
+                "candidate_skill, emit only the fields in response_contract. Never "
+                "wrap JSON in Markdown fences. The trigger field is named "
+                "decision_type, never type or category. Omit content; the system "
+                "derives that migration alias from policy. For "
                 "every mistake annotation, cite actual_action_id plus at least one "
                 "exact first-level field under public_snapshot or "
                 "next_public_snapshot in public_evidence_paths; give that segment "
@@ -329,6 +357,29 @@ class DurableModelAuthor:
                 "evidence only. Do not emit counters, gate history, provenance, or "
                 "experience indices; those fields are system-owned."
             )
+        candidate_skill_fields: dict[str, Any] = {
+            "skill_id": "string",
+            "name": "string",
+            "category": "combat, general, or lead",
+            "priority": "finite number",
+            "confidence": "finite number",
+            "status": "candidate",
+            "trigger": (
+                "non-wildcard typed public trigger object; lead requires "
+                "requires_own_team_species and/or requires_opponent_team_species"
+            ),
+            "policy": "string",
+            "content": "same policy string",
+            "evidence_decision_ids": ["exactly one annotated segment_id"],
+            "supersedes_skill_ids": ["optional existing skill IDs"],
+        }
+        if self.require_skill_candidate:
+            candidate_skill_fields["trigger"] = (
+                "non-wildcard typed public trigger object using decision_type; "
+                "never use type/category aliases; lead also requires "
+                "requires_own_team_species and/or requires_opponent_team_species"
+            )
+            candidate_skill_fields.pop("content")
         user = json.dumps(
             {
                 "assignment": assignment.to_dict(),
@@ -351,23 +402,7 @@ class DurableModelAuthor:
                         if self.require_skill_candidate
                         else "object with these fields, or null"
                     ),
-                    "candidate_skill_fields": {
-                        "skill_id": "string",
-                        "name": "string",
-                        "category": "combat, general, or lead",
-                        "priority": "finite number",
-                        "confidence": "finite number",
-                        "status": "candidate",
-                        "trigger": (
-                            "non-wildcard typed public trigger object; lead requires "
-                            "requires_own_team_species and/or "
-                            "requires_opponent_team_species"
-                        ),
-                        "policy": "string",
-                        "content": "same policy string",
-                        "evidence_decision_ids": ["exactly one annotated segment_id"],
-                        "supersedes_skill_ids": ["optional existing skill IDs"],
-                    },
+                    "candidate_skill_fields": candidate_skill_fields,
                 },
             },
             ensure_ascii=False,
@@ -379,8 +414,58 @@ class DurableModelAuthor:
             user_prompt=user,
             model=self.model,
         )
-        self._battle_response = _parse_json_object(raw, "author-battle")
+        if self.require_skill_candidate:
+            self._battle_response, fenced = _parse_single_fenced_json_object(
+                raw, "author-battle"
+            )
+            if fenced:
+                self._record_diagnostic_normalization(
+                    "single_json_markdown_fence_removed"
+                )
+        else:
+            self._battle_response = _parse_json_object(raw, "author-battle")
         return self._battle_response
+
+    def _record_diagnostic_normalization(self, name: str) -> None:
+        records = self._diagnostic_normalizations.setdefault(self._attempt, [])
+        if name not in records:
+            records.append(name)
+
+    def _normalize_required_candidate(
+        self, candidate: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        result = dict(candidate)
+        raw_trigger = result.get("trigger")
+        if isinstance(raw_trigger, Mapping):
+            trigger = dict(raw_trigger)
+            aliases = {
+                key: trigger[key] for key in ("type", "category") if key in trigger
+            }
+            if aliases:
+                declared = trigger.get("decision_type")
+                valid_decision_types = {
+                    "lead",
+                    "normal_move",
+                    "forced_switch",
+                    "pivot_reselect",
+                    "other",
+                }
+                if (
+                    len(aliases) != 1
+                    or declared is not None
+                    or str(next(iter(aliases.values()))) not in valid_decision_types
+                ):
+                    raise AuthoringError(
+                        "diagnostic trigger aliases conflict with decision_type"
+                    )
+                trigger["decision_type"] = str(next(iter(aliases.values())))
+                for key in aliases:
+                    trigger.pop(key)
+                    self._record_diagnostic_normalization(
+                        f"trigger_alias_{key}_to_decision_type"
+                    )
+                result["trigger"] = trigger
+        return result
 
     def _provenance(self, artifact: BattleArtifact) -> dict[str, Any]:
         return {
@@ -474,6 +559,8 @@ class DurableModelAuthor:
             return None
         if not isinstance(candidate, Mapping):
             raise AuthoringError("candidate_skill must be an object or null")
+        if self.require_skill_candidate:
+            return self._normalize_required_candidate(candidate)
         return dict(candidate)
 
     def consolidate_guide(
@@ -603,7 +690,18 @@ class DurableModelAuthor:
         return result
 
     def audit_records(self) -> Sequence[Mapping[str, Any]]:
-        return self.responses.audit_records()
+        records = self.responses.audit_records()
+        for record in records:
+            key = str(record.get("key", ""))
+            match = re.fullmatch(r"author-battle-attempt-(\d+)", key)
+            if match is None:
+                continue
+            normalizations = self._diagnostic_normalizations.get(
+                int(match.group(1)), ()
+            )
+            if normalizations:
+                record["diagnostic_normalizations"] = list(normalizations)
+        return records
 
 
 class DurableModelReplayJudge:
