@@ -647,7 +647,7 @@ def test_force_active_author_normalizes_single_fence_and_redundant_aliases(tmp_p
                 "opponent_species_prefix": ["kingambit"],
             },
             "policy": "Prefer the grounded line.",
-            "evidence_decision_ids": ["seg-1"],
+            "evidence_decision_ids": "seg-1",
             "supersedes_skill_ids": [],
         },
     }
@@ -665,6 +665,7 @@ def test_force_active_author_normalizes_single_fence_and_redundant_aliases(tmp_p
 
     assert candidate is not None
     assert "content" not in candidate
+    assert candidate["evidence_decision_ids"] == ["seg-1"]
     assert candidate["trigger"] == {
         "decision_type": "normal_move",
         "opponent_species_prefix": ["kingambit"],
@@ -673,6 +674,7 @@ def test_force_active_author_normalizes_single_fence_and_redundant_aliases(tmp_p
     assert records[0]["diagnostic_normalizations"] == [
         "single_json_markdown_fence_removed",
         "trigger_alias_type_to_decision_type",
+        "scalar_evidence_decision_id_wrapped",
     ]
     durable = json.loads(
         (tmp_path / "responses/author-battle-attempt-1.json").read_text()
@@ -784,6 +786,44 @@ def test_registered_author_still_rejects_fenced_json(tmp_path):
 
     with pytest.raises(AuthoringError, match="not exact JSON"):
         author.build_episode(_artifact(assignment), assignment)
+
+
+def test_force_active_author_feeds_hard_gate_detail_to_next_attempt(tmp_path):
+    repository = SnapshotRepository(tmp_path / "snapshots")
+    parent = _root(repository)
+    manifest = tmp_path / "train.json"
+    digest = _write_manifest(manifest)
+    assignment = _assignment(parent, manifest, digest)
+    identity = ModelIdentity(
+        backend="ollama:glm-5.1:cloud",
+        model_version="glm-5.1",
+        temperature=0.3,
+        prompt_hash="q" * 64,
+    )
+    empty = '{"segment_annotations":[],"candidate_skill":null}'
+    model = CapturingModel([empty, empty])
+    author = DurableModelAuthor(
+        model=model,
+        identity=identity,
+        response_store=DurableResponseStore(tmp_path / "responses", identity),
+        require_skill_candidate=True,
+    )
+
+    author.build_episode(_artifact(assignment), assignment)
+    author.record_diagnostic_rejection(
+        "mechanics: Air Balloon does not grant Fighting immunity"
+    )
+    author.set_postrun_attempt(2)
+    author.build_episode(_artifact(assignment), assignment)
+
+    second_request = json.loads(model.prompts[1][1])
+    assert second_request["previous_attempt_rejection"] == (
+        "mechanics: Air Balloon does not grant Fighting immunity"
+    )
+    records = author.audit_records()
+    assert records[1]["diagnostic_retry_feedback"] == (
+        "mechanics: Air Balloon does not grant Fighting immunity"
+    )
 
 
 def test_default_model_author_keeps_registered_prompt_bytes(tmp_path):

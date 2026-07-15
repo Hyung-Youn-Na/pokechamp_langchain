@@ -37,6 +37,7 @@ EVOLUTION_POLICIES = frozenset(
     {EVOLUTION_POLICY_GATED, EVOLUTION_POLICY_DIAGNOSTIC_FORCE_ACTIVE}
 )
 DIAGNOSTIC_BYPASSED_GATES = (
+    "mechanics",
     "source_mistake",
     "duplicate",
     "contradiction",
@@ -877,25 +878,19 @@ class PostBattleUpdater:
                 _candidate_public_gate(candidate, assignment.experience_index),
                 schema_gate,
             ]
-            if all(g.passed for g in gates):
-                gates.append(
-                    _gate_with_index(
-                        self.mechanics.validate_skill(candidate, evidence),
-                        "mechanics",
-                        assignment.experience_index,
-                    )
-                )
-            if all(g.passed for g in gates):
-                gates.append(
-                    source_trigger_gate(
-                        candidate, evidence_by_id, assignment.experience_index
-                    )
-                )
             diagnostic_force = (
                 self.evolution_policy == EVOLUTION_POLICY_DIAGNOSTIC_FORCE_ACTIVE
             )
             verdicts: tuple[ReplayVerdict, ...] = ()
             if diagnostic_force:
+                if all(g.passed for g in gates):
+                    gates.append(
+                        source_trigger_gate(
+                            candidate,
+                            evidence_by_id,
+                            assignment.experience_index,
+                        )
+                    )
                 if all(g.passed for g in gates):
                     skill_id = str(candidate.get("skill_id", ""))
                     existing_ids = {str(skill.get("skill_id", "")) for skill in skills}
@@ -935,6 +930,11 @@ class PostBattleUpdater:
                     # extra model calls per battle.
                     gates.extend(
                         (
+                            _gate_with_index(
+                                self.mechanics.validate_skill(candidate, evidence),
+                                "mechanics",
+                                assignment.experience_index,
+                            ),
                             source_mistake_gate(
                                 candidate,
                                 evidence_by_id,
@@ -968,6 +968,22 @@ class PostBattleUpdater:
                 )
                 disposition = "forced_active" if accepted else "rejected"
             else:
+                if all(g.passed for g in gates):
+                    gates.append(
+                        _gate_with_index(
+                            self.mechanics.validate_skill(candidate, evidence),
+                            "mechanics",
+                            assignment.experience_index,
+                        )
+                    )
+                if all(g.passed for g in gates):
+                    gates.append(
+                        source_trigger_gate(
+                            candidate,
+                            evidence_by_id,
+                            assignment.experience_index,
+                        )
+                    )
                 if all(g.passed for g in gates):
                     gates.append(
                         source_mistake_gate(
@@ -1026,12 +1042,18 @@ class PostBattleUpdater:
                 )
             candidate_attempts.append(attempt_record)
             if diagnostic_force and not accepted:
-                failed = [
-                    gate.gate for gate in gates[:hard_gate_count] if not gate.passed
+                failed_gates = [
+                    gate for gate in gates[:hard_gate_count] if not gate.passed
                 ]
-                raise ValueError(
-                    "diagnostic hard admission gate failed: " + ",".join(failed)
+                feedback = " | ".join(
+                    f"{gate.gate}: {gate.detail or 'failed'}" for gate in failed_gates
                 )
+                rejection_recorder = getattr(
+                    self.author, "record_diagnostic_rejection", None
+                )
+                if callable(rejection_recorder):
+                    rejection_recorder(feedback)
+                raise ValueError("diagnostic hard admission gate failed: " + feedback)
             if accepted:
                 candidate["status"] = "active" if diagnostic_force else "probation"
                 candidate["gate_results"] = [gate.to_dict() for gate in gates]

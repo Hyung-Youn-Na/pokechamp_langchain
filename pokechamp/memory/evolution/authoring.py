@@ -292,6 +292,8 @@ class DurableModelAuthor:
         self._battle_response: dict[str, Any] | None = None
         self._attempt = 1
         self._diagnostic_normalizations: dict[int, list[str]] = {}
+        self._diagnostic_rejection_feedback: str | None = None
+        self._diagnostic_feedback_by_attempt: dict[int, str] = {}
 
     def set_postrun_attempt(self, attempt: int) -> None:
         if attempt <= 0:
@@ -325,7 +327,11 @@ class DurableModelAuthor:
                 "candidate_skill, emit only the fields in response_contract. Never "
                 "wrap JSON in Markdown fences. The trigger field is named "
                 "decision_type, never type or category. Omit content; the system "
-                "derives that migration alias from policy. For "
+                "derives that migration alias from policy. evidence_decision_ids "
+                "must be a one-element JSON array, never a scalar string. A lead "
+                "policy may use only the preview roster species and displayed "
+                "types; do not mention items, abilities, moves, exact stats, speed "
+                "tiers, grounded status, or the realized lead. For "
                 "every mistake annotation, cite actual_action_id plus at least one "
                 "exact first-level field under public_snapshot or "
                 "next_public_snapshot in public_evidence_paths; give that segment "
@@ -380,31 +386,37 @@ class DurableModelAuthor:
                 "requires_own_team_species and/or requires_opponent_team_species"
             )
             candidate_skill_fields.pop("content")
-        user = json.dumps(
-            {
-                "assignment": assignment.to_dict(),
-                "battle": artifact.to_dict(),
-                "response_contract": {
-                    "segment_annotations": [
-                        {
-                            "segment_id": "string",
-                            "mistake": "string",
-                            "correction": "string",
-                            "public_evidence_paths": [
-                                "actual_action_id",
-                                "public_snapshot.my_plan",
-                            ],
-                            "importance": "number",
-                        }
-                    ],
-                    "candidate_skill": (
-                        "required object with these fields"
-                        if self.require_skill_candidate
-                        else "object with these fields, or null"
-                    ),
-                    "candidate_skill_fields": candidate_skill_fields,
-                },
+        request: dict[str, Any] = {
+            "assignment": assignment.to_dict(),
+            "battle": artifact.to_dict(),
+            "response_contract": {
+                "segment_annotations": [
+                    {
+                        "segment_id": "string",
+                        "mistake": "string",
+                        "correction": "string",
+                        "public_evidence_paths": [
+                            "actual_action_id",
+                            "public_snapshot.my_plan",
+                        ],
+                        "importance": "number",
+                    }
+                ],
+                "candidate_skill": (
+                    "required object with these fields"
+                    if self.require_skill_candidate
+                    else "object with these fields, or null"
+                ),
+                "candidate_skill_fields": candidate_skill_fields,
             },
+        }
+        if self.require_skill_candidate and self._diagnostic_rejection_feedback:
+            request["previous_attempt_rejection"] = self._diagnostic_rejection_feedback
+            self._diagnostic_feedback_by_attempt[self._attempt] = (
+                self._diagnostic_rejection_feedback
+            )
+        user = json.dumps(
+            request,
             ensure_ascii=False,
             sort_keys=True,
         )
@@ -430,6 +442,14 @@ class DurableModelAuthor:
         records = self._diagnostic_normalizations.setdefault(self._attempt, [])
         if name not in records:
             records.append(name)
+
+    def record_diagnostic_rejection(self, feedback: str) -> None:
+        if not self.require_skill_candidate:
+            return
+        text = " ".join(str(feedback).split())
+        if not text:
+            raise ValueError("diagnostic rejection feedback cannot be empty")
+        self._diagnostic_rejection_feedback = text[:2000]
 
     def _normalize_required_candidate(
         self, candidate: Mapping[str, Any]
@@ -465,6 +485,10 @@ class DurableModelAuthor:
                         f"trigger_alias_{key}_to_decision_type"
                     )
                 result["trigger"] = trigger
+        evidence_ids = result.get("evidence_decision_ids")
+        if isinstance(evidence_ids, str) and evidence_ids:
+            result["evidence_decision_ids"] = [evidence_ids]
+            self._record_diagnostic_normalization("scalar_evidence_decision_id_wrapped")
         return result
 
     def _provenance(self, artifact: BattleArtifact) -> dict[str, Any]:
@@ -701,6 +725,9 @@ class DurableModelAuthor:
             )
             if normalizations:
                 record["diagnostic_normalizations"] = list(normalizations)
+            feedback = self._diagnostic_feedback_by_attempt.get(int(match.group(1)))
+            if feedback:
+                record["diagnostic_retry_feedback"] = feedback
         return records
 
 

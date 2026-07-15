@@ -413,7 +413,7 @@ def test_diagnostic_force_active_bypasses_efficacy_gates_but_audits_them(tmp_pat
     assert "replay_b3" not in gates
     assert attempt["replay_verdicts"] == []
     assert attempt["bypassed_gates"] == list(DIAGNOSTIC_BYPASSED_GATES)
-    assert attempt["hard_gate_count"] == 6
+    assert attempt["hard_gate_count"] == 5
     assert draft.audit["evolution_policy"] == (EVOLUTION_POLICY_DIAGNOSTIC_FORCE_ACTIVE)
     child = repository.publish(
         parent_hash=parent.snapshot_hash,
@@ -434,7 +434,7 @@ def test_diagnostic_force_active_bypasses_efficacy_gates_but_audits_them(tmp_pat
     )
 
 
-def test_diagnostic_force_active_rejects_hard_mechanics_failure(tmp_path):
+def test_diagnostic_force_active_audits_but_bypasses_mechanics_failure(tmp_path):
     class RejectingSkillMechanics(AcceptingMechanicsValidator):
         def validate_skill(self, candidate, evidence):
             return GateOutcome("mechanics", False, "fixture rejection")
@@ -449,12 +449,23 @@ def test_diagnostic_force_active_rejects_hard_mechanics_failure(tmp_path):
         evolution_policy=EVOLUTION_POLICY_DIAGNOSTIC_FORCE_ACTIVE,
     )
 
-    with pytest.raises(ValueError, match="hard admission gate failed: mechanics"):
-        updater.update(
-            parent,
-            _artifact(assignment, candidate=_candidate(1)),
-            assignment,
-        )
+    draft = updater.update(
+        parent,
+        _artifact(assignment, candidate=_candidate(1)),
+        assignment,
+    )
+
+    assert draft.candidate_disposition == "forced_active"
+    attempt = draft.audit["candidate_attempts"][0]
+    mechanics = next(gate for gate in attempt["gates"] if gate["gate"] == "mechanics")
+    assert mechanics == {
+        "gate": "mechanics",
+        "passed": False,
+        "detail": "fixture rejection",
+        "evidence_ids": [],
+        "experience_index": 1,
+    }
+    assert "mechanics" in attempt["bypassed_gates"]
 
 
 def test_diagnostic_force_active_rejects_skill_id_collision(tmp_path):

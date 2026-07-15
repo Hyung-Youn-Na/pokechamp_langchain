@@ -557,12 +557,14 @@ promotion에 사용할 수 없다.
 중단한다.
 
 - public-only/hidden-info 차단과 strict schema
-- Pokémon mechanics 검증
 - source segment 존재와 typed trigger 일치
 - skill ID 유일성, protected split, immutable parent/child hash
 
-대신 source mistake, duplicate, contradiction, B=3, probation 노출/승격은 admission 조건으로
-사용하지 않는다. duplicate/contradiction/source-mistake 결과는 advisory audit에 그대로 남고,
+대신 bounded Pokémon mechanics catalog, source mistake, duplicate, contradiction, B=3,
+probation 노출/승격은 admission 조건으로 사용하지 않는다. 현재 mechanics validator는
+Sucker Punch/Rapid Spin/Tera 소형 catalog 밖의 참인 일반 전략도 fail-closed하므로, 이 gate를
+유지하면 강제 진화 진단 자체가 성립하지 않는다. mechanics/duplicate/contradiction/
+source-mistake 결과는 advisory audit에 그대로 남고,
 모델은 battle마다 정확히 하나의 transferable lesson을 내야 한다. hard boundary를 통과한
 후보는 즉시 `active`가 되어 다음 battle부터 검색 가능하다. 후보가 null이거나 hard boundary를
 통과하지 못하면 parent를 그대로 둔 채 postrun을 실패시킨다.
@@ -573,8 +575,14 @@ Cloud critic이 JSON mode에서도 object 하나를 Markdown fence로 감싸는 
 `type` 또는 `category` alias만 `decision_type`으로 바꾼다. forced contract는 `content`를
 요구하지 않고 누락 시 system이 `policy`와 같은 migration alias를 만들지만, 모델이 서로 다른
 `policy/content`를 보내면 hard schema 실패로 남긴다. 적용 내역은 `author_records`에 남고 이후
-동일한 public/schema/mechanics/source-trigger hard gate를 다시 통과해야 한다. 등록 gated
+동일한 public/schema/source-trigger hard gate를 다시 통과해야 한다. 등록 gated
 author의 exact-JSON parser와 prompt bytes는 바뀌지 않는다.
+
+`evidence_decision_ids`가 비어 있지 않은 단일 문자열로 온 경우에만 한 원소 배열로 감싸고
+이 보정도 audit한다. lead lesson은 preview roster species와 표시된 type만 사용하며 source에
+없는 item/ability/move/stat/speed/grounded 주장을 금지한다. 남은 hard gate 실패 시 gate명과
+detail을 다음 author attempt에 전달해 동일 오류를 반복하지 않게 하지만, gate 자체를
+우회하지는 않는다.
 
 기본 방향 확인 실험은 frozen TRAIN 앞 10 pairing으로 `P0→forced S10`을 만든 뒤, 그 lineage가
 학습하지 않은 다음 TRAIN 5 pairing에서 `P0`와 `S10`을 paired 비교한다. 총 battle 수는

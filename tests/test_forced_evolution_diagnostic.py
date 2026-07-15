@@ -114,6 +114,32 @@ def test_forced_diagnostic_rejects_wrong_evaluation_snapshot():
         )
 
 
+def test_forced_training_keeps_mechanics_failure_as_advisory_only():
+    digest = "a" * 64
+    _assert_clean_result(
+        {
+            "phase": "diagnostic_train",
+            "finished": True,
+            "outcome": "win",
+            "expected_memory_snapshot_hash": digest,
+            "memory_snapshot_hash": digest,
+            "mechanics_validation_failures": 1,
+        }
+    )
+
+    with pytest.raises(ValueError, match="mechanics_validation_failures"):
+        _assert_clean_result(
+            {
+                "phase": "diagnostic_eval",
+                "finished": True,
+                "outcome": "win",
+                "expected_memory_snapshot_hash": digest,
+                "memory_snapshot_hash": digest,
+                "mechanics_validation_failures": 1,
+            }
+        )
+
+
 def test_registered_training_executor_cannot_force_candidates_in_gated_mode(
     tmp_path,
 ):
