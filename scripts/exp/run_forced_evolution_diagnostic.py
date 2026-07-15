@@ -134,10 +134,12 @@ def _run_author_smoke(root: Path, runtime: ProtocolRuntimeConfig) -> dict:
     raw = store.get_or_invoke(
         "strong-author-smoke",
         system_prompt=(
+            "Privately verify that 37*43 + 29*31 = 2490 before answering. "
             'Return exactly one JSON object: {"status":"ok"}. Do not add keys, '
-            "Markdown, or prose."
+            "Markdown, or prose. The arithmetic check must exercise the configured "
+            "thinking path, but it must not appear in the final JSON."
         ),
-        user_prompt="Confirm the configured author transport.",
+        user_prompt="Perform the private arithmetic check and confirm the transport.",
         model=model,
     )
     try:
