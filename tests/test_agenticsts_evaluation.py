@@ -992,6 +992,46 @@ def test_normalizer_rejects_tera_modifier_conflict_or_absence(tmp_path, llm_resp
     assert row["prompt_telemetry_failures"] > 0
 
 
+def test_normalizer_accepts_hyphenated_preview_order(tmp_path):
+    schedule = _schedule()
+    job = next(job for job in schedule["jobs"] if job["phase"] == "holdout")
+    envelope = _runner_envelope(job, tmp_path)
+    preview_path = tmp_path / "battle" / "preview_llm_log.jsonl"
+    preview = json.loads(preview_path.read_text(encoding="utf-8"))
+    preview["response"] = '{"team_order":"1-2-3-4-5-6"}'
+    preview_path.write_text(json.dumps(preview) + "\n", encoding="utf-8")
+    envelope["artifacts"]["preview_llm_log"] = _descriptor(preview_path)
+
+    row = normalize_runner_result(job, envelope)
+
+    assert row["prompt_telemetry_failures"] == 0
+
+
+@pytest.mark.parametrize(
+    ("derived_order", "response"),
+    (
+        ("123456", '{"my_plan":"Lead Dragonite."}'),
+        ("132456", '{"team_order":"1-2-3-4-5-6"}'),
+    ),
+)
+def test_normalizer_rejects_unsupported_or_tampered_preview_order(
+    tmp_path, derived_order, response
+):
+    schedule = _schedule()
+    job = next(job for job in schedule["jobs"] if job["phase"] == "holdout")
+    envelope = _runner_envelope(job, tmp_path)
+    preview_path = tmp_path / "battle" / "preview_llm_log.jsonl"
+    preview = json.loads(preview_path.read_text(encoding="utf-8"))
+    preview["order"] = derived_order
+    preview["response"] = response
+    preview_path.write_text(json.dumps(preview) + "\n", encoding="utf-8")
+    envelope["artifacts"]["preview_llm_log"] = _descriptor(preview_path)
+
+    row = normalize_runner_result(job, envelope)
+
+    assert row["prompt_telemetry_failures"] > 0
+
+
 @pytest.mark.parametrize("mutation", ["prompt_hash", "order", "derived_critic", "hits"])
 def test_normalize_runner_result_crosschecks_preview_memory_decision(
     tmp_path, mutation

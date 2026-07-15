@@ -1280,11 +1280,15 @@ def _prompt_telemetry_audit(
         if not isinstance(row.get("response"), str):
             failures += 1
         if row.get("status") == "llm_ok":
-            order = row.get("order")
-            evidence = str(row.get("response", "")) + json.dumps(
-                row.get("critic"), ensure_ascii=False, sort_keys=True
+            preview_user_prompt = row.get("user_prompt")
+            prompt_roster = (
+                _lead_roster_from_preview_prompt(preview_user_prompt)
+                if isinstance(preview_user_prompt, str)
+                else None
             )
-            if not isinstance(order, str) or not order or order not in evidence:
+            if prompt_roster is None or not preview_response_supports_order(
+                row, len(prompt_roster)
+            ):
                 failures += 1
         if preview_memory_enabled and len(lead_decisions) == 1:
             if row.get("status") != "llm_ok":
