@@ -31,6 +31,18 @@ from .snapshots import Snapshot
 
 GUIDE_CHECKPOINTS = frozenset({10, 20, 30})
 MAX_LINEAGE_CANDIDATES = 6
+EVOLUTION_POLICY_GATED = "gated"
+EVOLUTION_POLICY_DIAGNOSTIC_FORCE_ACTIVE = "diagnostic_force_active"
+EVOLUTION_POLICIES = frozenset(
+    {EVOLUTION_POLICY_GATED, EVOLUTION_POLICY_DIAGNOSTIC_FORCE_ACTIVE}
+)
+DIAGNOSTIC_BYPASSED_GATES = (
+    "source_mistake",
+    "duplicate",
+    "contradiction",
+    "replay_b3",
+    "probation",
+)
 _SYSTEM_OWNED_CANDIDATE_FIELDS = frozenset(
     {
         "usage_count",
@@ -599,7 +611,12 @@ class PostBattleUpdater:
         replay_judge: ReplayJudge,
         contradiction_detector: ContradictionDetector | None = None,
         max_lineage_candidates: int = MAX_LINEAGE_CANDIDATES,
+        evolution_policy: str = EVOLUTION_POLICY_GATED,
     ) -> None:
+        if evolution_policy not in EVOLUTION_POLICIES:
+            raise ValueError(f"unsupported evolution policy: {evolution_policy}")
+        if max_lineage_candidates <= 0:
+            raise ValueError("max_lineage_candidates must be positive")
         self.author = author
         self.mechanics = mechanics
         self.replay_judge = replay_judge
@@ -607,6 +624,7 @@ class PostBattleUpdater:
             contradiction_detector or NormalizedContradictionDetector()
         )
         self.max_lineage_candidates = max_lineage_candidates
+        self.evolution_policy = evolution_policy
 
     def set_postrun_attempt(self, attempt: int) -> None:
         for component in (self.author, self.replay_judge):
@@ -781,6 +799,14 @@ class PostBattleUpdater:
             candidate = self.author.propose_skill(artifact, episode, assignment)
         else:
             disposition = "candidate_cap"
+        if (
+            self.evolution_policy == EVOLUTION_POLICY_DIAGNOSTIC_FORCE_ACTIVE
+            and candidate is None
+        ):
+            raise ValueError(
+                "diagnostic force-active author produced no candidate; "
+                f"disposition={disposition}"
+            )
         if candidate is not None:
             candidate = dict(candidate)
             authored_system_fields = sorted(
@@ -865,63 +891,156 @@ class PostBattleUpdater:
                         candidate, evidence_by_id, assignment.experience_index
                     )
                 )
-            if all(g.passed for g in gates):
+            diagnostic_force = (
+                self.evolution_policy == EVOLUTION_POLICY_DIAGNOSTIC_FORCE_ACTIVE
+            )
+            verdicts: tuple[ReplayVerdict, ...] = ()
+            if diagnostic_force:
+                if all(g.passed for g in gates):
+                    skill_id = str(candidate.get("skill_id", ""))
+                    existing_ids = {str(skill.get("skill_id", "")) for skill in skills}
+                    gates.append(
+                        GateOutcome(
+                            "skill_id_unique",
+                            skill_id not in existing_ids,
+                            (
+                                ""
+                                if skill_id not in existing_ids
+                                else f"skill_id already exists: {skill_id}"
+                            ),
+                            evidence_ids=evidence_ids,
+                            experience_index=assignment.experience_index,
+                        )
+                    )
+                    supersedes = tuple(candidate.get("supersedes_skill_ids", ()))
+                    gates.append(
+                        GateOutcome(
+                            "diagnostic_no_supersession",
+                            not supersedes,
+                            (
+                                ""
+                                if not supersedes
+                                else "forced diagnostic skills cannot supersede"
+                            ),
+                            evidence_ids=evidence_ids,
+                            experience_index=assignment.experience_index,
+                        )
+                    )
+                hard_gate_count = len(gates)
+                hard_passed = all(g.passed for g in gates)
+                if hard_passed:
+                    # These outcomes remain visible as advisory evidence, but
+                    # the diagnostic deliberately does not use them for
+                    # admission.  B=3 is not called at all, avoiding three
+                    # extra model calls per battle.
+                    gates.extend(
+                        (
+                            source_mistake_gate(
+                                candidate,
+                                evidence_by_id,
+                                assignment.experience_index,
+                            ),
+                            duplicate_gate(
+                                candidate, skills, assignment.experience_index
+                            ),
+                            contradiction_gate(
+                                candidate,
+                                skills,
+                                self.contradictions,
+                                assignment.experience_index,
+                            ),
+                        )
+                    )
+                accepted = hard_passed
                 gates.append(
-                    source_mistake_gate(
-                        candidate, evidence_by_id, assignment.experience_index
+                    GateOutcome(
+                        "diagnostic_force_active",
+                        accepted,
+                        (
+                            "bypassed efficacy gates: "
+                            + ",".join(DIAGNOSTIC_BYPASSED_GATES)
+                            if accepted
+                            else "hard validity gate failed; override not applied"
+                        ),
+                        evidence_ids=evidence_ids,
+                        experience_index=assignment.experience_index,
                     )
                 )
-            if all(g.passed for g in gates):
-                gates.append(
-                    duplicate_gate(candidate, skills, assignment.experience_index)
-                )
-            if all(g.passed for g in gates):
-                gates.append(
-                    contradiction_gate(
+                disposition = "forced_active" if accepted else "rejected"
+            else:
+                if all(g.passed for g in gates):
+                    gates.append(
+                        source_mistake_gate(
+                            candidate, evidence_by_id, assignment.experience_index
+                        )
+                    )
+                if all(g.passed for g in gates):
+                    gates.append(
+                        duplicate_gate(candidate, skills, assignment.experience_index)
+                    )
+                if all(g.passed for g in gates):
+                    gates.append(
+                        contradiction_gate(
+                            candidate,
+                            skills,
+                            self.contradictions,
+                            assignment.experience_index,
+                        )
+                    )
+                if all(g.passed for g in gates):
+                    replay_gate, verdicts = replay_b3_gate(
                         candidate,
-                        skills,
-                        self.contradictions,
+                        evidence,
+                        self.replay_judge,
                         assignment.experience_index,
                     )
+                    gates.append(replay_gate)
+                accepted = all(gate.passed for gate in gates)
+                disposition = "probation" if accepted else "rejected"
+            attempt_record: dict[str, Any] = {
+                "assignment_id": assignment.assignment_id,
+                "experience_index": assignment.experience_index,
+                "skill_id": str(candidate.get("skill_id", "")),
+                **(
+                    {"candidate": candidate}
+                    if gates[0].passed
+                    else {
+                        "candidate_sha256": sha256_bytes(
+                            canonical_json_bytes(candidate)
+                        )
+                    }
+                ),
+                "gates": [gate.to_dict() for gate in gates],
+                "replay_verdicts": [
+                    _redact_raw_response(verdict.to_dict()) for verdict in verdicts
+                ],
+                "disposition": disposition,
+            }
+            if diagnostic_force:
+                attempt_record.update(
+                    {
+                        "evolution_policy": self.evolution_policy,
+                        "hard_gate_count": hard_gate_count,
+                        "bypassed_gates": list(DIAGNOSTIC_BYPASSED_GATES),
+                    }
                 )
-            verdicts: tuple[ReplayVerdict, ...] = ()
-            if all(g.passed for g in gates):
-                replay_gate, verdicts = replay_b3_gate(
-                    candidate,
-                    evidence,
-                    self.replay_judge,
-                    assignment.experience_index,
+            candidate_attempts.append(attempt_record)
+            if diagnostic_force and not accepted:
+                failed = [
+                    gate.gate for gate in gates[:hard_gate_count] if not gate.passed
+                ]
+                raise ValueError(
+                    "diagnostic hard admission gate failed: " + ",".join(failed)
                 )
-                gates.append(replay_gate)
-            accepted = all(gate.passed for gate in gates)
-            disposition = "probation" if accepted else "rejected"
-            candidate_attempts.append(
-                {
-                    "assignment_id": assignment.assignment_id,
-                    "experience_index": assignment.experience_index,
-                    "skill_id": str(candidate.get("skill_id", "")),
-                    **(
-                        {"candidate": candidate}
-                        if gates[0].passed
-                        else {
-                            "candidate_sha256": sha256_bytes(
-                                canonical_json_bytes(candidate)
-                            )
-                        }
-                    ),
-                    "gates": [gate.to_dict() for gate in gates],
-                    "replay_verdicts": [
-                        _redact_raw_response(verdict.to_dict()) for verdict in verdicts
-                    ],
-                    "disposition": disposition,
-                }
-            )
             if accepted:
-                candidate["status"] = "probation"
+                candidate["status"] = "active" if diagnostic_force else "probation"
                 candidate["gate_results"] = [gate.to_dict() for gate in gates]
                 skills.append(candidate)
 
-        if assignment.experience_index == 30:
+        if (
+            assignment.experience_index == 30
+            and self.evolution_policy == EVOLUTION_POLICY_GATED
+        ):
             freeze_attempts.extend(
                 _freeze_probation(
                     skills,
@@ -930,22 +1049,25 @@ class PostBattleUpdater:
                 )
             )
 
-        updates.append(
-            {
-                "assignment_id": assignment.assignment_id,
-                "battle_tag": artifact.battle_tag,
-                "artifact_hash": artifact.artifact_hash,
-                "episode_id": str(episode["episode_id"]),
-                "episode_gates": [gate.to_dict() for gate in episode_gates],
-                "candidate_disposition": disposition,
-                "experience_index": assignment.experience_index,
-            }
-        )
+        update_record: dict[str, Any] = {
+            "assignment_id": assignment.assignment_id,
+            "battle_tag": artifact.battle_tag,
+            "artifact_hash": artifact.artifact_hash,
+            "episode_id": str(episode["episode_id"]),
+            "episode_gates": [gate.to_dict() for gate in episode_gates],
+            "candidate_disposition": disposition,
+            "experience_index": assignment.experience_index,
+        }
+        if self.evolution_policy == EVOLUTION_POLICY_DIAGNOSTIC_FORCE_ACTIVE:
+            update_record["evolution_policy"] = self.evolution_policy
+        updates.append(update_record)
         audit["candidate_attempts"] = candidate_attempts
         audit["guide_attempts"] = guide_attempts
         audit["probation_exposures"] = exposure_attempts
         audit["probation_freezes"] = freeze_attempts
         audit["postbattle_updates"] = updates
+        if self.evolution_policy == EVOLUTION_POLICY_DIAGNOSTIC_FORCE_ACTIVE:
+            audit["evolution_policy"] = self.evolution_policy
         author_audit = getattr(self.author, "audit_records", None)
         if callable(author_audit):
             audit["author_records"] = list(author_audit())
@@ -968,6 +1090,10 @@ class PostBattleUpdater:
 
 __all__ = [
     "ArtifactAuthor",
+    "DIAGNOSTIC_BYPASSED_GATES",
+    "EVOLUTION_POLICIES",
+    "EVOLUTION_POLICY_DIAGNOSTIC_FORCE_ACTIVE",
+    "EVOLUTION_POLICY_GATED",
     "EvolutionAuthor",
     "GUIDE_CHECKPOINTS",
     "MAX_LINEAGE_CANDIDATES",

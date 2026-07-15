@@ -194,16 +194,19 @@ class ProtectedSplitLedger:
                     f"authoring ledger {split} pairing rows are misaligned"
                 )
 
+            player_values = tuple(str(item) for item in players)
+            opponent_values = tuple(str(item) for item in opponents)
             player_hashes = tuple(
-                _require_sha256(item, f"{split} player fingerprint") for item in players
+                _require_sha256(item, f"{split} player fingerprint")
+                for item in player_values
             )
             opponent_hashes = tuple(
                 _require_sha256(item, f"{split} opponent fingerprint")
-                for item in opponents
+                for item in opponent_values
             )
             expected_pairings = tuple(
                 "matchup:" + sha256_bytes(f"{player}>{opponent}".encode("utf-8"))
-                for player, opponent in zip(player_hashes, opponent_hashes)
+                for player, opponent in zip(player_values, opponent_values)
             )
             if tuple(pairings) != expected_pairings:
                 raise ValueError(

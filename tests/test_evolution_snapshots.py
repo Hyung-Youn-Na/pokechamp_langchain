@@ -279,6 +279,35 @@ def test_live_authoring_ledger_requires_complete_dev_holdout_protection():
         ProtectedSplitLedger.from_authoring_mapping(invalid_source)
 
 
+def test_live_authoring_ledger_accepts_frozen_prefixed_pairing_identity():
+    value = _authoring_ledger()
+    for split in ("dev", "holdout"):
+        summary = value["evaluation_splits"][split]
+        player = "sha256:" + summary["player_team_fingerprints"][0]
+        opponent = "sha256:" + summary["opponent_team_fingerprints"][0]
+        summary["player_team_fingerprints"] = [player]
+        summary["opponent_team_fingerprints"] = [opponent]
+        pairing = (
+            "matchup:" + hashlib.sha256(f"{player}>{opponent}".encode()).hexdigest()
+        )
+        summary["pairing_ids"] = [pairing]
+    value["protected_team_fingerprints"] = [
+        "sha256:" + fingerprint for fingerprint in value["protected_team_fingerprints"]
+    ]
+    value["protected_pairing_ids"] = [
+        value["evaluation_splits"][split]["pairing_ids"][0]
+        for split in ("dev", "holdout")
+    ]
+
+    ledger = ProtectedSplitLedger.from_authoring_mapping(value)
+
+    assert len(ledger.protected_pairing_ids) == 2
+    assert all(
+        not fingerprint.startswith("sha256:")
+        for fingerprint in ledger.protected_team_fingerprints
+    )
+
+
 def test_builtin_mechanics_and_normalized_contradiction_are_fail_closed():
     mechanics = BuiltinPokemonMechanicsValidator()
     assert mechanics.validate_skill(

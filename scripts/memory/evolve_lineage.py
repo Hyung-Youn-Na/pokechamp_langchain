@@ -36,7 +36,11 @@ from pokechamp.memory.evolution.models import (  # noqa: E402
 from pokechamp.memory.evolution.orchestrator import (  # noqa: E402
     EvolutionOrchestrator,
 )
-from pokechamp.memory.evolution.postbattle import PostBattleUpdater  # noqa: E402
+from pokechamp.memory.evolution.postbattle import (  # noqa: E402
+    EVOLUTION_POLICY_DIAGNOSTIC_FORCE_ACTIVE,
+    EVOLUTION_POLICY_GATED,
+    PostBattleUpdater,
+)
 from pokechamp.memory.evolution.runner import (  # noqa: E402
     SubprocessBattleRunner,
     SubprocessRunnerConfig,
@@ -246,6 +250,17 @@ def derive_arm(args: argparse.Namespace) -> int:
 
 def run_assignment(args: argparse.Namespace) -> int:
     assignment = _assignment(args.assignment)
+    evolution_policy = {
+        "gated": EVOLUTION_POLICY_GATED,
+        "forced_efficacy": EVOLUTION_POLICY_DIAGNOSTIC_FORCE_ACTIVE,
+    }[args.evolution_admission_mode]
+    if evolution_policy == EVOLUTION_POLICY_DIAGNOSTIC_FORCE_ACTIVE and (
+        assignment.metadata.get("evolution_policy") != evolution_policy
+        or assignment.metadata.get("diagnostic") is not True
+    ):
+        raise ValueError(
+            "forced_efficacy requires a diagnostic assignment bound to its policy"
+        )
     assert_same_backbone(args.author_backend, args.player_backend)
     runner = _runner(args)
     paths = _runner_paths(args.evolution_root, assignment)
@@ -258,6 +273,7 @@ def run_assignment(args: argparse.Namespace) -> int:
                 "assignment_id": assignment.assignment_id,
                 "command": command,
                 "shell_command": shlex.join(command),
+                "evolution_admission_mode": args.evolution_admission_mode,
             }
         )
         return 0
@@ -290,6 +306,9 @@ def run_assignment(args: argparse.Namespace) -> int:
         model=model,
         identity=identity,
         response_store=response_store,
+        require_skill_candidate=(
+            evolution_policy == EVOLUTION_POLICY_DIAGNOSTIC_FORCE_ACTIVE
+        ),
     )
     judge = DurableModelReplayJudge(
         model=model,
@@ -300,6 +319,16 @@ def run_assignment(args: argparse.Namespace) -> int:
         author=author,
         mechanics=BuiltinPokemonMechanicsValidator(),
         replay_judge=judge,
+        max_lineage_candidates=(
+            args.max_lineage_candidates
+            if args.max_lineage_candidates is not None
+            else (
+                30
+                if evolution_policy == EVOLUTION_POLICY_DIAGNOSTIC_FORCE_ACTIVE
+                else 6
+            )
+        ),
+        evolution_policy=evolution_policy,
     )
     orchestrator = EvolutionOrchestrator(
         args.evolution_root,
@@ -317,6 +346,7 @@ def run_assignment(args: argparse.Namespace) -> int:
             "child_hash": result.child_hash,
             "experience_index": result.experience_index,
             "resumed": result.resumed,
+            "evolution_admission_mode": args.evolution_admission_mode,
         }
     )
     return 0
@@ -359,6 +389,16 @@ def _add_runner_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--author-prompt-hash", required=True)
     parser.add_argument("--author-max-tokens", type=int, default=4096)
     parser.add_argument("--authoring-protected-ledger", type=Path)
+    parser.add_argument(
+        "--evolution-admission-mode",
+        choices=("gated", "forced_efficacy"),
+        default="gated",
+        help=(
+            "Diagnostic forced_efficacy requires one valid candidate per battle "
+            "and admits it directly as active; never use it for registered runs."
+        ),
+    )
+    parser.add_argument("--max-lineage-candidates", type=int)
     parser.add_argument("--dry-run", action="store_true")
 
 

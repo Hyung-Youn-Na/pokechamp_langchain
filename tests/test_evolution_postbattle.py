@@ -16,10 +16,13 @@ from pokechamp.memory.evolution.gates import (
 from pokechamp.memory.evolution.models import (
     Assignment,
     BattleArtifact,
+    GateOutcome,
     ReplayVerdict,
 )
 from pokechamp.memory.evolution.postbattle import (
     ArtifactAuthor,
+    DIAGNOSTIC_BYPASSED_GATES,
+    EVOLUTION_POLICY_DIAGNOSTIC_FORCE_ACTIVE,
     PostBattleUpdater,
     StaticReplayJudge,
 )
@@ -356,6 +359,148 @@ def test_rich_episode_and_b3_candidate_enter_probation(tmp_path):
     attempt = draft.audit["candidate_attempts"][0]
     assert attempt["disposition"] == "probation"
     assert all("raw_response" not in row for row in attempt["replay_verdicts"])
+
+
+def test_diagnostic_force_active_bypasses_efficacy_gates_but_audits_them(tmp_path):
+    repository = SnapshotRepository(tmp_path / "snapshots")
+    candidate = _candidate(2)
+    existing = {
+        "skill_id": "existing-duplicate",
+        "name": "Existing duplicate",
+        "category": "combat",
+        "status": "active",
+        "trigger": dict(candidate["trigger"]),
+        "policy": candidate["policy"],
+        "content": candidate["policy"],
+        "evidence_decision_ids": ["old-segment"],
+    }
+    parent = _parent_at(repository, 1, skills=(existing,))
+    assignment = _assignment(parent, 2)
+    artifact_value = _artifact(assignment, candidate=candidate).to_dict()
+    segment = dict(artifact_value["decision_segments"][0])
+    segment.update(
+        {
+            "mistake": "",
+            "correction": "",
+            "mistake_public_evidence": {},
+        }
+    )
+    artifact_value["decision_segments"] = [segment]
+    updater = PostBattleUpdater(
+        author=ArtifactAuthor(),
+        mechanics=BuiltinPokemonMechanicsValidator(),
+        replay_judge=StaticReplayJudge({}),
+        max_lineage_candidates=30,
+        evolution_policy=EVOLUTION_POLICY_DIAGNOSTIC_FORCE_ACTIVE,
+    )
+
+    draft = updater.update(
+        parent,
+        BattleArtifact.from_mapping(artifact_value),
+        assignment,
+    )
+
+    evolved = next(
+        skill for skill in draft.skills if skill["skill_id"] == "candidate-2"
+    )
+    assert evolved["status"] == "active"
+    assert draft.candidate_disposition == "forced_active"
+    attempt = draft.audit["candidate_attempts"][0]
+    gates = {gate["gate"]: gate for gate in attempt["gates"]}
+    assert gates["source_mistake"]["passed"] is False
+    assert gates["duplicate"]["passed"] is False
+    assert gates["diagnostic_force_active"]["passed"] is True
+    assert "replay_b3" not in gates
+    assert attempt["replay_verdicts"] == []
+    assert attempt["bypassed_gates"] == list(DIAGNOSTIC_BYPASSED_GATES)
+    assert attempt["hard_gate_count"] == 6
+    assert draft.audit["evolution_policy"] == (EVOLUTION_POLICY_DIAGNOSTIC_FORCE_ACTIVE)
+    child = repository.publish(
+        parent_hash=parent.snapshot_hash,
+        experience_index=assignment.experience_index,
+        lineage_id=assignment.lineage_id,
+        assignment_id=assignment.assignment_id,
+        episodes=draft.episodes,
+        guides=draft.guides,
+        skills=draft.skills,
+        audit=draft.audit,
+        allowed_changes=draft.changed_layers,
+        require_one_episode=True,
+        relationship="lineage_child",
+    )
+    assert any(
+        skill["skill_id"] == "candidate-2" and skill["status"] == "active"
+        for skill in child.skills
+    )
+
+
+def test_diagnostic_force_active_rejects_hard_mechanics_failure(tmp_path):
+    class RejectingSkillMechanics(AcceptingMechanicsValidator):
+        def validate_skill(self, candidate, evidence):
+            return GateOutcome("mechanics", False, "fixture rejection")
+
+    repository = SnapshotRepository(tmp_path / "snapshots")
+    parent = _parent_at(repository, 0)
+    assignment = _assignment(parent, 1)
+    updater = PostBattleUpdater(
+        author=ArtifactAuthor(),
+        mechanics=RejectingSkillMechanics(),
+        replay_judge=StaticReplayJudge({}),
+        evolution_policy=EVOLUTION_POLICY_DIAGNOSTIC_FORCE_ACTIVE,
+    )
+
+    with pytest.raises(ValueError, match="hard admission gate failed: mechanics"):
+        updater.update(
+            parent,
+            _artifact(assignment, candidate=_candidate(1)),
+            assignment,
+        )
+
+
+def test_diagnostic_force_active_rejects_skill_id_collision(tmp_path):
+    repository = SnapshotRepository(tmp_path / "snapshots")
+    candidate = _candidate(2)
+    parent = _parent_at(
+        repository,
+        1,
+        skills=(
+            {
+                "skill_id": candidate["skill_id"],
+                "status": "active",
+                "trigger": {"decision_type": "normal_move"},
+                "policy": "An older distinct policy.",
+            },
+        ),
+    )
+    assignment = _assignment(parent, 2)
+    updater = PostBattleUpdater(
+        author=ArtifactAuthor(),
+        mechanics=BuiltinPokemonMechanicsValidator(),
+        replay_judge=StaticReplayJudge({}),
+        evolution_policy=EVOLUTION_POLICY_DIAGNOSTIC_FORCE_ACTIVE,
+    )
+
+    with pytest.raises(ValueError, match="hard admission gate failed: skill_id_unique"):
+        updater.update(
+            parent,
+            _artifact(assignment, candidate=candidate),
+            assignment,
+        )
+
+
+def test_diagnostic_force_active_rejects_missing_required_candidate(tmp_path):
+    repository = SnapshotRepository(tmp_path / "snapshots")
+    parent = _parent_at(repository, 0)
+    assignment = _assignment(parent, 1)
+    updater = PostBattleUpdater(
+        author=ArtifactAuthor(),
+        mechanics=BuiltinPokemonMechanicsValidator(),
+        replay_judge=StaticReplayJudge({}),
+        evolution_policy=EVOLUTION_POLICY_DIAGNOSTIC_FORCE_ACTIVE,
+    )
+
+    with pytest.raises(ValueError, match="produced no candidate"):
+        updater.update(parent, _artifact(assignment, candidate=None), assignment)
 
 
 def test_episode_reserves_exactly_one_preview_slot_and_keeps_combat_identity():

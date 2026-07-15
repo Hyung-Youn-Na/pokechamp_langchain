@@ -583,6 +583,64 @@ def test_model_author_hydrates_mistake_evidence_from_public_transition(tmp_path)
     }
 
 
+def test_force_active_model_author_requires_one_candidate(tmp_path):
+    repository = SnapshotRepository(tmp_path / "snapshots")
+    parent = _root(repository)
+    manifest = tmp_path / "train.json"
+    digest = _write_manifest(manifest)
+    assignment = _assignment(parent, manifest, digest)
+    identity = ModelIdentity(
+        backend="ollama:glm-5.1:cloud",
+        model_version="glm-5.1",
+        temperature=0.3,
+        prompt_hash="q" * 64,
+    )
+    model = CapturingModel(['{"segment_annotations":[],"candidate_skill":null}'])
+    author = DurableModelAuthor(
+        model=model,
+        identity=identity,
+        response_store=DurableResponseStore(tmp_path / "responses", identity),
+        require_skill_candidate=True,
+    )
+
+    episode = author.build_episode(_artifact(assignment), assignment)
+    with pytest.raises(AuthoringError, match="must emit candidate_skill"):
+        author.propose_skill(_artifact(assignment), episode, assignment)
+
+    assert "Emit exactly one candidate_skill object" in model.prompts[0][0]
+    assert "required object" in model.prompts[0][1]
+
+
+def test_default_model_author_keeps_registered_prompt_bytes(tmp_path):
+    repository = SnapshotRepository(tmp_path / "snapshots")
+    parent = _root(repository)
+    manifest = tmp_path / "train.json"
+    digest = _write_manifest(manifest)
+    assignment = _assignment(parent, manifest, digest)
+    identity = ModelIdentity(
+        backend="ollama:glm-5.1:cloud",
+        model_version="glm-5.1",
+        temperature=0.3,
+        prompt_hash="q" * 64,
+    )
+    model = CapturingModel(['{"segment_annotations":[],"candidate_skill":null}'])
+    author = DurableModelAuthor(
+        model=model,
+        identity=identity,
+        response_store=DurableResponseStore(tmp_path / "responses", identity),
+    )
+
+    author.build_episode(_artifact(assignment), assignment)
+
+    assert hashlib.sha256(model.prompts[0][0].encode()).hexdigest() == (
+        "7bce97e533dde75088a434abaf8dd3f9a9384a8d850844fc19a405dcb938ef42"
+    )
+    assert (
+        json.loads(model.prompts[0][1])["response_contract"]["candidate_skill"]
+        == "object with these fields, or null"
+    )
+
+
 def test_model_author_rejects_nonpublic_mistake_evidence_path(tmp_path):
     repository = SnapshotRepository(tmp_path / "snapshots")
     parent = _root(repository)

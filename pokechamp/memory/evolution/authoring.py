@@ -259,10 +259,12 @@ class DurableModelAuthor:
         model: JsonTextModel,
         identity: ModelIdentity,
         response_store: DurableResponseStore,
+        require_skill_candidate: bool = False,
     ) -> None:
         self.model = model
         self.identity = identity
         self.responses = response_store
+        self.require_skill_candidate = bool(require_skill_candidate)
         self.base = ArtifactAuthor()
         self._battle_response: dict[str, Any] | None = None
         self._attempt = 1
@@ -282,23 +284,51 @@ class DurableModelAuthor:
     ) -> dict[str, Any]:
         if self._battle_response is not None:
             return self._battle_response
-        system = (
-            "You are a Pokemon post-battle critic. Use only the supplied public "
-            "states and legal actions. Return exact JSON with keys "
-            "segment_annotations (array) and candidate_skill (object or null). "
-            "At most one candidate, citing exactly one segment that has a nonempty "
-            "publicly judgeable mistake and correction. For every such annotation, "
-            "cite actual_action_id plus at least one exact first-level field under "
-            "public_snapshot or next_public_snapshot in public_evidence_paths; give "
-            "that segment high importance so it is retained. Never infer hidden "
-            "item, ability, move, "
-            "or Tera. A team-preview source has decision_type lead: its candidate "
-            "must use category lead and at least one pre-decision own/opponent "
-            "roster trigger. Never put the realized opponent lead, next state, or "
-            "battle outcome into a lead trigger or policy; those are retrospective "
-            "evidence only. Do not emit counters, gate history, provenance, or "
-            "experience indices; those fields are system-owned."
-        )
+        if self.require_skill_candidate:
+            system = (
+                "You are a Pokemon post-battle critic. Use only the supplied public "
+                "states and legal actions. Return exact JSON with keys "
+                "segment_annotations (array) and candidate_skill (object). Emit "
+                "exactly one candidate_skill object, even when no clear mistake "
+                "occurred. Distill one reusable strategic lesson grounded in exactly "
+                "one supplied source segment. The candidate may cite a segment "
+                "without a mistake annotation, but its typed trigger must match that "
+                "source. Include the cited segment in segment_annotations with high "
+                "importance so it is retained; when there is no judgeable mistake, "
+                "use empty mistake/correction strings and an empty "
+                "public_evidence_paths array. Make skill_id unique by incorporating "
+                "assignment_id, and set supersedes_skill_ids to an empty array. For "
+                "every mistake annotation, cite actual_action_id plus at least one "
+                "exact first-level field under public_snapshot or "
+                "next_public_snapshot in public_evidence_paths; give that segment "
+                "high importance so it is retained. Never infer hidden item, "
+                "ability, move, or Tera. A team-preview source has decision_type "
+                "lead: its candidate must use category lead and at least one "
+                "pre-decision own/opponent roster trigger. Never put the realized "
+                "opponent lead, next state, or battle outcome into a lead trigger or "
+                "policy; those are retrospective evidence only. Do not emit "
+                "counters, gate history, provenance, or experience indices; those "
+                "fields are system-owned."
+            )
+        else:
+            # Keep the registered gated author's prompt byte-for-byte stable.
+            system = (
+                "You are a Pokemon post-battle critic. Use only the supplied public "
+                "states and legal actions. Return exact JSON with keys "
+                "segment_annotations (array) and candidate_skill (object or null). "
+                "At most one candidate, citing exactly one segment that has a nonempty "
+                "publicly judgeable mistake and correction. For every such annotation, "
+                "cite actual_action_id plus at least one exact first-level field under "
+                "public_snapshot or next_public_snapshot in public_evidence_paths; give "
+                "that segment high importance so it is retained. Never infer hidden "
+                "item, ability, move, "
+                "or Tera. A team-preview source has decision_type lead: its candidate "
+                "must use category lead and at least one pre-decision own/opponent "
+                "roster trigger. Never put the realized opponent lead, next state, or "
+                "battle outcome into a lead trigger or policy; those are retrospective "
+                "evidence only. Do not emit counters, gate history, provenance, or "
+                "experience indices; those fields are system-owned."
+            )
         user = json.dumps(
             {
                 "assignment": assignment.to_dict(),
@@ -316,7 +346,11 @@ class DurableModelAuthor:
                             "importance": "number",
                         }
                     ],
-                    "candidate_skill": "object with these fields, or null",
+                    "candidate_skill": (
+                        "required object with these fields"
+                        if self.require_skill_candidate
+                        else "object with these fields, or null"
+                    ),
                     "candidate_skill_fields": {
                         "skill_id": "string",
                         "name": "string",
@@ -433,6 +467,10 @@ class DurableModelAuthor:
     ) -> Mapping[str, Any] | None:
         candidate = self._invoke_battle(artifact, assignment).get("candidate_skill")
         if candidate is None:
+            if self.require_skill_candidate:
+                raise AuthoringError(
+                    "diagnostic force-active author must emit candidate_skill"
+                )
             return None
         if not isinstance(candidate, Mapping):
             raise AuthoringError("candidate_skill must be an object or null")

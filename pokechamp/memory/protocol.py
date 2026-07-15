@@ -1478,12 +1478,26 @@ class OrchestratedTrainingExecutor:
         train_manifest: Path,
         runtime: ProtocolRuntimeConfig,
         protected_ledger: ProtectedSplitLedger,
+        evolution_policy: str = "gated",
+        require_skill_candidate: bool = False,
+        max_lineage_candidates: int = 6,
     ) -> None:
+        if evolution_policy not in {"gated", "diagnostic_force_active"}:
+            raise ValueError(f"unsupported evolution policy: {evolution_policy}")
+        if evolution_policy == "gated" and require_skill_candidate:
+            raise ValueError(
+                "registered gated evolution cannot require a skill candidate"
+            )
+        if max_lineage_candidates <= 0:
+            raise ValueError("max_lineage_candidates must be positive")
         self.evolution_root = evolution_root
         self.snapshot_root = snapshot_root
         self.train_manifest = train_manifest
         self.runtime = runtime
         self.protected_ledger = protected_ledger
+        self.evolution_policy = evolution_policy
+        self.require_skill_candidate = require_skill_candidate
+        self.max_lineage_candidates = max_lineage_candidates
 
     def _paths(self, assignment: Assignment) -> RunnerPaths:
         directory = (
@@ -1545,12 +1559,17 @@ class OrchestratedTrainingExecutor:
         )
         updater = PostBattleUpdater(
             author=DurableModelAuthor(
-                model=model, identity=identity, response_store=responses
+                model=model,
+                identity=identity,
+                response_store=responses,
+                require_skill_candidate=self.require_skill_candidate,
             ),
             mechanics=BuiltinPokemonMechanicsValidator(),
             replay_judge=DurableModelReplayJudge(
                 model=model, identity=identity, response_store=responses
             ),
+            max_lineage_candidates=self.max_lineage_candidates,
+            evolution_policy=self.evolution_policy,
         )
         runner = SubprocessBattleRunner(
             SubprocessRunnerConfig(
@@ -1678,6 +1697,18 @@ class AgenticSTSProtocolController:
         )
         self.runtime = runtime
         self.frozen_executor = frozen_executor
+        if getattr(training_executor, "evolution_policy", "gated") != "gated":
+            raise ProtocolIdentityError(
+                "registered protocol forbids diagnostic evolution policies"
+            )
+        if getattr(training_executor, "require_skill_candidate", False):
+            raise ProtocolIdentityError(
+                "registered protocol forbids forced candidate authoring"
+            )
+        if getattr(training_executor, "max_lineage_candidates", 6) != 6:
+            raise ProtocolIdentityError(
+                "registered protocol requires the six-candidate lineage cap"
+            )
         self.training_executor = training_executor
         self.expected_showdown_commit = self._p0_showdown_commit()
         self.expected_showdown_runtime_sha256 = _normalise_hash(

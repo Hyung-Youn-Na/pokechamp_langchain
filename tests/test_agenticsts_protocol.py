@@ -742,6 +742,27 @@ def _controller(
     )
 
 
+def test_registered_protocol_rejects_forced_evolution_executor(tmp_path: Path) -> None:
+    fixture = _fixture(tmp_path)
+    frozen = _FakeFrozen(fixture)
+    training = _FakeTraining(fixture, frozen.events)
+    training.evolution_policy = "diagnostic_force_active"
+    training.require_skill_candidate = True
+
+    with pytest.raises(ProtocolIdentityError, match="diagnostic evolution"):
+        _controller(fixture, frozen, training)
+
+
+def test_registered_protocol_requires_six_candidate_cap(tmp_path: Path) -> None:
+    fixture = _fixture(tmp_path)
+    frozen = _FakeFrozen(fixture)
+    training = _FakeTraining(fixture, frozen.events)
+    training.max_lineage_candidates = 30
+
+    with pytest.raises(ProtocolIdentityError, match="six-candidate"):
+        _controller(fixture, frozen, training)
+
+
 def test_complete_protocol_groups_n10_chains_snapshots_and_renders_all_commands(
     tmp_path: Path,
 ) -> None:

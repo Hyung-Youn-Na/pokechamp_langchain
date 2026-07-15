@@ -544,3 +544,60 @@ uv run pytest -q \
   tests/test_agenticsts_protocol.py \
   tests/test_agenticsts_evaluation.py
 ```
+
+## 12. 강제 진화 효과 진단(등록 protocol 외)
+
+L4 episode는 정상 evolution에서도 매 TRAIN battle마다 하나씩 추가된다. 실제로 진화가
+느리게 보이는 병목은 L5가 `candidate=null`, lineage cap 6, source mistake, 중복/충돌,
+B=3, probation 노출과 S30 승격을 모두 거치는 부분이다. 이를 분리해 관찰하기 위해
+`forced_efficacy` diagnostic을 제공한다. 이 모드는 등록 326-battle protocol이나 production
+promotion에 사용할 수 없다.
+
+강제 진화는 무결성 검증까지 없애는 모드가 아니다. 다음 hard boundary는 계속 실패 시
+중단한다.
+
+- public-only/hidden-info 차단과 strict schema
+- Pokémon mechanics 검증
+- source segment 존재와 typed trigger 일치
+- skill ID 유일성, protected split, immutable parent/child hash
+
+대신 source mistake, duplicate, contradiction, B=3, probation 노출/승격은 admission 조건으로
+사용하지 않는다. duplicate/contradiction/source-mistake 결과는 advisory audit에 그대로 남고,
+모델은 battle마다 정확히 하나의 transferable lesson을 내야 한다. hard boundary를 통과한
+후보는 즉시 `active`가 되어 다음 battle부터 검색 가능하다. 후보가 null이거나 hard boundary를
+통과하지 못하면 parent를 그대로 둔 채 postrun을 실패시킨다.
+
+기본 방향 확인 실험은 frozen TRAIN 앞 10 pairing으로 `P0→forced S10`을 만든 뒤, 그 lineage가
+학습하지 않은 다음 TRAIN 5 pairing에서 `P0`와 `S10`을 paired 비교한다. 총 battle 수는
+`10 + 5×2 = 20`이다. 등록 DEV/HOLDOUT은 열지 않으며 snapshot repository도 별도로 만든다.
+5 paired cell에서는 한 승부가 20pp이므로 결과는 체감·방향 확인용일 뿐 promotion 근거가
+아니다. 단일 seed에서도 pairing마다 `P0→S10`, `S10→P0` 순서를 교차해 시간대·Cloud
+혼잡 drift를 완화한다. 더 많은 seed는 이 교차의 시작 arm도 뒤집지만 여전히 확증 실험으로
+해석하지 않는다.
+
+```bash
+FROZEN=.temp/experiments/agenticsts-evolution/frozen
+P0=2bd8d13dab76f45cf3492338fef2d2dabbe41ae3054a54a4ae0b9a42fff49f5a
+
+env -u OLLAMA_API_KEY -u PYTHONPATH \
+  PYTHONHASHSEED=0 PYTHONNOUSERSITE=1 SHOWDOWN_PORT=8000 \
+  POKECHAMP_OLLAMA_ENDPOINT_MODE=local_client \
+  POKECHAMP_OLLAMA_CLOUD_LOCK_PATH=/tmp/pokechamp-ollama-cloud-$UID.lock \
+  POKECHAMP_OLLAMA_CLOUD_LOCK_TIMEOUT_SECONDS=3600 \
+  POKECHAMP_OLLAMA_CLOUD_REQUEST_TIMEOUT_SECONDS=600 \
+  POKECHAMP_OLLAMA_CLOUD_MAX_EMPTY_RETRIES=3 \
+  uv run python scripts/exp/run_forced_evolution_diagnostic.py \
+  --root .temp/experiments/agenticsts-forced-diagnostic/s10-seed42 \
+  --source-snapshot-root .temp/experiments/agenticsts-evolution/snapshots \
+  --p0-hash "$P0" \
+  --train-manifest "$FROZEN/train.manifest.json" \
+  --authoring-protected-ledger "$FROZEN/authoring_protected_ledger.json" \
+  --train-battles 10 --eval-pairings 5 --eval-seeds 42
+```
+
+여기서도 모델 호출은 Ollama 직접 API가 아니라 `127.0.0.1:11434`의 local client를
+경유하며 모델명은 `glm-5.1:cloud`다. 모든 battle은 순차 실행되고 local-client capacity-1
+lock, empty-response 재시도, pre-action-only process 재시도, durable postrun resume 계약을
+그대로 사용한다. 결과의 `analysis.json`은 paired win delta와 survivor/turn/token/call/time
+차이, L4/L5 hit rate, 실제 forced skill retrieval coverage를 함께 기록하며
+`promotion_eligible=false`를 고정한다.
