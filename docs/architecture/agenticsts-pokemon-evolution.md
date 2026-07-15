@@ -597,39 +597,59 @@ postrun 재시도를 소모하지 않게 하기 위한 forced-only 지시이며,
 detail을 다음 author attempt에 전달해 동일 오류를 반복하지 않게 하지만, gate 자체를
 우회하지는 않는다.
 
-기본 방향 확인 실험은 frozen TRAIN 앞 10 pairing으로 `P0→forced S10`을 만든 뒤, 그 lineage가
-학습하지 않은 다음 TRAIN 5 pairing에서 `P0`와 `S10`을 paired 비교한다. 총 battle 수는
-`10 + 5×2 = 20`이다. 등록 DEV/HOLDOUT은 열지 않으며 snapshot repository도 별도로 만든다.
-5 paired cell에서는 한 승부가 20pp이므로 결과는 체감·방향 확인용일 뿐 promotion 근거가
-아니다. 단일 seed에서도 pairing마다 `P0→S10`, `S10→P0` 순서를 교차해 시간대·Cloud
-혼잡 drift를 완화한다. 더 많은 seed는 이 교차의 시작 arm도 뒤집지만 여전히 확증 실험으로
-해석하지 않는다.
+N=50 장기 방향 확인 실험은 frozen TRAIN 30 pairing을 한 번 모두 학습한 뒤 앞 10 pairing을
+두 번 더 반복한다. 정확한 순서는 `0..29 + 0..9 + 0..9`이며 diagnostic identity에 배열로
+고정한다. `P0→S1→…→S50`의 모든 ref와 `S10/S20/S30/S40/S50` checkpoint를 보존한다.
+author는 prior parent의 active/probation skill과 guide를 압축해서 함께 읽되, 이것을 새 후보의
+근거로 인용할 수는 없다. 목적은 기존 교훈을 좁게 재진술하지 않고 현재 battle의 public
+segment에 근거한 보완적이고 전이 가능한 정책을 쓰게 하는 것이다.
+
+Gameplay는 기존 `ollama/glm-5.1:cloud`를 유지한다. Post-battle author만
+`ollama/glm-5.2:cloud`로 분리하고 Ollama native `think=max`, `num_ctx=1,000,000`,
+`num_predict=131,072`, `format=json`을 고정한다. thinking과 최종 content가 같은 출력 예산을
+쓰므로 본 실행 전 동일 설정의 author smoke가 반드시 성공해야 한다. 요청 모델 tag, 실제
+provider model, thinking/content, token count, done reason, duration과 요청 option은 raw response
+옆에 content-addressed audit로 남긴다. 이 cross-backbone 조건은 `forced_diagnostic_v2`에서만
+허용되며 등록 protocol은 계속 동일 backbone/S30만 허용한다.
+
+S50을 freeze한 뒤 frozen FINAL HOLDOUT 30 pairing에서 P0/S50을 paired 비교하므로 총 live
+battle은 `50 + 30×2 = 110`이다. 이 실행은 FINAL HOLDOUT을 소비한다. 첫 HOLDOUT battle 전에
+`frozen/final-holdout-consumed.json` tombstone을 원자적으로 발행하고, 이후 등록 controller는
+같은 holdout 재사용을 거부한다. 결과는 한 lineage의 방향 확인값이며
+`promotion_eligible=false`다. 각 pairing의 arm 순서는 `P0→S50`, `S50→P0`로 교차한다.
 
 ```bash
 FROZEN=.temp/experiments/agenticsts-evolution/frozen
 P0=2bd8d13dab76f45cf3492338fef2d2dabbe41ae3054a54a4ae0b9a42fff49f5a
-ROOT=.temp/experiments/agenticsts-forced-diagnostic/s10-seed42-$(git rev-parse --short=7 HEAD)
+ROOT=.temp/experiments/agenticsts-forced-diagnostic/s50-glm52-seed42-$(git rev-parse --short=7 HEAD)
 
 env -u OLLAMA_API_KEY -u PYTHONPATH \
   PYTHONHASHSEED=0 PYTHONNOUSERSITE=1 SHOWDOWN_PORT=8000 \
   POKECHAMP_OLLAMA_ENDPOINT_MODE=local_client \
   POKECHAMP_OLLAMA_CLOUD_LOCK_PATH=/tmp/pokechamp-ollama-cloud-$UID.lock \
   POKECHAMP_OLLAMA_CLOUD_LOCK_TIMEOUT_SECONDS=3600 \
-  POKECHAMP_OLLAMA_CLOUD_REQUEST_TIMEOUT_SECONDS=600 \
+  POKECHAMP_OLLAMA_CLOUD_REQUEST_TIMEOUT_SECONDS=3600 \
   POKECHAMP_OLLAMA_CLOUD_MAX_EMPTY_RETRIES=3 \
   uv run python scripts/exp/run_forced_evolution_diagnostic.py \
   --root "$ROOT" \
   --source-snapshot-root .temp/experiments/agenticsts-evolution/snapshots \
   --p0-hash "$P0" \
   --train-manifest "$FROZEN/train.manifest.json" \
+  --eval-manifest "$FROZEN/holdout.manifest.json" \
   --authoring-protected-ledger "$FROZEN/authoring_protected_ledger.json" \
-  --train-battles 10 --eval-pairings 5 --eval-seeds 42
+  --train-battles 50 --train-repeat-prefix 10 \
+  --eval-pairings 30 --eval-seeds 42 \
+  --author-smoke-only
+
+# 같은 명령에서 --author-smoke-only만 --initialize-only로 바꿔 identity를 동결한 뒤,
+# 다시 두 플래그 없이 실행한다. full run도 smoke record의 identity를 재검증한다.
 ```
 
-여기서도 모델 호출은 Ollama 직접 API가 아니라 `127.0.0.1:11434`의 local client를
-경유하며 모델명은 `glm-5.1:cloud`다. 모든 battle은 순차 실행되고 local-client capacity-1
-lock, empty-response 재시도, pre-action-only process 재시도, durable postrun resume 계약을
-그대로 사용한다. 결과의 `analysis.json`은 paired win delta와 survivor/turn/token/call/time
+여기서 두 모델 호출 모두 Ollama 직접 API가 아니라 `127.0.0.1:11434`의 local client를
+경유한다. 로컬 daemon이 Cloud 실행을 proxy하며 gameplay tag는 `glm-5.1:cloud`, author tag는
+`glm-5.2:cloud`다. 모든 battle은 순차 실행되고 local-client capacity-1 lock,
+pre-action-only process 재시도, 최대 3회의 durable postrun 재시도/재시작 feedback 복원 계약을
+사용한다. 결과의 `analysis.json`은 paired win delta와 survivor/turn/token/call/time
 차이, L4/L5 hit rate, 실제 forced skill retrieval coverage를 함께 기록하며
 `promotion_eligible=false`를 고정한다.
 

@@ -37,6 +37,7 @@ from pokechamp.memory.protocol import (
     _implementation_contract_files,
     _postrun_audit,
     _source_contract_hash,
+    holdout_consumption_marker_path,
 )
 from pokechamp.memory.splits import (
     DYNAMIC_V2_MANIFEST_NAME,
@@ -805,6 +806,19 @@ def test_registered_protocol_rejects_forced_evolution_executor(tmp_path: Path) -
 
     with pytest.raises(ProtocolIdentityError, match="diagnostic evolution"):
         _controller(fixture, frozen, training)
+
+
+def test_registered_protocol_rejects_a_consumed_final_holdout(tmp_path: Path) -> None:
+    fixture = _fixture(tmp_path)
+    marker = holdout_consumption_marker_path(fixture["manifests"].holdout)
+    marker.write_text("{}\n", encoding="utf-8")
+
+    with pytest.raises(ProtocolIdentityError, match="already consumed"):
+        _controller(
+            fixture,
+            _FakeFrozen(fixture),
+            _FakeTraining(fixture, []),
+        )
 
 
 def test_registered_protocol_requires_six_candidate_cap(tmp_path: Path) -> None:

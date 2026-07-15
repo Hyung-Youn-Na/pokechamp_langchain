@@ -12,7 +12,7 @@ import math
 import re
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Mapping, Protocol, Sequence
+from typing import Any, Literal, Mapping, Protocol, Sequence
 
 from .artifacts import (
     atomic_write_json,
@@ -112,16 +112,53 @@ class JsonTextModel(Protocol):
 class LangChainJsonTextModel:
     """Lazy adapter around the repository's unified LangChain backend."""
 
-    def __init__(self, identity: ModelIdentity, *, max_tokens: int = 4096) -> None:
+    def __init__(
+        self,
+        identity: ModelIdentity,
+        *,
+        max_tokens: int = 4096,
+        think: bool | Literal["low", "medium", "high", "max"] = False,
+        num_ctx: int = 8192,
+    ) -> None:
         from pokechamp.langchain_backend import LangChainBackend
 
+        if max_tokens <= 0:
+            raise AuthoringError("author num_predict must be positive")
+        if num_ctx <= 0:
+            raise AuthoringError("author num_ctx must be positive")
+        if think not in (False, True, "low", "medium", "high", "max"):
+            raise AuthoringError("invalid Ollama author thinking level")
+
+        is_ollama = identity.canonical_backend.startswith("ollama:")
+        effective_think: bool | Literal["low", "medium", "high", "max"] = (
+            think if is_ollama else False
+        )
+        effective_num_ctx = num_ctx if is_ollama else None
         self._backend = LangChainBackend(
             identity.canonical_backend,
             temperature=identity.temperature,
             max_tokens=max_tokens,
+            think=effective_think,
+            num_ctx=num_ctx,
+            # The durable author has always requested JSON. Pin that intent to
+            # Ollama's actual native top-level API option as well as the prompt.
+            ollama_format="json" if is_ollama else None,
         )
         self._temperature = identity.temperature
         self._max_tokens = max_tokens
+        self._request_identity: dict[str, Any] = {
+            "think": effective_think,
+            "num_ctx": effective_num_ctx,
+            "num_predict": max_tokens,
+            "format": "json",
+        }
+        self.last_response_metadata: dict[str, Any] = {}
+
+    @property
+    def request_identity(self) -> Mapping[str, Any]:
+        """Return settings that must match before a durable response is reused."""
+
+        return dict(self._request_identity)
 
     def invoke_json(self, system_prompt: str, user_prompt: str) -> str:
         output, _json_flag, _raw = self._backend.get_LLM_action(
@@ -131,7 +168,13 @@ class LangChainJsonTextModel:
             json_format=True,
             max_tokens=self._max_tokens,
         )
-        return str(output)
+        raw = str(output)
+        self.last_response_metadata = dict(self._backend.last_response_metadata or {})
+        # Content is duplicated intentionally: raw_response remains the parser
+        # input while response_metadata preserves the exact provider envelope.
+        self.last_response_metadata["content"] = raw
+        self.last_response_metadata["request_options"] = dict(self._request_identity)
+        return raw
 
 
 class DurableResponseStore:
@@ -149,6 +192,7 @@ class DurableResponseStore:
         *,
         expected_key: str | None = None,
         expected_input_sha256: str | None = None,
+        expected_request_identity: Mapping[str, Any] | None = None,
     ) -> Mapping[str, Any]:
         if not path.is_file() or path.is_symlink():
             raise AuthoringError(f"invalid raw response record: {path}")
@@ -158,6 +202,10 @@ class DurableResponseStore:
             or value.get("schema") != self.SCHEMA
             or value.get("identity") != self.identity.to_dict()
             or (expected_key is not None and value.get("key") != expected_key)
+            or (
+                expected_request_identity is not None
+                and value.get("request_identity", {}) != dict(expected_request_identity)
+            )
             or (
                 expected_input_sha256 is not None
                 and value.get("input_sha256") != expected_input_sha256
@@ -169,7 +217,34 @@ class DurableResponseStore:
             raw.encode("utf-8")
         ):
             raise AuthoringError(f"durable model response digest mismatch: {path}")
+        metadata = value.get("response_metadata")
+        metadata_digest = value.get("response_metadata_sha256")
+        if metadata is not None or metadata_digest is not None:
+            if (
+                not isinstance(metadata, Mapping)
+                or metadata_digest != sha256_bytes(canonical_json_bytes(metadata))
+                or ("content" in metadata and metadata.get("content") != raw)
+            ):
+                raise AuthoringError(
+                    f"durable model response metadata mismatch: {path}"
+                )
         return value
+
+    @staticmethod
+    def _canonical_model_mapping(
+        model: JsonTextModel, attribute: str
+    ) -> dict[str, Any]:
+        value = getattr(model, attribute, {})
+        if callable(value):
+            value = value()
+        if not isinstance(value, Mapping):
+            return {}
+        try:
+            return json.loads(canonical_json_bytes(dict(value)))
+        except (TypeError, ValueError) as exc:
+            raise AuthoringError(
+                f"model {attribute} must be finite JSON metadata"
+            ) from exc
 
     def get_or_invoke(
         self,
@@ -183,19 +258,28 @@ class DurableResponseStore:
         if not safe:
             raise AuthoringError("empty model-response key")
         path = self.root / f"{safe}.json"
-        prompt_digest = sha256_bytes(
-            canonical_json_bytes(
-                {"system_prompt": system_prompt, "user_prompt": user_prompt}
-            )
-        )
+        request_identity = self._canonical_model_mapping(model, "request_identity")
+        digest_input: dict[str, Any] = {
+            "system_prompt": system_prompt,
+            "user_prompt": user_prompt,
+        }
+        if request_identity:
+            digest_input["request_identity"] = request_identity
+        prompt_digest = sha256_bytes(canonical_json_bytes(digest_input))
         if path.exists():
             record = self._validated_record(
                 path,
                 expected_key=key,
                 expected_input_sha256=prompt_digest,
+                expected_request_identity=request_identity,
             )
             return record["raw_response"]
         raw = str(model.invoke_json(system_prompt, user_prompt))
+        response_metadata = self._canonical_model_mapping(
+            model, "last_response_metadata"
+        )
+        if response_metadata:
+            response_metadata["content"] = raw
         record = {
             "schema": self.SCHEMA,
             "key": key,
@@ -204,6 +288,13 @@ class DurableResponseStore:
             "raw_response": raw,
             "raw_response_sha256": sha256_bytes(raw.encode("utf-8")),
         }
+        if request_identity:
+            record["request_identity"] = request_identity
+        if response_metadata:
+            record["response_metadata"] = response_metadata
+            record["response_metadata_sha256"] = sha256_bytes(
+                canonical_json_bytes(response_metadata)
+            )
         atomic_write_json(path, record, exclusive=True)
         return raw
 
@@ -221,6 +312,10 @@ class DurableResponseStore:
                     "identity": dict(value.get("identity", {})),
                     "input_sha256": str(value.get("input_sha256", "")),
                     "raw_response_sha256": str(value.get("raw_response_sha256", "")),
+                    "request_identity": dict(value.get("request_identity", {})),
+                    "response_metadata_sha256": str(
+                        value.get("response_metadata_sha256", "")
+                    ),
                 }
             )
         return records
@@ -325,17 +420,75 @@ class DurableModelAuthor:
         identity: ModelIdentity,
         response_store: DurableResponseStore,
         require_skill_candidate: bool = False,
+        allow_cross_backbone: bool = False,
     ) -> None:
         self.model = model
         self.identity = identity
         self.responses = response_store
         self.require_skill_candidate = bool(require_skill_candidate)
+        self.allow_cross_backbone = bool(allow_cross_backbone)
         self.base = ArtifactAuthor()
         self._battle_response: dict[str, Any] | None = None
         self._attempt = 1
         self._diagnostic_normalizations: dict[int, list[str]] = {}
         self._diagnostic_rejection_feedback: str | None = None
         self._diagnostic_feedback_by_attempt: dict[int, str] = {}
+        self._parent_context: dict[str, Any] = {}
+
+    def set_parent_context(self, parent: Any) -> None:
+        """Expose compact prior lessons only to the force-active author.
+
+        The current battle remains the sole evidence source for a candidate.
+        Prior memory is supplied so the stronger diagnostic author can avoid
+        emitting another narrow paraphrase and instead fill a reusable policy
+        gap. The registered author's request remains byte-for-byte unchanged.
+        """
+
+        if not self.require_skill_candidate:
+            return
+        skills = []
+        for skill in getattr(parent, "skills", ()):
+            if not isinstance(skill, Mapping) or skill.get("status") not in {
+                "active",
+                "probation",
+            }:
+                continue
+            skills.append(
+                {
+                    "skill_id": str(skill.get("skill_id", "")),
+                    "category": str(skill.get("category", "")),
+                    "status": str(skill.get("status", "")),
+                    "trigger": dict(skill.get("trigger", {})),
+                    "policy": str(skill.get("policy", skill.get("content", ""))),
+                }
+            )
+        guides = []
+        raw_guides = getattr(parent, "guides", {})
+        guide_values = raw_guides.values() if isinstance(raw_guides, Mapping) else ()
+        for guide in guide_values:
+            if not isinstance(guide, Mapping):
+                continue
+            guides.append(
+                {
+                    "guide_id": str(guide.get("guide_id", "")),
+                    "matchup_key": str(guide.get("matchup_key", "")),
+                    "mechanic_summary": str(guide.get("mechanic_summary", "")),
+                    "sample_size": int(guide.get("sample_size", 0)),
+                }
+            )
+        self._parent_context = {
+            "existing_active_or_probation_skills": sorted(
+                skills, key=lambda item: item["skill_id"]
+            ),
+            "existing_matchup_guides": sorted(
+                guides, key=lambda item: (item["matchup_key"], item["guide_id"])
+            ),
+            "usage_note": (
+                "Use prior memory only to avoid duplicate or overly local lessons; "
+                "it is not evidence for the new candidate. Ground the candidate "
+                "only in its cited current-battle source segment."
+            ),
+        }
 
     def set_postrun_attempt(self, attempt: int) -> None:
         if attempt <= 0:
@@ -345,7 +498,8 @@ class DurableModelAuthor:
         self._attempt = attempt
 
     def assert_gameplay_backbone(self, gameplay_backend: str) -> None:
-        assert_same_backbone(self.identity.backend, gameplay_backend)
+        if not self.allow_cross_backbone:
+            assert_same_backbone(self.identity.backend, gameplay_backend)
 
     def _invoke_battle(
         self, artifact: BattleArtifact, assignment: Assignment
@@ -359,7 +513,15 @@ class DurableModelAuthor:
                 "segment_annotations (array) and candidate_skill (object). Emit "
                 "exactly one candidate_skill object, even when no clear mistake "
                 "occurred. Distill one reusable strategic lesson grounded in exactly "
-                "one supplied source segment. The candidate may cite a segment "
+                "one supplied source segment. Its policy must be a transferable "
+                "decision rule rather than a recap of this battle. State what public "
+                "conditions to compare, what action principle follows, and why. Avoid "
+                "one-off species trivia, unsupported mechanics, hidden information, "
+                "and details narrower than the typed public trigger. "
+                "prior_memory_context is supplied only to identify coverage "
+                "and duplication: never cite it as evidence, and prefer a complementary "
+                "or more transferable policy over a paraphrase of an existing skill. "
+                "The candidate may cite a segment "
                 "without a mistake annotation, but its typed trigger must match that "
                 "source. Include the cited segment in segment_annotations with high "
                 "importance so it is retained; when there is no judgeable mistake, "
@@ -483,6 +645,8 @@ class DurableModelAuthor:
                 "candidate_skill_fields": candidate_skill_fields,
             },
         }
+        if self.require_skill_candidate:
+            request["prior_memory_context"] = dict(self._parent_context)
         if self.require_skill_candidate and self._diagnostic_rejection_feedback:
             request["previous_attempt_rejection"] = self._diagnostic_rejection_feedback
             self._diagnostic_feedback_by_attempt[self._attempt] = (
@@ -678,8 +842,9 @@ class DurableModelAuthor:
             try:
                 return self._normalize_required_candidate(candidate, assignment)
             except AuthoringError as exc:
-                self.record_diagnostic_rejection(f"candidate normalization: {exc}")
-                raise
+                feedback = f"candidate normalization: {exc}"
+                self.record_diagnostic_rejection(feedback)
+                raise AuthoringError(feedback) from exc
         return dict(candidate)
 
     def consolidate_guide(
@@ -835,10 +1000,12 @@ class DurableModelReplayJudge:
         model: JsonTextModel,
         identity: ModelIdentity,
         response_store: DurableResponseStore,
+        allow_cross_backbone: bool = False,
     ) -> None:
         self.model = model
         self.identity = identity
         self.responses = response_store
+        self.allow_cross_backbone = bool(allow_cross_backbone)
         self._attempt = 1
 
     def set_postrun_attempt(self, attempt: int) -> None:
@@ -847,7 +1014,8 @@ class DurableModelReplayJudge:
         self._attempt = attempt
 
     def assert_gameplay_backbone(self, gameplay_backend: str) -> None:
-        assert_same_backbone(self.identity.backend, gameplay_backend)
+        if not self.allow_cross_backbone:
+            assert_same_backbone(self.identity.backend, gameplay_backend)
 
     def evaluate(
         self,

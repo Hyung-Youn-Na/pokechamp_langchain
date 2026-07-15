@@ -239,6 +239,11 @@ def test_diagnostic_plan_declares_local_client_and_exact_battle_budget(tmp_path)
         "direct_ollama_api": False,
         "endpoint_mode": "local_client",
         "local_client_url": "http://127.0.0.1:11434",
-        "model": "glm-5.1:cloud",
+        "gameplay_model": "ollama/glm-5.1:cloud",
+        "author_model": "ollama/glm-5.2:cloud",
+        "author_thinking": "max",
+        "author_num_ctx": 1_000_000,
+        "author_num_predict": 131_072,
+        "request_timeout_seconds": 3600,
     }
     assert result["promotion_eligible"] is False

@@ -1,10 +1,11 @@
 """Isolated force-active memory-evolution diagnostic.
 
 This module is intentionally separate from the registered 326-battle
-controller.  It creates a disposable snapshot repository, learns only from a
-prefix of the frozen TRAIN manifest, and evaluates P0 versus the resulting
-snapshot on later (unseen-to-that-lineage) TRAIN pairings.  DEV/HOLDOUT and
-registered protocol roots are never opened for writing.
+controller. It creates a disposable snapshot repository, can repeat an
+explicit prefix after one complete frozen TRAIN pass, and evaluates P0 versus
+the resulting snapshot read-only on a separately protected frozen manifest.
+The N=50 profile consumes FINAL HOLDOUT exactly once and publishes a global
+tombstone so that the registered controller cannot reuse it.
 """
 
 from __future__ import annotations
@@ -37,10 +38,11 @@ from .protocol import (
     ProtocolRuntimeConfig,
     SubprocessProtocolExecutor,
     _implementation_contract_files,
+    holdout_consumption_marker_path,
 )
 
 
-DIAGNOSTIC_SCHEMA = "pokechamp-forced-evolution-diagnostic-v1"
+DIAGNOSTIC_SCHEMA = "pokechamp-forced-evolution-diagnostic-v2"
 DIAGNOSTIC_MODE = "forced_efficacy"
 LINEAGE_ID = "diagnostic-force-active"
 DIAGNOSTIC_CONTRACT_EXTRAS = (
@@ -126,18 +128,20 @@ def _evaluation_arm_order(seed_position: int, pairing_index: int) -> tuple[str, 
     return ("FORCED", "P0")
 
 
-def _validate_train_manifest(value: Mapping[str, Any]) -> int:
+def _validate_manifest(value: Mapping[str, Any], *, split: str) -> int:
     if (
         value.get("schema") != "pokechamp-fixed-team-manifest-v3"
         or value.get("immutable") is not True
-        or str(value.get("split", "")).lower() != "train"
+        or str(value.get("split", "")).lower() != split
         or value.get("battle_format") != "gen9ou"
     ):
-        raise ValueError("diagnostic requires the immutable gen9ou TRAIN manifest")
+        raise ValueError(
+            f"diagnostic requires the immutable gen9ou {split.upper()} manifest"
+        )
     player = value.get("player")
     opponent = value.get("opponent")
     if not isinstance(player, Mapping) or not isinstance(opponent, Mapping):
-        raise ValueError("TRAIN manifest roles are missing")
+        raise ValueError(f"{split.upper()} manifest roles are missing")
     player_teams = player.get("teams")
     opponent_teams = opponent.get("teams")
     if (
@@ -146,15 +150,44 @@ def _validate_train_manifest(value: Mapping[str, Any]) -> int:
         or len(player_teams) != len(opponent_teams)
         or not player_teams
     ):
-        raise ValueError("TRAIN manifest pairings are malformed")
+        raise ValueError(f"{split.upper()} manifest pairings are malformed")
     for side, teams in (("player", player_teams), ("opponent", opponent_teams)):
         for index, team in enumerate(teams):
             if not isinstance(team, Mapping):
-                raise ValueError(f"{side} TRAIN row {index} is not an object")
+                raise ValueError(f"{side} {split.upper()} row {index} is not an object")
             _normalise_hash(team.get("packed_sha256"))
             if not isinstance(team.get("pool_index"), int):
-                raise ValueError(f"{side} TRAIN row {index} lacks pool_index")
+                raise ValueError(f"{side} {split.upper()} row {index} lacks pool_index")
     return len(player_teams)
+
+
+def _manifest_team_hashes(value: Mapping[str, Any]) -> set[str]:
+    return {
+        _normalise_hash(team.get("packed_sha256"))
+        for side in ("player", "opponent")
+        for team in value[side]["teams"]
+    }
+
+
+def _training_offsets(
+    *, pairing_count: int, train_battles: int, repeat_prefix: int | None
+) -> tuple[int, ...]:
+    if train_battles <= 0:
+        raise ValueError("train_battles must be positive")
+    if repeat_prefix is not None and (
+        repeat_prefix <= 0 or repeat_prefix > pairing_count
+    ):
+        raise ValueError("train_repeat_prefix must fit the TRAIN manifest")
+    offsets = list(range(min(train_battles, pairing_count)))
+    if len(offsets) < train_battles and repeat_prefix is None:
+        raise ValueError(
+            "training beyond one TRAIN pass requires explicit train_repeat_prefix"
+        )
+    while len(offsets) < train_battles:
+        assert repeat_prefix is not None
+        remaining = train_battles - len(offsets)
+        offsets.extend(range(min(repeat_prefix, remaining)))
+    return tuple(offsets)
 
 
 def _team_row(manifest: Mapping[str, Any], side: str, offset: int) -> Mapping[str, Any]:
@@ -356,8 +389,9 @@ def analyze_forced_evaluation(
             lead_hit_decisions / lead_decisions if lead_decisions else 0.0
         ),
         "interpretation": (
-            "Direction-finding diagnostic only; TRAIN-derived evaluation and the "
-            "small paired sample cannot support promotion or a population claim."
+            "Direction-finding diagnostic only; the paired frozen evaluation split "
+            "supports an S_N-versus-P0 estimate for this lineage, not promotion or "
+            "a population-level claim."
         ),
     }
 
@@ -371,7 +405,9 @@ class ForcedDiagnosticConfig:
     train_manifest: Path
     authoring_protected_ledger: Path
     runtime: ProtocolRuntimeConfig
+    eval_manifest: Path | None = None
     train_battles: int = 10
+    train_repeat_prefix: int | None = None
     eval_pairings: int = 5
     train_seed: int = 42
     eval_seeds: tuple[int, ...] = (42,)
@@ -386,6 +422,18 @@ class ForcedEvolutionDiagnostic:
         self.root = config.root.resolve()
         self.source_snapshot_root = config.source_snapshot_root.resolve()
         self.train_manifest_path = config.train_manifest.resolve()
+        self.eval_manifest_path = (
+            config.eval_manifest.resolve()
+            if config.eval_manifest is not None
+            else self.train_manifest_path
+        )
+        self.snapshot_checkpoints = frozenset(
+            index for index in (10, 20, 30, 40, 50) if index <= config.train_battles
+        )
+        self.guide_checkpoints = self.snapshot_checkpoints
+        self.holdout_consumption_marker = holdout_consumption_marker_path(
+            self.eval_manifest_path
+        )
         self.ledger_path = config.authoring_protected_ledger.resolve()
         if self.root == self.source_snapshot_root or self.root.is_relative_to(
             self.source_snapshot_root
@@ -398,13 +446,33 @@ class ForcedEvolutionDiagnostic:
         if self.source_snapshot_root.is_relative_to(self.root):
             raise ValueError("diagnostic root cannot contain the source snapshot root")
         self.manifest = _object(self.train_manifest_path)
-        pairing_count = _validate_train_manifest(self.manifest)
-        if (
-            config.train_battles <= 0
-            or config.eval_pairings < 0
-            or config.train_battles + config.eval_pairings > pairing_count
-        ):
-            raise ValueError("diagnostic TRAIN/evaluation counts exceed the manifest")
+        pairing_count = _validate_manifest(self.manifest, split="train")
+        self.train_offsets = _training_offsets(
+            pairing_count=pairing_count,
+            train_battles=config.train_battles,
+            repeat_prefix=config.train_repeat_prefix,
+        )
+        self.eval_manifest = _object(self.eval_manifest_path)
+        separate_eval_manifest = self.eval_manifest_path != self.train_manifest_path
+        eval_split = "holdout" if separate_eval_manifest else "train"
+        eval_pairing_count = _validate_manifest(self.eval_manifest, split=eval_split)
+        if config.eval_pairings < 0 or config.eval_pairings > eval_pairing_count:
+            raise ValueError("diagnostic evaluation count exceeds its manifest")
+        if separate_eval_manifest:
+            if _manifest_team_hashes(self.manifest) & _manifest_team_hashes(
+                self.eval_manifest
+            ):
+                raise ValueError("TRAIN and HOLDOUT manifests overlap by team hash")
+            self.eval_offsets = tuple(range(config.eval_pairings))
+        else:
+            first_eval = max(self.train_offsets) + 1
+            if first_eval + config.eval_pairings > pairing_count:
+                raise ValueError(
+                    "same-manifest evaluation requires unseen later TRAIN offsets"
+                )
+            self.eval_offsets = tuple(
+                range(first_eval, first_eval + config.eval_pairings)
+            )
         if (
             not config.eval_seeds
             or any(type(seed) is not int for seed in config.eval_seeds)
@@ -419,6 +487,25 @@ class ForcedEvolutionDiagnostic:
         manifest_ledger = _normalise_hash(self.manifest.get("protected_ledger_sha256"))
         if manifest_ledger != self.ledger.source_sha256:
             raise ValueError("TRAIN manifest and authoring ledger disagree")
+        eval_ledger = _normalise_hash(self.eval_manifest.get("protected_ledger_sha256"))
+        if eval_ledger != self.ledger.source_sha256:
+            raise ValueError("evaluation manifest and authoring ledger disagree")
+        if separate_eval_manifest:
+            eval_manifest_hash = sha256_file(self.eval_manifest_path)
+            if eval_manifest_hash not in self.ledger.protected_manifest_hashes:
+                raise ValueError("evaluation manifest is not protected by the ledger")
+            eval_team_hashes = _manifest_team_hashes(self.eval_manifest)
+            if not eval_team_hashes.issubset(self.ledger.protected_team_fingerprints):
+                raise ValueError("evaluation teams are not protected by the ledger")
+            eval_pairing_ids = {
+                _pairing_id(
+                    _team_row(self.eval_manifest, "player", index)["packed_sha256"],
+                    _team_row(self.eval_manifest, "opponent", index)["packed_sha256"],
+                )
+                for index in range(eval_pairing_count)
+            }
+            if not eval_pairing_ids.issubset(self.ledger.protected_pairing_ids):
+                raise ValueError("evaluation pairings are not protected by the ledger")
         self.source_repository = SnapshotRepository(self.source_snapshot_root)
         self.source_p0 = self.source_repository.open(config.p0_hash)
         validate_p0_bundle(
@@ -476,31 +563,48 @@ class ForcedEvolutionDiagnostic:
             "p0_hash": self.p0.snapshot_hash,
             "train_manifest": str(self.train_manifest_path),
             "train_manifest_sha256": sha256_file(self.train_manifest_path),
+            "eval_manifest": str(self.eval_manifest_path),
+            "eval_manifest_sha256": sha256_file(self.eval_manifest_path),
+            "holdout_consumption_marker": str(self.holdout_consumption_marker),
             "authoring_protected_ledger": str(self.ledger_path),
             "authoring_protected_ledger_sha256": sha256_file(self.ledger_path),
             "train_battles": self.config.train_battles,
-            "train_offsets": list(range(self.config.train_battles)),
+            "train_repeat_prefix": self.config.train_repeat_prefix,
+            "train_offsets": list(self.train_offsets),
+            "snapshot_checkpoints": sorted(self.snapshot_checkpoints),
+            "guide_consolidation_checkpoints": sorted(self.guide_checkpoints),
             "eval_pairings": self.config.eval_pairings,
-            "eval_offsets": list(
-                range(
-                    self.config.train_battles,
-                    self.config.train_battles + self.config.eval_pairings,
-                )
-            ),
+            "eval_offsets": list(self.eval_offsets),
             "train_seed": self.config.train_seed,
             "eval_seeds": list(self.config.eval_seeds),
             "runtime": self.runtime.to_dict(),
             "transport": {
                 "endpoint_mode": "local_client",
                 "local_client_url": "http://127.0.0.1:11434",
-                "model": "glm-5.1:cloud",
+                "gameplay_model": self.runtime.player_backend,
+                "author_model": self.runtime.author_backend,
+                "author_thinking": self.runtime.author_thinking,
+                "author_num_ctx": self.runtime.author_num_ctx,
+                "author_num_predict": self.runtime.author_max_tokens,
+                "request_timeout_seconds": (
+                    self.runtime.ollama_request_timeout_seconds
+                ),
                 "direct_ollama_api": False,
             },
             "data_policy": {
-                "authoring_split": "TRAIN prefix only",
-                "evaluation_split": "later TRAIN offsets unseen by forced lineage",
+                "authoring_split": "TRAIN only",
+                "evaluation_split": str(self.eval_manifest.get("split", "")).upper(),
                 "dev_opened": False,
-                "holdout_opened": False,
+                "holdout_opened": (
+                    self.eval_manifest_path != self.train_manifest_path
+                    and self.config.eval_pairings > 0
+                ),
+                "final_holdout_consumed_by_this_diagnostic": (
+                    str(self.eval_manifest.get("split", "")).lower() == "holdout"
+                    and self.config.eval_pairings > 0
+                ),
+                "holdout_reuse_permitted": False,
+                "evaluation_writes_store": False,
             },
         }
 
@@ -545,13 +649,18 @@ class ForcedEvolutionDiagnostic:
         return snapshot
 
     def _context(
-        self, job: Mapping[str, Any], *, directory: Path, snapshot_hash: str
+        self,
+        job: Mapping[str, Any],
+        *,
+        directory: Path,
+        snapshot_hash: str,
+        manifest_path: Path,
     ) -> JobContext:
         return JobContext(
             job=dict(job),
             job_dir=directory,
-            manifest_path=self.train_manifest_path,
-            manifest_hash=f"sha256:{sha256_file(self.train_manifest_path)}",
+            manifest_path=manifest_path,
+            manifest_hash=f"sha256:{sha256_file(manifest_path)}",
             snapshot_hash=snapshot_hash,
             experience_index=int(job["experience_index"]),
             result_path=directory / "battle-result.json",
@@ -569,6 +678,9 @@ class ForcedEvolutionDiagnostic:
             evolution_policy=EVOLUTION_POLICY_DIAGNOSTIC_FORCE_ACTIVE,
             require_skill_candidate=True,
             max_lineage_candidates=self.config.train_battles,
+            max_experience_index=self.config.train_battles,
+            checkpoints=self.snapshot_checkpoints,
+            guide_checkpoints=self.guide_checkpoints,
         )
         parent = self.p0
         normalized_rows: list[dict[str, Any]] = []
@@ -578,7 +690,7 @@ class ForcedEvolutionDiagnostic:
             if prior_ref is None or prior_ref.snapshot_hash != parent.snapshot_hash:
                 raise ValueError("diagnostic snapshot chain has a missing parent ref")
             existing = self._read_ref(index)
-            offset = index - 1
+            offset = self.train_offsets[index - 1]
             job_id = f"diag-train-{index:04d}"
             job = _job_record(
                 self.manifest,
@@ -612,7 +724,10 @@ class ForcedEvolutionDiagnostic:
             )
             directory = self.root / "training" / "jobs" / job_id
             context = self._context(
-                job, directory=directory, snapshot_hash=parent.snapshot_hash
+                job,
+                directory=directory,
+                snapshot_hash=parent.snapshot_hash,
+                manifest_path=self.train_manifest_path,
             )
             execution = executor.run(context, assignment)
             if execution.child_hash is None or execution.postrun is None:
@@ -659,6 +774,19 @@ class ForcedEvolutionDiagnostic:
                 "forced_skill_ids": sorted(forced_skill_ids),
                 "interpretation": "Training-only smoke; no win-rate estimate.",
             }
+        if str(self.eval_manifest.get("split", "")).lower() == "holdout":
+            _write_or_verify_json(
+                self.holdout_consumption_marker,
+                {
+                    "schema": "pokechamp-final-holdout-consumption-v1",
+                    "immutable": True,
+                    "reuse_permitted": False,
+                    "holdout_manifest": str(self.eval_manifest_path),
+                    "holdout_manifest_sha256": sha256_file(self.eval_manifest_path),
+                    "diagnostic_identity_sha256": self.identity_hash,
+                    "diagnostic_root": str(self.root),
+                },
+            )
         executor = SubprocessProtocolExecutor(
             root=self.root / "evaluation",
             snapshot_root=self.root / "snapshots",
@@ -667,12 +795,12 @@ class ForcedEvolutionDiagnostic:
         rows: list[dict[str, Any]] = []
         for seed_position, seed in enumerate(self.config.eval_seeds):
             for pairing_index in range(self.config.eval_pairings):
-                offset = self.config.train_battles + pairing_index
+                offset = self.eval_offsets[pairing_index]
                 for arm in _evaluation_arm_order(seed_position, pairing_index):
                     snapshot = self.p0 if arm == "P0" else forced
                     job_id = f"diag-eval-s{seed}-p{pairing_index:02d}-{arm.lower()}"
                     job = _job_record(
-                        self.manifest,
+                        self.eval_manifest,
                         job_id=job_id,
                         phase="diagnostic_eval",
                         arm=arm,
@@ -687,6 +815,7 @@ class ForcedEvolutionDiagnostic:
                         job,
                         directory=directory,
                         snapshot_hash=snapshot.snapshot_hash,
+                        manifest_path=self.eval_manifest_path,
                     )
                     execution = executor.run(context)
                     row = normalize_runner_result(job, execution.envelope)

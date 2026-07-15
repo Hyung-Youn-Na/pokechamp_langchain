@@ -26,7 +26,7 @@ import json
 import logging
 import os
 import uuid
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Literal, Optional, Sequence, TypeAlias
 
 import ollama
 from langchain.chat_models import init_chat_model
@@ -55,6 +55,9 @@ from pokechamp.ollama_cloud_gate import (
 # ---------------------------------------------------------------------------
 # Ollama ChatModel — works with Ollama Cloud *and* local Ollama
 # ---------------------------------------------------------------------------
+
+
+OllamaThink: TypeAlias = bool | Literal["low", "medium", "high", "max"]
 
 
 def _ollama_client_for_model(model: str) -> ollama.Client:
@@ -169,11 +172,16 @@ class OllamaChatModel(BaseChatModel):
     temperature: float = 0.7
     num_ctx: int = 8192
     num_predict: int = 8192
+    # Native Ollama top-level output format. ``None`` preserves the existing
+    # gameplay behavior; the offline JSON author sets this to ``"json"``.
+    output_format: Any = None
     # EXP-060: ollama thinking mode. glm-5.1:cloud supports it (verified) —
     # the model reasons over game rules (e.g. Drizzle-before-Swift-Swim) in
     # the thinking phase, producing a better final answer without injecting
     # rules into the prompt. Off by default; toggled on for teampreview only.
-    think: bool = False
+    # Ollama 0.31 also accepts effort levels. Keep False as the gameplay
+    # default; offline authoring opts into ``max`` on its own model instance.
+    think: OllamaThink = False
 
     class Config:
         arbitrary_types_allowed = True
@@ -201,10 +209,17 @@ class OllamaChatModel(BaseChatModel):
         client = _ollama_client_for_model(self.model)
         ollama_messages = _lc_messages_to_ollama(messages)
 
+        # The model instance pins normal gameplay settings. Explicit native
+        # Ollama overrides remain available without reinterpreting LangChain's
+        # generic per-call defaults and changing existing gameplay behavior.
+        request_temperature = self.temperature
+        request_num_predict = kwargs.get("num_predict", self.num_predict)
+        request_num_ctx = kwargs.get("num_ctx", self.num_ctx)
+        request_think = kwargs.get("think", self.think)
         options: Dict[str, Any] = {
-            "temperature": self.temperature,
-            "num_predict": self.num_predict,
-            "num_ctx": self.num_ctx,
+            "temperature": request_temperature,
+            "num_predict": request_num_predict,
+            "num_ctx": request_num_ctx,
         }
         if stop:
             options["stop"] = stop
@@ -214,14 +229,35 @@ class OllamaChatModel(BaseChatModel):
         if "tools" in kwargs and kwargs["tools"]:
             ollama_tools = _lc_tools_to_ollama(kwargs["tools"])
 
+        # LangChain uses OpenAI's response_format spelling. Ollama's native
+        # API instead expects top-level ``format="json"`` (or a JSON schema).
+        ollama_format = kwargs.get("format", self.output_format)
+        response_format = kwargs.get("response_format")
+        if (
+            ollama_format is not None
+            and isinstance(response_format, dict)
+            and response_format.get("type") == "json_schema"
+        ):
+            response_format_type = response_format.get("type")
+            if response_format_type == "json_schema":
+                json_schema = response_format.get("json_schema", {})
+                if isinstance(json_schema, dict):
+                    ollama_format = json_schema.get("schema", json_schema)
+
+        chat_kwargs: Dict[str, Any] = {
+            "model": ollama_provider_model(self.model),
+            "messages": ollama_messages,
+            "tools": ollama_tools,
+            "options": options,
+            "think": request_think,
+            "stream": False,
+        }
+        if ollama_format is not None:
+            chat_kwargs["format"] = ollama_format
+
         with ollama_cloud_semaphore(self.model, label="langchain-sdk"):
             response = client.chat(
-                model=ollama_provider_model(self.model),
-                messages=ollama_messages,
-                tools=ollama_tools,
-                options=options,
-                think=self.think,
-                stream=False,
+                **chat_kwargs,
             )
 
         # Extract content
@@ -268,21 +304,53 @@ class OllamaChatModel(BaseChatModel):
         usage_metadata: Dict[str, int] = {}
         input_tokens = 0
         output_tokens = 0
-        if hasattr(response, "prompt_eval_count") and response.prompt_eval_count:
+        if (
+            hasattr(response, "prompt_eval_count")
+            and response.prompt_eval_count is not None
+        ):
             input_tokens = int(response.prompt_eval_count)
             usage_metadata["input_tokens"] = input_tokens
-        if hasattr(response, "eval_count") and response.eval_count:
+        if hasattr(response, "eval_count") and response.eval_count is not None:
             output_tokens = int(response.eval_count)
             usage_metadata["output_tokens"] = output_tokens
         if usage_metadata:
             usage_metadata["total_tokens"] = input_tokens + output_tokens
 
-        response_metadata = {
-            "provider_model": str(getattr(response, "model", self.model)),
+        provider_model = getattr(response, "model", None) or self.model
+        response_metadata: Dict[str, Any] = {
+            "provider_model": str(provider_model),
+            "requested_model": self.model,
             "endpoint_mode": ollama_endpoint_mode(),
+            "content": content,
+            "thinking": thinking,
+            "request_options": {
+                "think": request_think,
+                "num_ctx": request_num_ctx,
+                "num_predict": request_num_predict,
+                "format": ollama_format,
+            },
         }
-        if thinking:
-            response_metadata["thinking"] = thinking
+        if usage_metadata:
+            response_metadata["token_usage"] = dict(usage_metadata)
+        for key in ("done", "done_reason"):
+            value = getattr(response, key, None)
+            if value is not None:
+                response_metadata[key] = value
+        created_at = getattr(response, "created_at", None)
+        if created_at is not None:
+            response_metadata["created_at"] = str(created_at)
+        durations: Dict[str, int] = {}
+        for key in (
+            "total_duration",
+            "load_duration",
+            "prompt_eval_duration",
+            "eval_duration",
+        ):
+            value = getattr(response, key, None)
+            if value is not None:
+                durations[key] = int(value)
+        if durations:
+            response_metadata["durations_ns"] = durations
         ai_message = AIMessage(
             content=content,
             tool_calls=tool_calls,
@@ -342,7 +410,9 @@ class LangChainBackend:
         model_spec: str,
         temperature: float = 0.3,
         max_tokens: int = 8192,
-        think: bool = False,
+        think: OllamaThink = False,
+        num_ctx: int = 8192,
+        ollama_format: Any = None,
         **kwargs,
     ):
         """Initialize with a LangChain model specifier.
@@ -360,6 +430,12 @@ class LangChainBackend:
                 to a ``think=False`` one (in-turn graph), instead of mutating
                 a shared ``chat_model.think`` at runtime. No-op for non-Ollama
                 providers (LangChain standard models do not expose it).
+            num_ctx: Ollama context-window request. Defaults to the existing
+                8192-token gameplay setting and is ignored by non-Ollama
+                providers.
+            ollama_format: Native Ollama top-level ``format`` value. ``None``
+                keeps the existing gameplay request unchanged; offline JSON
+                authoring uses ``"json"``.
             **kwargs: Extra keyword arguments forwarded to
                 ``init_chat_model`` (non-Ollama providers only).
         """
@@ -367,6 +443,8 @@ class LangChainBackend:
         self.temperature = temperature
         self.max_tokens = max_tokens
         self.think = think
+        self.num_ctx = num_ctx
+        self.ollama_format = ollama_format
 
         if _is_ollama_spec(model_spec):
             # Extract model name after "ollama:" prefix
@@ -375,7 +453,9 @@ class LangChainBackend:
                 model=model_name,
                 temperature=temperature,
                 num_predict=max_tokens,
+                num_ctx=num_ctx,
                 think=think,
+                output_format=ollama_format,
             )
         else:
             # non-Ollama: ``think`` is a no-op (standard models do not expose it)

@@ -48,7 +48,7 @@ class OrchestratorResult:
 class EvolutionOrchestrator:
     """Execute one assignment at a time with a journal-derived state machine."""
 
-    CHECKPOINTS = frozenset({10, 20, 30})
+    DEFAULT_CHECKPOINTS = frozenset({10, 20, 30})
 
     def __init__(
         self,
@@ -60,6 +60,8 @@ class EvolutionOrchestrator:
         protected_ledger: ProtectedSplitLedger | None = None,
         max_pre_action_retries: int = 3,
         max_postrun_retries: int = 3,
+        max_experience_index: int = 30,
+        checkpoints: frozenset[int] = DEFAULT_CHECKPOINTS,
     ) -> None:
         self.root = Path(root)
         self.snapshots = snapshots
@@ -69,9 +71,18 @@ class EvolutionOrchestrator:
             raise ValueError("a content-bound protected split ledger is required")
         if max_pre_action_retries < 0 or max_postrun_retries < 0:
             raise ValueError("retry budgets must be non-negative")
+        if max_experience_index <= 0:
+            raise ValueError("max_experience_index must be positive")
+        if any(
+            type(index) is not int or index <= 0 or index > max_experience_index
+            for index in checkpoints
+        ):
+            raise ValueError("checkpoints must fit the lineage experience range")
         self.protected = protected_ledger
         self.max_pre_action_retries = max_pre_action_retries
         self.max_postrun_retries = max_postrun_retries
+        self.max_experience_index = max_experience_index
+        self.checkpoints = frozenset(checkpoints)
         self.journal = EventJournal(self.root / "events.jsonl")
 
     @staticmethod
@@ -363,6 +374,15 @@ class EvolutionOrchestrator:
         # With the protocol default of three, attempts 1..4 are permitted.
         if failed_attempts > self.max_postrun_retries:
             raise PostrunExhaustedError(assignment.assignment_id)
+        if failed_attempts:
+            prior_failure = next(
+                event
+                for event in reversed(events)
+                if event["event_type"] == "postrun_attempt_failed"
+            )
+            restorer = getattr(self.updater, "restore_postrun_failure", None)
+            if callable(restorer):
+                restorer(str(prior_failure.get("payload", {}).get("error", "")))
         parent_hash_before = parent.snapshot_hash
         attempt = failed_attempts + 1
         attempt_setter = getattr(self.updater, "set_postrun_attempt", None)
@@ -414,7 +434,7 @@ class EvolutionOrchestrator:
         return draft
 
     def _write_checkpoint(self, assignment: Assignment, child: Snapshot) -> None:
-        if assignment.experience_index not in self.CHECKPOINTS:
+        if assignment.experience_index not in self.checkpoints:
             return
         ref_dir = (
             self.root
@@ -511,8 +531,10 @@ class EvolutionOrchestrator:
             raise FatalAssignmentError("postrun draft digest mismatch")
 
     def run_assignment(self, assignment: Assignment) -> OrchestratorResult:
-        if assignment.experience_index > 30:
-            raise FatalAssignmentError("lineage experience index exceeds S30")
+        if assignment.experience_index > self.max_experience_index:
+            raise FatalAssignmentError(
+                "lineage experience index exceeds " f"S{self.max_experience_index}"
+            )
         self._assert_assignment_provenance(assignment)
         self.protected.assert_training_assignment(assignment)
         parent = self.snapshots.open(assignment.parent_hash)

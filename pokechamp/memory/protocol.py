@@ -23,7 +23,7 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping, Protocol, Sequence
+from typing import Any, Callable, Literal, Mapping, Protocol, Sequence
 
 from .evaluation import (
     HARD_FAILURE_FIELDS,
@@ -104,6 +104,13 @@ _AUTHORING_COUNTERS = (
     "public_validation_failures",
     "mechanics_validation_failures",
 )
+
+
+def holdout_consumption_marker_path(holdout_manifest: Path | str) -> Path:
+    """Return the cross-protocol tombstone for the frozen FINAL HOLDOUT."""
+
+    manifest = Path(holdout_manifest).resolve()
+    return manifest.parent / "final-holdout-consumed.json"
 
 
 class ProtocolError(RuntimeError):
@@ -550,6 +557,7 @@ class ProtocolFrozenArtifacts:
 class ProtocolRuntimeConfig:
     """Frozen gameplay/authoring identity and subprocess settings."""
 
+    runtime_profile: str = "registered_pilot"
     project_root: Path = Path(".")
     script: Path = Path("scripts/battles/local_1v1_langchain.py")
     python: str = sys.executable
@@ -580,6 +588,9 @@ class ProtocolRuntimeConfig:
     author_temperature: float = 0.3
     author_prompt_hash: str = ""
     author_max_tokens: int = 4096
+    author_num_ctx: int = 8192
+    author_thinking: bool | Literal["low", "medium", "high", "max"] = False
+    ollama_request_timeout_seconds: int = 600
 
     def __post_init__(self) -> None:
         project_root = self.project_root.resolve()
@@ -600,22 +611,49 @@ class ProtocolRuntimeConfig:
             raise ValueError("registered pilot timeout_seconds must be 14400")
         if self.showdown_host != "127.0.0.1" or self.showdown_port != 8000:
             raise ValueError("registered pilot requires Showdown at 127.0.0.1:8000")
-        if (
-            self.player_backend != "ollama/glm-5.1:cloud"
-            or self.player_model_version != "ollama/glm-5.1:cloud"
-            or self.author_backend != "ollama/glm-5.1:cloud"
-            or self.author_model_version != "ollama/glm-5.1:cloud"
+        if self.runtime_profile not in {
+            "registered_pilot",
+            "forced_diagnostic_v2",
+        }:
+            raise ValueError(f"unsupported runtime profile: {self.runtime_profile}")
+        if self.player_backend != "ollama/glm-5.1:cloud" or (
+            self.player_model_version != "ollama/glm-5.1:cloud"
         ):
             raise ValueError(
-                "registered pilot requires exact ollama/glm-5.1:cloud model specs"
+                "memory experiments require exact ollama/glm-5.1:cloud gameplay"
             )
+        if self.runtime_profile == "registered_pilot":
+            if (
+                self.author_backend != "ollama/glm-5.1:cloud"
+                or self.author_model_version != "ollama/glm-5.1:cloud"
+            ):
+                raise ValueError(
+                    "registered pilot requires exact ollama/glm-5.1:cloud model specs"
+                )
+            if (
+                self.author_max_tokens != 4096
+                or self.author_num_ctx != 8192
+                or self.author_thinking is not False
+                or self.ollama_request_timeout_seconds != 600
+            ):
+                raise ValueError("registered pilot author generation settings differ")
+        else:
+            if (
+                self.author_backend != "ollama/glm-5.2:cloud"
+                or self.author_model_version != "ollama/glm-5.2:cloud"
+                or self.author_max_tokens != 131_072
+                or self.author_num_ctx != 1_000_000
+                or self.author_thinking != "max"
+                or self.ollama_request_timeout_seconds != 3600
+            ):
+                raise ValueError(
+                    "forced diagnostic requires glm-5.2:cloud, think=max, "
+                    "num_ctx=1000000, num_predict=131072, and a 3600s request "
+                    "timeout for authoring"
+                )
         if self.temperature != 0.3 or self.author_temperature != 0.3:
             raise ValueError("registered pilot temperatures must both equal 0.3")
-        if (
-            self.player_max_tokens != 8192
-            or self.max_tool_calls != 5
-            or self.author_max_tokens != 4096
-        ):
+        if self.player_max_tokens != 8192 or self.max_tool_calls != 5:
             raise ValueError("registered pilot token/tool limits differ")
         if self.player_prompt_algo != "react":
             raise ValueError("the registered memory protocol requires react")
@@ -630,7 +668,8 @@ class ProtocolRuntimeConfig:
             )
         from .evolution.authoring import assert_same_backbone
 
-        assert_same_backbone(self.author_backend, self.player_backend)
+        if self.runtime_profile == "registered_pilot":
+            assert_same_backbone(self.author_backend, self.player_backend)
         expected_author_prompt_hash = _source_contract_hash(
             project_root, ("pokechamp/memory/evolution/authoring.py",)
         )
@@ -683,6 +722,7 @@ class ProtocolRuntimeConfig:
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "runtime_profile": self.runtime_profile,
             "script": str(self.script.resolve()),
             "python": self.python,
             "cwd": str(self.cwd.resolve()),
@@ -707,6 +747,9 @@ class ProtocolRuntimeConfig:
             "author_temperature": self.author_temperature,
             "author_prompt_hash": self.author_prompt_hash,
             "author_max_tokens": self.author_max_tokens,
+            "author_num_ctx": self.author_num_ctx,
+            "author_thinking": self.author_thinking,
+            "ollama_request_timeout_seconds": self.ollama_request_timeout_seconds,
         }
 
     def base_battle_args(self) -> list[str]:
@@ -743,6 +786,9 @@ class ProtocolRuntimeConfig:
                 environment.pop(name, None)
             else:
                 environment[name] = value
+        environment["POKECHAMP_OLLAMA_CLOUD_REQUEST_TIMEOUT_SECONDS"] = str(
+            self.ollama_request_timeout_seconds
+        )
         return environment
 
     def apply_registered_process_environment(self) -> None:
@@ -757,6 +803,9 @@ class ProtocolRuntimeConfig:
                 os.environ.pop(name, None)
             elif name not in {"PYTHONHASHSEED", "PYTHONNOUSERSITE"}:
                 os.environ[name] = value
+        os.environ["POKECHAMP_OLLAMA_CLOUD_REQUEST_TIMEOUT_SECONDS"] = str(
+            self.ollama_request_timeout_seconds
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1492,6 +1541,9 @@ class OrchestratedTrainingExecutor:
         evolution_policy: str = "gated",
         require_skill_candidate: bool = False,
         max_lineage_candidates: int = 6,
+        max_experience_index: int = 30,
+        checkpoints: frozenset[int] = frozenset({10, 20, 30}),
+        guide_checkpoints: frozenset[int] = frozenset({10, 20, 30}),
     ) -> None:
         if evolution_policy not in {"gated", "diagnostic_force_active"}:
             raise ValueError(f"unsupported evolution policy: {evolution_policy}")
@@ -1501,6 +1553,19 @@ class OrchestratedTrainingExecutor:
             )
         if max_lineage_candidates <= 0:
             raise ValueError("max_lineage_candidates must be positive")
+        if max_experience_index <= 0:
+            raise ValueError("max_experience_index must be positive")
+        if any(
+            type(index) is not int or index <= 0 or index > max_experience_index
+            for index in checkpoints | guide_checkpoints
+        ):
+            raise ValueError("training checkpoints must fit the lineage horizon")
+        if evolution_policy == "gated" and (
+            max_experience_index != 30
+            or checkpoints != frozenset({10, 20, 30})
+            or guide_checkpoints != frozenset({10, 20, 30})
+        ):
+            raise ValueError("registered gated evolution requires the S30 horizon")
         self.evolution_root = evolution_root
         self.snapshot_root = snapshot_root
         self.train_manifest = train_manifest
@@ -1509,6 +1574,9 @@ class OrchestratedTrainingExecutor:
         self.evolution_policy = evolution_policy
         self.require_skill_candidate = require_skill_candidate
         self.max_lineage_candidates = max_lineage_candidates
+        self.max_experience_index = max_experience_index
+        self.checkpoints = frozenset(checkpoints)
+        self.guide_checkpoints = frozenset(guide_checkpoints)
 
     def _paths(self, assignment: Assignment) -> RunnerPaths:
         directory = (
@@ -1554,7 +1622,26 @@ class OrchestratedTrainingExecutor:
         from .evolution.runner import SubprocessBattleRunner, SubprocessRunnerConfig
 
         self.runtime.apply_registered_process_environment()
-        assert_same_backbone(self.runtime.author_backend, self.runtime.player_backend)
+        allow_cross_backbone = (
+            self.evolution_policy == "diagnostic_force_active"
+            and self.runtime.runtime_profile == "forced_diagnostic_v2"
+        )
+        if self.runtime.runtime_profile == "forced_diagnostic_v2" and not (
+            allow_cross_backbone
+            and self.require_skill_candidate
+            and self.max_experience_index <= 50
+        ):
+            raise JobExecutionError(
+                "forced_diagnostic_v2 requires force-active training through S50"
+            )
+        if self.max_experience_index > 30 and not allow_cross_backbone:
+            raise JobExecutionError(
+                "a lineage beyond S30 is allowed only in forced_diagnostic_v2"
+            )
+        if not allow_cross_backbone:
+            assert_same_backbone(
+                self.runtime.author_backend, self.runtime.player_backend
+            )
         paths = self._paths(assignment)
         identity = ModelIdentity(
             backend=self.runtime.author_backend,
@@ -1566,7 +1653,10 @@ class OrchestratedTrainingExecutor:
             paths.assignment_dir / "postrun" / "raw-model-responses", identity
         )
         model = LangChainJsonTextModel(
-            identity, max_tokens=self.runtime.author_max_tokens
+            identity,
+            max_tokens=self.runtime.author_max_tokens,
+            num_ctx=self.runtime.author_num_ctx,
+            think=self.runtime.author_thinking,
         )
         updater = PostBattleUpdater(
             author=DurableModelAuthor(
@@ -1574,13 +1664,18 @@ class OrchestratedTrainingExecutor:
                 identity=identity,
                 response_store=responses,
                 require_skill_candidate=self.require_skill_candidate,
+                allow_cross_backbone=allow_cross_backbone,
             ),
             mechanics=BuiltinPokemonMechanicsValidator(),
             replay_judge=DurableModelReplayJudge(
-                model=model, identity=identity, response_store=responses
+                model=model,
+                identity=identity,
+                response_store=responses,
+                allow_cross_backbone=allow_cross_backbone,
             ),
             max_lineage_candidates=self.max_lineage_candidates,
             evolution_policy=self.evolution_policy,
+            guide_checkpoints=self.guide_checkpoints,
         )
         runner = SubprocessBattleRunner(
             SubprocessRunnerConfig(
@@ -1603,6 +1698,8 @@ class OrchestratedTrainingExecutor:
             protected_ledger=self.protected_ledger,
             max_pre_action_retries=3,
             max_postrun_retries=3,
+            max_experience_index=self.max_experience_index,
+            checkpoints=self.checkpoints,
         )
         last_error: Exception | None = None
         for _ in range(4):
@@ -1688,6 +1785,12 @@ class AgenticSTSProtocolController:
                 for split, path in manifests.as_dict().items()
             )
         )
+        holdout_consumption = holdout_consumption_marker_path(self.manifests.holdout)
+        if holdout_consumption.exists():
+            raise ProtocolIdentityError(
+                "registered FINAL HOLDOUT was already consumed: "
+                f"{holdout_consumption}"
+            )
         self.frozen_artifacts = ProtocolFrozenArtifacts(
             *(
                 _require_regular_file(Path(path), label).resolve()
@@ -1714,6 +1817,10 @@ class AgenticSTSProtocolController:
         )
         self.runtime = runtime
         self.frozen_executor = frozen_executor
+        if runtime.runtime_profile != "registered_pilot":
+            raise ProtocolIdentityError(
+                "registered protocol requires the registered_pilot runtime profile"
+            )
         if getattr(training_executor, "evolution_policy", "gated") != "gated":
             raise ProtocolIdentityError(
                 "registered protocol forbids diagnostic evolution policies"
@@ -1725,6 +1832,26 @@ class AgenticSTSProtocolController:
         if getattr(training_executor, "max_lineage_candidates", 6) != 6:
             raise ProtocolIdentityError(
                 "registered protocol requires the six-candidate lineage cap"
+            )
+        if getattr(training_executor, "max_experience_index", 30) != 30:
+            raise ProtocolIdentityError(
+                "registered protocol requires the S30 lineage horizon"
+            )
+        if getattr(
+            training_executor,
+            "checkpoints",
+            frozenset({10, 20, 30}),
+        ) != frozenset({10, 20, 30}):
+            raise ProtocolIdentityError(
+                "registered protocol requires S10/S20/S30 checkpoints"
+            )
+        if getattr(
+            training_executor,
+            "guide_checkpoints",
+            frozenset({10, 20, 30}),
+        ) != frozenset({10, 20, 30}):
+            raise ProtocolIdentityError(
+                "registered protocol requires guide checkpoints at S10/S20/S30"
             )
         self.training_executor = training_executor
         self.expected_showdown_commit = self._p0_showdown_commit()

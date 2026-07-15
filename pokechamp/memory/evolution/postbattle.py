@@ -613,11 +613,14 @@ class PostBattleUpdater:
         contradiction_detector: ContradictionDetector | None = None,
         max_lineage_candidates: int = MAX_LINEAGE_CANDIDATES,
         evolution_policy: str = EVOLUTION_POLICY_GATED,
+        guide_checkpoints: frozenset[int] = GUIDE_CHECKPOINTS,
     ) -> None:
         if evolution_policy not in EVOLUTION_POLICIES:
             raise ValueError(f"unsupported evolution policy: {evolution_policy}")
         if max_lineage_candidates <= 0:
             raise ValueError("max_lineage_candidates must be positive")
+        if any(type(index) is not int or index <= 0 for index in guide_checkpoints):
+            raise ValueError("guide checkpoints must be positive integers")
         self.author = author
         self.mechanics = mechanics
         self.replay_judge = replay_judge
@@ -626,12 +629,28 @@ class PostBattleUpdater:
         )
         self.max_lineage_candidates = max_lineage_candidates
         self.evolution_policy = evolution_policy
+        self.guide_checkpoints = frozenset(guide_checkpoints)
 
     def set_postrun_attempt(self, attempt: int) -> None:
         for component in (self.author, self.replay_judge):
             setter = getattr(component, "set_postrun_attempt", None)
             if callable(setter):
                 setter(attempt)
+
+    def restore_postrun_failure(self, error: str) -> None:
+        """Restore force-active retry feedback after a controller restart."""
+
+        if self.evolution_policy != EVOLUTION_POLICY_DIAGNOSTIC_FORCE_ACTIVE:
+            return
+        feedback = str(error)
+        prefix = "diagnostic hard admission gate failed: "
+        if feedback.startswith(prefix):
+            feedback = feedback.removeprefix(prefix)
+        elif not feedback.startswith("candidate normalization: "):
+            return
+        recorder = getattr(self.author, "record_diagnostic_rejection", None)
+        if callable(recorder):
+            recorder(feedback)
 
     @staticmethod
     def _require_gate(outcome: GateOutcome) -> None:
@@ -657,6 +676,9 @@ class PostBattleUpdater:
             checker = getattr(component, "assert_gameplay_backbone", None)
             if callable(checker):
                 checker(gameplay_backend)
+        parent_context_setter = getattr(self.author, "set_parent_context", None)
+        if callable(parent_context_setter):
+            parent_context_setter(parent)
 
         episode = dict(self.author.build_episode(artifact, assignment))
         episode_gates = [
@@ -698,7 +720,7 @@ class PostBattleUpdater:
             )
         )
 
-        if assignment.experience_index in GUIDE_CHECKPOINTS:
+        if assignment.experience_index in self.guide_checkpoints:
             guide = self.author.consolidate_guide(episodes, artifact, assignment)
             if guide is not None:
                 guide = dict(guide)
@@ -815,6 +837,9 @@ class PostBattleUpdater:
             )
         if candidate is not None:
             candidate = dict(candidate)
+            diagnostic_force = (
+                self.evolution_policy == EVOLUTION_POLICY_DIAGNOSTIC_FORCE_ACTIVE
+            )
             authored_system_fields = sorted(
                 set(candidate) & _SYSTEM_OWNED_CANDIDATE_FIELDS
             )
@@ -834,20 +859,23 @@ class PostBattleUpdater:
             candidate.pop("gate_results", None)
             candidate.setdefault("content", candidate.get("policy", ""))
             candidate.setdefault("policy", candidate.get("content", ""))
-            candidate["provenance"] = {
-                "schema_version": SCHEMA_VERSION,
-                "format": MEMORY_FORMAT,
-                "model": str(artifact.provenance.get("model", "")),
-                "prompt_algo": str(artifact.provenance.get("prompt_algo", "")),
-                "source_battle_tag": artifact.battle_tag,
-                "source": "evolved",
-                "public_info_mask": str(
-                    artifact.provenance.get("public_info_mask", "")
-                ),
-                "model_version": str(artifact.provenance.get("model_version", "")),
-                "temperature": artifact.provenance.get("temperature"),
-                "prompt_hash": str(artifact.provenance.get("prompt_hash", "")),
-            }
+            if diagnostic_force:
+                candidate["provenance"] = dict(episode.get("provenance", {}))
+            else:
+                candidate["provenance"] = {
+                    "schema_version": SCHEMA_VERSION,
+                    "format": MEMORY_FORMAT,
+                    "model": str(artifact.provenance.get("model", "")),
+                    "prompt_algo": str(artifact.provenance.get("prompt_algo", "")),
+                    "source_battle_tag": artifact.battle_tag,
+                    "source": "evolved",
+                    "public_info_mask": str(
+                        artifact.provenance.get("public_info_mask", "")
+                    ),
+                    "model_version": str(artifact.provenance.get("model_version", "")),
+                    "temperature": artifact.provenance.get("temperature"),
+                    "prompt_hash": str(artifact.provenance.get("prompt_hash", "")),
+                }
             evidence_by_id = {
                 str(item.get("segment_id", "")): item
                 for item in episode.get("decision_segments", ())
@@ -883,9 +911,6 @@ class PostBattleUpdater:
                 _candidate_public_gate(candidate, assignment.experience_index),
                 schema_gate,
             ]
-            diagnostic_force = (
-                self.evolution_policy == EVOLUTION_POLICY_DIAGNOSTIC_FORCE_ACTIVE
-            )
             verdicts: tuple[ReplayVerdict, ...] = ()
             if diagnostic_force:
                 if all(g.passed for g in gates):

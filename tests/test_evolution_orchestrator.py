@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
@@ -455,6 +456,59 @@ class CapturingModel(SequencedModel):
         return super().invoke_json(system_prompt, user_prompt)
 
 
+def test_force_active_author_receives_compact_prior_memory_context(tmp_path):
+    repository = SnapshotRepository(tmp_path / "snapshots")
+    parent = _root(repository)
+    manifest = tmp_path / "train.json"
+    digest = _write_manifest(manifest)
+    assignment = _assignment(parent, manifest, digest)
+    identity = ModelIdentity(
+        backend="ollama:glm-5.2:cloud",
+        model_version="glm-5.2",
+        temperature=0.3,
+        prompt_hash="q" * 64,
+    )
+    model = CapturingModel(['{"segment_annotations":[],"candidate_skill":{}}'])
+    author = DurableModelAuthor(
+        model=model,
+        identity=identity,
+        response_store=DurableResponseStore(tmp_path / "responses", identity),
+        require_skill_candidate=True,
+    )
+    author.set_parent_context(
+        SimpleNamespace(
+            skills=(
+                {
+                    "skill_id": "existing",
+                    "category": "combat",
+                    "status": "active",
+                    "trigger": {"decision_type": "normal_move"},
+                    "policy": "Compare all legal actions against the win plan.",
+                },
+                {"skill_id": "retired", "status": "retired"},
+            ),
+            guides={
+                "ours>theirs@gen9ou": {
+                    "guide_id": "guide-1",
+                    "matchup_key": "ours>theirs@gen9ou",
+                    "mechanic_summary": "Preserve the late-game speed check.",
+                    "sample_size": 3,
+                }
+            },
+        )
+    )
+
+    author._invoke_battle(_artifact(assignment), assignment)
+
+    request = json.loads(model.prompts[0][1])
+    context = request["prior_memory_context"]
+    assert [
+        row["skill_id"] for row in context["existing_active_or_probation_skills"]
+    ] == ["existing"]
+    assert context["existing_matchup_guides"][0]["guide_id"] == "guide-1"
+    assert "not evidence" in context["usage_note"]
+
+
 def test_failed_author_response_uses_new_durable_attempt_key(tmp_path):
     repository = SnapshotRepository(tmp_path / "snapshots")
     parent = _root(repository)
@@ -839,8 +893,8 @@ def test_fenced_force_active_response_publishes_one_active_skill(tmp_path):
     digest = _write_manifest(manifest)
     assignment = _assignment(parent, manifest, digest)
     identity = ModelIdentity(
-        backend="ollama:glm-5.1:cloud",
-        model_version="glm-5.1",
+        backend="ollama:glm-5.2:cloud",
+        model_version="glm-5.2",
         temperature=0.3,
         prompt_hash="q" * 64,
     )
@@ -876,6 +930,7 @@ def test_fenced_force_active_response_publishes_one_active_skill(tmp_path):
         identity=identity,
         response_store=DurableResponseStore(tmp_path / "responses", identity),
         require_skill_candidate=True,
+        allow_cross_backbone=True,
     )
     updater = PostBattleUpdater(
         author=author,
@@ -891,6 +946,8 @@ def test_fenced_force_active_response_publishes_one_active_skill(tmp_path):
     assert draft.skills[0]["status"] == "active"
     assert draft.skills[0]["content"] == draft.skills[0]["policy"]
     assert draft.skills[0]["skill_id"] == "forced-L1-1"
+    assert draft.skills[0]["provenance"]["model"] == "ollama:glm-5.2:cloud"
+    assert draft.episodes[0]["provenance"]["model"] == "ollama:glm-5.2:cloud"
     assert draft.audit["author_records"][0]["diagnostic_normalizations"] == [
         "single_json_markdown_fence_removed",
         "skill_id_bound_to_assignment",

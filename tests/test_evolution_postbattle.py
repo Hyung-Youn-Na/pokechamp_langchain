@@ -434,6 +434,36 @@ def test_diagnostic_force_active_bypasses_efficacy_gates_but_audits_them(tmp_pat
     )
 
 
+def test_force_active_retry_feedback_can_be_restored_after_restart():
+    class RecordingAuthor:
+        def __init__(self):
+            self.feedback = []
+
+        def record_diagnostic_rejection(self, feedback):
+            self.feedback.append(feedback)
+
+    author = RecordingAuthor()
+    updater = PostBattleUpdater(
+        author=author,
+        mechanics=BuiltinPokemonMechanicsValidator(),
+        replay_judge=StaticReplayJudge({}),
+        evolution_policy=EVOLUTION_POLICY_DIAGNOSTIC_FORCE_ACTIVE,
+    )
+
+    updater.restore_postrun_failure(
+        "diagnostic hard admission gate failed: schema: missing policy"
+    )
+    updater.restore_postrun_failure(
+        "candidate normalization: diagnostic trigger aliases conflict"
+    )
+    updater.restore_postrun_failure("temporary transport failure")
+
+    assert author.feedback == [
+        "schema: missing policy",
+        "candidate normalization: diagnostic trigger aliases conflict",
+    ]
+
+
 def test_diagnostic_force_active_audits_but_bypasses_mechanics_failure(tmp_path):
     class RejectingSkillMechanics(AcceptingMechanicsValidator):
         def validate_skill(self, candidate, evidence):
