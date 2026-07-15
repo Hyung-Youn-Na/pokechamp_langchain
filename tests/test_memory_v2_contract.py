@@ -151,6 +151,24 @@ def test_action_to_id_duck_types_battle_order():
 
 
 @pytest.mark.parametrize(
+    ("action", "expected"),
+    (
+        ({"move": "U-turn", "switch": "Great Tusk"}, "move:uturn"),
+        (
+            {"move": "Tera Blast", "tera": True, "switch": "Great Tusk"},
+            "move:terablast:tera",
+        ),
+        (
+            {"dynamax": "Earthquake", "switch": "Great Tusk"},
+            "move:earthquake:dynamax",
+        ),
+    ),
+)
+def test_action_to_id_matches_runtime_move_precedence(action, expected):
+    assert action_to_id(action) == expected
+
+
+@pytest.mark.parametrize(
     ("action_id", "response"),
     (
         ("move:earthquake", '{"move":"Earthquake"}'),
@@ -159,6 +177,10 @@ def test_action_to_id_duck_types_battle_order():
         ("switch:slowkinggalar", '{"switch_target":"Slowking-Galar"}'),
         ("move:terablast:tera", '{"terastallize":"terablast"}'),
         ("move:earthquake:dynamax", '{"dynamax":"earthquake"}'),
+        (
+            "move:uturn",
+            '{"move":"uturn","switch":"greattusk"}',
+        ),
     ),
 )
 def test_response_supports_runtime_action_semantics(action_id, response):

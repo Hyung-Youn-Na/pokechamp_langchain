@@ -827,6 +827,23 @@ def test_normalizer_accepts_exact_semantic_tera_action_response(tmp_path):
     assert row["prompt_telemetry_failures"] == 0
 
 
+def test_normalizer_accepts_runtime_move_from_composite_action_response(tmp_path):
+    schedule = _schedule()
+    job = next(job for job in schedule["jobs"] if job["phase"] == "holdout")
+    envelope = _runner_envelope(job, tmp_path)
+    _rewrite_normalizer_action_evidence(
+        job,
+        tmp_path,
+        envelope,
+        action_id="move:uturn",
+        llm_response='{"move":"uturn","switch":"greattusk"}',
+    )
+
+    row = normalize_runner_result(job, envelope)
+
+    assert row["prompt_telemetry_failures"] == 0
+
+
 def test_normalizer_accepts_exact_prose_action_fallback(tmp_path):
     schedule = _schedule()
     job = next(job for job in schedule["jobs"] if job["phase"] == "holdout")

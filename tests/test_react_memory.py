@@ -367,6 +367,45 @@ def test_parse_action_json_strips_annotation_for_tera_move():
     assert out == {"move": "calmmind", "tera": True}
 
 
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    (
+        (
+            '{"move":"uturn","switch":"greattusk"}',
+            {"move": "uturn"},
+        ),
+        (
+            '{"terastallize":"terablast","switch":"greattusk"}',
+            {"move": "terablast", "tera": True},
+        ),
+        (
+            '{"dynamax":"earthquake","switch":"greattusk"}',
+            {"move": "earthquake", "dynamax": True},
+        ),
+    ),
+)
+def test_parse_action_json_canonicalizes_composite_response_move_first(
+    response, expected
+):
+    assert parse_action_json(response, None) == expected
+
+
+def test_composite_invalid_move_does_not_silently_execute_legal_switch():
+    action = parse_action_json(
+        '{"move":"not-a-move","switch":"greattusk"}',
+        None,
+    )
+    move = SimpleNamespace(id="uturn")
+    switch = SimpleNamespace(species="Great Tusk")
+    battle = SimpleNamespace(
+        available_moves=[move],
+        available_switches=[switch],
+    )
+
+    assert action == {"move": "not-a-move"}
+    assert action_to_battle_order(action, battle) is None
+
+
 def test_parse_action_json_keeps_non_trailing_or_nested_brackets_fail_closed():
     nested = parse_action_json('{"move":"calmmind [SETUP [nested]]"}', None)
     followed = parse_action_json('{"move":"calmmind [SETUP] extra"}', None)

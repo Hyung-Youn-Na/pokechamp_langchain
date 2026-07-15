@@ -74,21 +74,21 @@ def action_to_id(action: Any) -> Optional[str]:
     if obj.get("lead"):
         target = normalize_species(str(obj["lead"]))
         return f"lead:{target}" if target else None
+    move = obj.get("move") or obj.get("terastallize") or obj.get("dynamax")
+    if move:
+        target = normalize_action_target(str(move))
+        if not target:
+            return None
+        suffix = ""
+        if obj.get("tera") or obj.get("terastallize"):
+            suffix = ":tera"
+        elif obj.get("dynamax"):
+            suffix = ":dynamax"
+        return f"move:{target}{suffix}"
     if obj.get("switch"):
         target = normalize_species(str(obj["switch"]))
         return f"switch:{target}" if target else None
-    move = obj.get("move") or obj.get("terastallize") or obj.get("dynamax")
-    if not move:
-        return None
-    target = normalize_action_target(str(move))
-    if not target:
-        return None
-    suffix = ""
-    if obj.get("tera") or obj.get("terastallize"):
-        suffix = ":tera"
-    elif obj.get("dynamax"):
-        suffix = ":dynamax"
-    return f"move:{target}{suffix}"
+    return None
 
 
 def json_source_action_id(response: Any) -> Optional[str]:

@@ -335,14 +335,20 @@ def parse_action_json(
     elif move_value is not None:
         result["move"] = _strip_prompt_choice_annotation(move_value)
 
-    # Switch — support "switch", "chosen_switch", and "switch_target" keys
-    if switch_value is not None:
-        result["switch"] = str(switch_value).strip()
-    elif "switch_target" in action and action["switch_target"] is not None:
-        result["switch"] = str(action["switch_target"]).strip()
+    # Switch — support "switch", "chosen_switch", and "switch_target" keys.
+    # A malformed response can contain both a current move and a future switch
+    # target (for example, U-turn followed by the intended pivot).  Runtime
+    # execution has always been move-first, so canonical parsing must discard
+    # the secondary switch instead of letting telemetry describe another
+    # action from the one that will be submitted to Showdown.
+    if "move" not in result:
+        if switch_value is not None:
+            result["switch"] = str(switch_value).strip()
+        elif "switch_target" in action and action["switch_target"] is not None:
+            result["switch"] = str(action["switch_target"]).strip()
 
     # If action type is explicitly "switch" but no switch found, try other keys
-    if action_type == "switch" and "switch" not in result:
+    if "move" not in result and action_type == "switch" and "switch" not in result:
         for key in ("target", "pokemon", "species"):
             if key in action and action[key]:
                 result["switch"] = str(action[key]).strip()
