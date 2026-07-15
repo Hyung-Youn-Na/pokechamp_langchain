@@ -668,7 +668,12 @@ class PostBattleUpdater:
                 assignment.experience_index,
             ),
         ]
-        for gate in episode_gates:
+        hard_episode_gates = (
+            episode_gates[:2]
+            if self.evolution_policy == EVOLUTION_POLICY_DIAGNOSTIC_FORCE_ACTIVE
+            else episode_gates
+        )
+        for gate in hard_episode_gates:
             self._require_gate(gate)
         episodes = [copy.deepcopy(item) for item in parent.episodes]
         episodes.append(episode)

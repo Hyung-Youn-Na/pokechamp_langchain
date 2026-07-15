@@ -468,6 +468,81 @@ def test_diagnostic_force_active_audits_but_bypasses_mechanics_failure(tmp_path)
     assert "mechanics" in attempt["bypassed_gates"]
 
 
+def test_diagnostic_force_active_records_episode_mechanics_failure_as_advisory(
+    tmp_path,
+):
+    class RejectingEpisodeMechanics(AcceptingMechanicsValidator):
+        def validate_episode(self, episode):
+            return GateOutcome("mechanics", False, "fixture episode rejection")
+
+    repository = SnapshotRepository(tmp_path / "snapshots")
+    parent = _parent_at(repository, 0)
+    assignment = _assignment(parent, 1)
+    updater = PostBattleUpdater(
+        author=ArtifactAuthor(),
+        mechanics=RejectingEpisodeMechanics(),
+        replay_judge=StaticReplayJudge({}),
+        evolution_policy=EVOLUTION_POLICY_DIAGNOSTIC_FORCE_ACTIVE,
+    )
+
+    draft = updater.update(
+        parent,
+        _artifact(assignment, candidate=_candidate(1)),
+        assignment,
+    )
+
+    episode_gates = draft.audit["postbattle_updates"][0]["episode_gates"]
+    assert episode_gates == [
+        {
+            "gate": "public_info",
+            "passed": True,
+            "detail": "",
+            "evidence_ids": [],
+            "experience_index": 1,
+        },
+        {
+            "gate": "schema",
+            "passed": True,
+            "detail": "",
+            "evidence_ids": [],
+            "experience_index": 1,
+        },
+        {
+            "gate": "mechanics",
+            "passed": False,
+            "detail": "fixture episode rejection",
+            "evidence_ids": [],
+            "experience_index": 1,
+        },
+    ]
+    assert draft.candidate_disposition == "forced_active"
+
+
+def test_gated_mode_rejects_episode_mechanics_failure(tmp_path):
+    class RejectingEpisodeMechanics(AcceptingMechanicsValidator):
+        def validate_episode(self, episode):
+            return GateOutcome("mechanics", False, "fixture episode rejection")
+
+    repository = SnapshotRepository(tmp_path / "snapshots")
+    parent = _parent_at(repository, 0)
+    assignment = _assignment(parent, 1)
+    updater = PostBattleUpdater(
+        author=ArtifactAuthor(),
+        mechanics=RejectingEpisodeMechanics(),
+        replay_judge=StaticReplayJudge({}),
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="mechanics gate failed: fixture episode rejection",
+    ):
+        updater.update(
+            parent,
+            _artifact(assignment, candidate=_candidate(1)),
+            assignment,
+        )
+
+
 def test_diagnostic_force_active_rejects_skill_id_collision(tmp_path):
     repository = SnapshotRepository(tmp_path / "snapshots")
     candidate = _candidate(2)

@@ -8,6 +8,7 @@ import pytest
 
 from tests.memory_helpers import make_snapshot
 
+from pokechamp.memory.models import SkillTrigger
 from pokechamp.memory.evolution.authoring import (
     AuthoringError,
     DurableModelAuthor,
@@ -611,6 +612,27 @@ def test_force_active_model_author_requires_one_candidate(tmp_path):
 
     assert "Emit exactly one candidate_skill object" in model.prompts[0][0]
     assert "required object" in model.prompts[0][1]
+    system_prompt, user_prompt = model.prompts[0]
+    contract = json.loads(user_prompt)["response_contract"]["candidate_skill_fields"][
+        "trigger"
+    ]
+    assert contract["allowed_keys"] == list(SkillTrigger.__dataclass_fields__)
+    assert contract["recommended_when_no_additional_public_condition_is_certain"] == {
+        "decision_type": "<source decision_type>"
+    }
+    assert contract["lead_requirement"] == {
+        "category": "lead",
+        "decision_type": "lead",
+        "requires_at_least_one_nonempty_roster_key": [
+            "requires_own_team_species",
+            "requires_any_own_team_species",
+            "requires_opponent_team_species",
+            "requires_any_opponent_team_species",
+        ],
+        "roster_source": "pre-decision preview only",
+    }
+    assert 'exactly {"decision_type":"<source decision_type>"}' in system_prompt
+    assert "own_active_species, opponent_active_species" in system_prompt
 
 
 def test_force_active_author_normalizes_single_fence_and_redundant_aliases(tmp_path):
@@ -858,6 +880,24 @@ def test_default_model_author_keeps_registered_prompt_bytes(tmp_path):
         json.loads(model.prompts[0][1])["response_contract"]["candidate_skill"]
         == "object with these fields, or null"
     )
+    assert json.loads(model.prompts[0][1])["response_contract"][
+        "candidate_skill_fields"
+    ] == {
+        "skill_id": "string",
+        "name": "string",
+        "category": "combat, general, or lead",
+        "priority": "finite number",
+        "confidence": "finite number",
+        "status": "candidate",
+        "trigger": (
+            "non-wildcard typed public trigger object; lead requires "
+            "requires_own_team_species and/or requires_opponent_team_species"
+        ),
+        "policy": "string",
+        "content": "same policy string",
+        "evidence_decision_ids": ["exactly one annotated segment_id"],
+        "supersedes_skill_ids": ["optional existing skill IDs"],
+    }
 
 
 def test_model_author_rejects_nonpublic_mistake_evidence_path(tmp_path):

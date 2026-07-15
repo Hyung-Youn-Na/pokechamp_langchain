@@ -273,6 +273,48 @@ def _judge_response_types_valid(value: Mapping[str, Any]) -> bool:
     )
 
 
+_FORCED_DIAGNOSTIC_TRIGGER_KEYS = (
+    "decision_type",
+    "opponent_species_prefix",
+    "requires_moves",
+    "requires_enemy_abilities",
+    "min_turn",
+    "max_turn",
+    "hp_bucket",
+    "weather",
+    "terrain",
+    "requires_legal_actions",
+    "requires_any_legal_actions",
+    "requires_own_hazards",
+    "requires_opponent_hazards",
+    "own_hazards_present",
+    "opponent_hazards_present",
+    "can_tera",
+    "tera_used",
+    "requires_plan",
+    "requires_win_condition",
+    "plan_terms",
+    "win_condition_terms",
+    "requires_own_team_species",
+    "requires_any_own_team_species",
+    "requires_opponent_team_species",
+    "requires_any_opponent_team_species",
+)
+_FORCED_DIAGNOSTIC_DECISION_TYPES = (
+    "lead",
+    "normal_move",
+    "forced_switch",
+    "pivot_reselect",
+    "other",
+)
+_FORCED_DIAGNOSTIC_LEAD_ROSTER_KEYS = (
+    "requires_own_team_species",
+    "requires_any_own_team_species",
+    "requires_opponent_team_species",
+    "requires_any_opponent_team_species",
+)
+
+
 class DurableModelAuthor:
     """LLM critic/consolidator with deterministic episode construction."""
 
@@ -325,8 +367,20 @@ class DurableModelAuthor:
                 "public_evidence_paths array. Omit skill_id; the system binds it to "
                 "assignment_id. Set supersedes_skill_ids to an empty array. For "
                 "candidate_skill, emit only the fields in response_contract. Never "
-                "wrap JSON in Markdown fences. The trigger field is named "
-                "decision_type, never type or category. Omit content; the system "
+                "wrap JSON in Markdown fences. The trigger object may contain only "
+                "these exact keys: "
+                + ", ".join(_FORCED_DIAGNOSTIC_TRIGGER_KEYS)
+                + ". Always include decision_type with one of: "
+                + ", ".join(_FORCED_DIAGNOSTIC_DECISION_TYPES)
+                + ". When no additional public trigger condition is certain, emit "
+                'exactly {"decision_type":"<source decision_type>"}; never invent '
+                "own_active_species, opponent_active_species, type, category, or "
+                "other trigger keys. A lead candidate is the exception to the "
+                "decision_type-only recommendation: it must set category to lead, "
+                "set decision_type to lead, and include at least one nonempty "
+                "pre-decision roster array using one of: "
+                + ", ".join(_FORCED_DIAGNOSTIC_LEAD_ROSTER_KEYS)
+                + ". Omit content; the system "
                 "derives that migration alias from policy. evidence_decision_ids "
                 "must be a one-element JSON array, never a scalar string. A lead "
                 "policy may use only the preview roster species and displayed "
@@ -380,11 +434,23 @@ class DurableModelAuthor:
             "supersedes_skill_ids": ["optional existing skill IDs"],
         }
         if self.require_skill_candidate:
-            candidate_skill_fields["trigger"] = (
-                "non-wildcard typed public trigger object using decision_type; "
-                "never use type/category aliases; lead also requires "
-                "requires_own_team_species and/or requires_opponent_team_species"
-            )
+            candidate_skill_fields["trigger"] = {
+                "type": "object",
+                "allowed_keys": list(_FORCED_DIAGNOSTIC_TRIGGER_KEYS),
+                "required_keys": ["decision_type"],
+                "decision_type_values": list(_FORCED_DIAGNOSTIC_DECISION_TYPES),
+                "recommended_when_no_additional_public_condition_is_certain": {
+                    "decision_type": "<source decision_type>"
+                },
+                "lead_requirement": {
+                    "category": "lead",
+                    "decision_type": "lead",
+                    "requires_at_least_one_nonempty_roster_key": list(
+                        _FORCED_DIAGNOSTIC_LEAD_ROSTER_KEYS
+                    ),
+                    "roster_source": "pre-decision preview only",
+                },
+            }
             candidate_skill_fields.pop("content")
             candidate_skill_fields.pop("skill_id")
         request: dict[str, Any] = {

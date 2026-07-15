@@ -1378,7 +1378,12 @@ class SubprocessProtocolExecutor:
         return self._hydrate_block(contexts, block)
 
 
-def _postrun_audit(snapshot: Snapshot, assignment_id: str) -> dict[str, Any]:
+def _postrun_audit(
+    snapshot: Snapshot,
+    assignment_id: str,
+    *,
+    include_episode_mechanics_failures: bool = False,
+) -> dict[str, Any]:
     """Extract explicit per-assignment authoring gates from immutable audit."""
 
     audit = snapshot.audit
@@ -1438,6 +1443,12 @@ def _postrun_audit(snapshot: Snapshot, assignment_id: str) -> dict[str, Any]:
     if len(candidate_attempts) > 1:
         raise JobExecutionError("child audit has multiple candidate attempts")
     update = updates[0]
+    if include_episode_mechanics_failures:
+        mechanics_failures += sum(
+            gate.get("gate") == "mechanics" and gate.get("passed") is not True
+            for gate in update.get("episode_gates", ())
+            if isinstance(gate, Mapping)
+        )
     candidate_disposition = str(update.get("candidate_disposition", "none"))
     if candidate_attempts and str(candidate_attempts[0].get("disposition", "")) != (
         candidate_disposition
@@ -1611,7 +1622,13 @@ class OrchestratedTrainingExecutor:
         return JobExecution(
             envelope=envelope,
             child_hash=child.snapshot_hash,
-            postrun=_postrun_audit(child, assignment.assignment_id),
+            postrun=_postrun_audit(
+                child,
+                assignment.assignment_id,
+                include_episode_mechanics_failures=(
+                    self.evolution_policy == "diagnostic_force_active"
+                ),
+            ),
         )
 
 

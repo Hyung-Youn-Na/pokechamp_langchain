@@ -128,6 +128,60 @@ def test_postrun_audit_counts_exposure_and_s30_dispositions_once(tmp_path):
     assert audit["trigger_precision"] == 1.0
 
 
+def test_force_active_postrun_counts_episode_mechanics_without_double_counting(
+    tmp_path,
+):
+    assignment_id = "diagnostic-train-1"
+    snapshot = Snapshot(
+        snapshot_hash="a" * 64,
+        path=tmp_path,
+        manifest={"experience_index": 1},
+        episodes=(),
+        guides={},
+        skills=(),
+        audit={
+            "postbattle_updates": [
+                {
+                    "assignment_id": assignment_id,
+                    "candidate_disposition": "forced_active",
+                    "episode_gates": [
+                        {"gate": "public_info", "passed": True},
+                        {"gate": "schema", "passed": True},
+                        {"gate": "mechanics", "passed": False},
+                    ],
+                }
+            ],
+            "candidate_attempts": [
+                {
+                    "assignment_id": assignment_id,
+                    "disposition": "forced_active",
+                    "gates": [{"gate": "mechanics", "passed": False}],
+                    "replay_verdicts": [],
+                }
+            ],
+            "guide_attempts": [
+                {
+                    "assignment_id": assignment_id,
+                    "disposition": "rejected",
+                    "gates": [{"gate": "mechanics", "passed": False}],
+                }
+            ],
+            "probation_exposures": [],
+            "probation_freezes": [],
+        },
+    )
+
+    default_audit = _postrun_audit(snapshot, assignment_id)
+    diagnostic_audit = _postrun_audit(
+        snapshot,
+        assignment_id,
+        include_episode_mechanics_failures=True,
+    )
+
+    assert default_audit["mechanics_validation_failures"] == 2
+    assert diagnostic_audit["mechanics_validation_failures"] == 3
+
+
 def _digest(label: str) -> str:
     import hashlib
 

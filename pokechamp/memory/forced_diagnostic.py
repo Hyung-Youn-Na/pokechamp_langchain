@@ -10,7 +10,6 @@ registered protocol roots are never opened for writing.
 from __future__ import annotations
 
 import hashlib
-import json
 import math
 import subprocess
 from dataclasses import dataclass

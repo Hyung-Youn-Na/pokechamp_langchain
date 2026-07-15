@@ -6,10 +6,12 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from pokechamp.memory.forced_diagnostic import (
+    ForcedEvolutionDiagnostic,
     _assert_clean_result,
     _diagnostic_contract_files,
     _evaluation_arm_order,
@@ -138,6 +140,50 @@ def test_forced_training_keeps_mechanics_failure_as_advisory_only():
                 "mechanics_validation_failures": 1,
             }
         )
+
+
+def test_forced_complete_sums_advisory_mechanics_telemetry(tmp_path, monkeypatch):
+    diagnostic = ForcedEvolutionDiagnostic.__new__(ForcedEvolutionDiagnostic)
+    diagnostic.config = SimpleNamespace(
+        train_battles=2,
+        eval_pairings=0,
+        eval_seeds=(42,),
+    )
+    diagnostic.root = tmp_path
+    diagnostic.identity_hash = "i" * 64
+    diagnostic.p0 = SimpleNamespace(snapshot_hash="p" * 64, skills=())
+    forced = SimpleNamespace(
+        snapshot_hash="f" * 64,
+        experience_index=2,
+        skills=(
+            {"skill_id": "forced-1"},
+            {"skill_id": "forced-2"},
+        ),
+    )
+    train_rows = [
+        {"mechanics_validation_failures": 1},
+        {"mechanics_validation_failures": 2},
+    ]
+    analysis = {
+        "schema": "pokechamp-forced-evolution-analysis-v1",
+        "promotion_eligible": False,
+    }
+    monkeypatch.setattr(diagnostic, "train", lambda: (forced, train_rows))
+    monkeypatch.setattr(
+        diagnostic,
+        "evaluate",
+        lambda snapshot, skill_ids: ([], analysis),
+    )
+
+    summary = diagnostic.run()
+
+    assert summary["advisory_mechanics_failures"] == 3
+    assert (
+        json.loads((tmp_path / "complete.json").read_text())[
+            "advisory_mechanics_failures"
+        ]
+        == 3
+    )
 
 
 def test_registered_training_executor_cannot_force_candidates_in_gated_mode(
