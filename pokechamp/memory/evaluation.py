@@ -19,7 +19,12 @@ from statistics import NormalDist
 from typing import Any, Mapping, Sequence
 
 from .config import MEMORY_TOTAL_TOKEN_CEILING
-from .keys import normalize_species
+from .keys import (
+    action_to_id,
+    json_source_action_id,
+    normalize_species,
+    preview_response_supports_order,
+)
 from .models import BattleMemorySnapshot
 from .validation import assert_snapshot_no_oracle
 
@@ -588,6 +593,20 @@ def _validate_decision_action_contract(
             raise EvolutionAnalysisError(
                 f"decision telemetry {field} must be an explicit boolean"
             )
+    if row.get("action_parse_mode") == "prose":
+        if (
+            proposed is not None
+            or row.get("raw_action") is not None
+            or row.get("action_chosen") is not None
+            or row["parse_valid"] is not False
+            or row["legal"] is not True
+            or row["fallback_used"] is not True
+            or row.get("fallback_reason") != "prose_action_fallback"
+        ):
+            raise EvolutionAnalysisError(
+                "decision prose fallback fields are inconsistent"
+            )
+        return
     proposal_parsed = proposed is not None
     proposal_legal = proposal_parsed and proposed in legal_set
     if row["parse_valid"] is not proposal_parsed:
@@ -730,6 +749,8 @@ def _is_deterministic_decision(row: Mapping[str, Any]) -> bool:
         return False
     if row.get("legal_action_count") != 1 or row.get("legal") is not True:
         return False
+    if row.get("parse_valid") is not True or row.get("fallback_used") is not False:
+        return False
     actual = row.get("actual_action_id")
     if (
         not isinstance(actual, str)
@@ -765,13 +786,6 @@ def _decision_identity(row: Mapping[str, Any]) -> tuple[str, int, int] | None:
     ):
         return None
     return tag, turn, index
-
-
-def _action_target(action_id: Any) -> str:
-    if not isinstance(action_id, str) or ":" not in action_id:
-        return ""
-    parts = action_id.split(":")
-    return "".join(char for char in parts[1].lower() if char.isalnum())
 
 
 def _lead_roster_from_preview_prompt(user_prompt: str) -> tuple[str, ...] | None:
@@ -889,6 +903,8 @@ def _preview_memory_crosscheck_failures(
         != actual_action
     ):
         failures += 1
+    if not preview_response_supports_order(preview, len(prompt_roster or ())):
+        failures += 1
 
     memory_telemetry = memory_decision.get("memory_telemetry")
     if not isinstance(memory_telemetry, Mapping):
@@ -957,6 +973,24 @@ def _prompt_telemetry_audit(
         for identity, row in nondeterministic.items()
         if row.get("decision_type") != "lead"
     }
+    in_turn_decisions = {
+        identity: row
+        for identity, row in identities.items()
+        if row.get("decision_type") != "lead"
+    }
+    expected_fallbacks = sum(
+        decision.get("fallback_used") is True for decision in in_turn_decisions.values()
+    )
+    fallback_counters = tuple(
+        battle.get(field) for field in ("json_parse_failures", "action_fallbacks")
+    )
+    if any(
+        type(value) is not int or value < 0  # noqa: E721 - reject bool explicitly
+        for value in fallback_counters
+    ):
+        failures += 1
+    elif fallback_counters != (expected_fallbacks, expected_fallbacks):
+        failures += 1
     if len(lead_decisions) != int(preview_memory_enabled):
         failures += 1
     battle_tag = battle.get("battle_tag")
@@ -1033,19 +1067,53 @@ def _prompt_telemetry_audit(
         if not isinstance(actual, str) or not actual:
             failures += 1
         proposed = decision.get("proposed_action_id")
-        if proposed:
-            if not decision.get("raw_action") and not decision.get("action_chosen"):
+        raw_action = decision.get("raw_action")
+        source_response = decision.get("action_source_response")
+        parse_mode = decision.get("action_parse_mode")
+        if not isinstance(source_response, str) or not isinstance(parse_mode, str):
+            failures += 1
+            continue
+        durable_responses = {str(row.get("llm_response", "")) for row in joined}
+        if parse_mode in {"json", "prose"}:
+            if not source_response or source_response not in durable_responses:
                 failures += 1
-            target = _action_target(proposed)
-            response_text = "".join(
-                char
-                for row in joined
-                for char in str(row.get("llm_response", "")).lower()
-                if char.isalnum()
+        elif parse_mode or source_response:
+            failures += 1
+
+        if parse_mode == "json":
+            if (
+                not isinstance(proposed, str)
+                or not proposed
+                or decision.get("parse_valid") is not True
+                or json_source_action_id(source_response) != proposed
+                or action_to_id(raw_action) != proposed
+            ):
+                failures += 1
+        elif parse_mode == "prose":
+            snapshot = decision.get("snapshot")
+            available_actions = (
+                snapshot.get("available_actions", ())
+                if isinstance(snapshot, Mapping)
+                else ()
             )
-            if target and target not in response_text:
+            if (
+                proposed is not None
+                or raw_action is not None
+                or decision.get("action_chosen") is not None
+                or decision.get("parse_valid") is not False
+                or decision.get("legal") is not True
+                or decision.get("fallback_used") is not True
+                or decision.get("fallback_reason") != "prose_action_fallback"
+                or actual not in available_actions
+            ):
                 failures += 1
-        elif decision.get("fallback_used") is not True:
+        elif (
+            proposed is not None
+            or raw_action is not None
+            or decision.get("action_chosen") is not None
+            or decision.get("parse_valid") is not False
+            or decision.get("fallback_used") is not True
+        ):
             failures += 1
 
     expected_tool_calls: dict[tuple[str, int, int, str], Mapping[str, Any]] = {}

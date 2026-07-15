@@ -316,6 +316,8 @@ Opponent's Team (species/types only - moves/items unknown):
             "experience_index": job.get("experience_index", 0),
             "memory_mode": job["memory_mode"],
             "memory_layers": job["memory_layers"],
+            "action_source_response": '{"move":"earthquake"}',
+            "action_parse_mode": "json",
         }
     )
     terminal = {
@@ -518,6 +520,97 @@ Opponent's Team (species/types only - moves/items unknown):
     }
 
 
+def _rewrite_normalizer_action_evidence(
+    job, tmp_path, envelope, *, action_id, llm_response
+):
+    decisions_path = tmp_path / "battle" / "memory" / "decisions.jsonl"
+    decision_rows = [
+        json.loads(line) for line in decisions_path.read_text().splitlines()
+    ]
+    decision = next(row for row in decision_rows if row["turn"] == 1)
+    source = make_snapshot(
+        snapshot_id="snap-1",
+        battle_tag="battle-agenticsts-1",
+        turn=1,
+        available_actions=(action_id,),
+        can_tera=action_id.endswith(":tera"),
+        experience_index=job.get("experience_index", 0),
+    )
+    kind, target, *modifiers = action_id.split(":")
+    raw_action = {kind: target}
+    if kind == "move" and "tera" in modifiers:
+        raw_action = {"move": target, "tera": True}
+    elif kind == "move" and "dynamax" in modifiers:
+        raw_action = {"move": target, "dynamax": True}
+    decision.update(
+        {
+            "snapshot": source.to_dict(),
+            "snapshot_id": source.snapshot_id,
+            "snapshot_fingerprint": source.fingerprint(),
+            "legal_action_count": 1,
+            "actual_action_id": action_id,
+            "proposed_action_id": action_id,
+            "parse_valid": True,
+            "legal": True,
+            "raw_action": raw_action,
+            "action_chosen": llm_response,
+            "action_source_response": llm_response,
+            "action_parse_mode": "json",
+        }
+    )
+    decisions_path.write_text(
+        "".join(json.dumps(row) + "\n" for row in decision_rows),
+        encoding="utf-8",
+    )
+    envelope["artifacts"]["decisions_jsonl"] = _descriptor(decisions_path)
+
+    llm_path = tmp_path / "battle" / "langgraph_llm_log.jsonl"
+    llm_rows = [json.loads(line) for line in llm_path.read_text().splitlines()]
+    llm_rows[-1]["llm_response"] = llm_response
+    llm_path.write_text(
+        "".join(json.dumps(row) + "\n" for row in llm_rows),
+        encoding="utf-8",
+    )
+    envelope["artifacts"]["langgraph_llm_log"] = _descriptor(llm_path)
+
+
+def _rewrite_normalizer_prose_action_evidence(tmp_path, envelope, *, llm_response):
+    decisions_path = tmp_path / "battle" / "memory" / "decisions.jsonl"
+    decision_rows = [
+        json.loads(line) for line in decisions_path.read_text().splitlines()
+    ]
+    decision = next(row for row in decision_rows if row["turn"] == 1)
+    decision.update(
+        {
+            "proposed_action_id": None,
+            "parse_valid": False,
+            "legal": True,
+            "fallback_used": True,
+            "fallback_reason": "prose_action_fallback",
+            "raw_action": None,
+            "action_chosen": None,
+            "action_source_response": llm_response,
+            "action_parse_mode": "prose",
+        }
+    )
+    decisions_path.write_text(
+        "".join(json.dumps(row) + "\n" for row in decision_rows),
+        encoding="utf-8",
+    )
+    envelope["artifacts"]["decisions_jsonl"] = _descriptor(decisions_path)
+
+    llm_path = tmp_path / "battle" / "langgraph_llm_log.jsonl"
+    llm_rows = [json.loads(line) for line in llm_path.read_text().splitlines()]
+    llm_rows[-1]["llm_response"] = llm_response
+    llm_path.write_text(
+        "".join(json.dumps(row) + "\n" for row in llm_rows),
+        encoding="utf-8",
+    )
+    envelope["artifacts"]["langgraph_llm_log"] = _descriptor(llm_path)
+    envelope["battle"]["json_parse_failures"] = 1
+    envelope["battle"]["action_fallbacks"] = 1
+
+
 def test_schedule_has_exact_budget_rotations_and_no_eval_writes():
     schedule = _schedule()
     validate_schedule(schedule)
@@ -717,7 +810,172 @@ def test_normalize_runner_result_joins_envelope_and_derives_hard_failures(tmp_pa
     assert failed_prompt_row["prompt_telemetry_failures"] > 0
 
 
-@pytest.mark.parametrize("mutation", ["prompt_hash", "order", "hits"])
+def test_normalizer_accepts_exact_semantic_tera_action_response(tmp_path):
+    schedule = _schedule()
+    job = next(job for job in schedule["jobs"] if job["phase"] == "holdout")
+    envelope = _runner_envelope(job, tmp_path)
+    _rewrite_normalizer_action_evidence(
+        job,
+        tmp_path,
+        envelope,
+        action_id="move:terablast:tera",
+        llm_response='{"terastallize":"terablast"}',
+    )
+
+    row = normalize_runner_result(job, envelope)
+
+    assert row["prompt_telemetry_failures"] == 0
+
+
+def test_normalizer_accepts_exact_prose_action_fallback(tmp_path):
+    schedule = _schedule()
+    job = next(job for job in schedule["jobs"] if job["phase"] == "holdout")
+    envelope = _runner_envelope(job, tmp_path)
+    response = "Recommendation:\nUse earthquake now."
+    _rewrite_normalizer_prose_action_evidence(
+        tmp_path,
+        envelope,
+        llm_response=response,
+    )
+
+    row = normalize_runner_result(job, envelope)
+
+    assert row["prompt_telemetry_failures"] == 0
+
+
+def test_normalizer_requires_exact_prose_source_match(tmp_path):
+    schedule = _schedule()
+    job = next(job for job in schedule["jobs"] if job["phase"] == "holdout")
+    envelope = _runner_envelope(job, tmp_path)
+    response = "Recommendation:\nUse earthquake now."
+    _rewrite_normalizer_prose_action_evidence(
+        tmp_path,
+        envelope,
+        llm_response=response,
+    )
+    decisions_path = tmp_path / "battle" / "memory" / "decisions.jsonl"
+    decisions = [json.loads(line) for line in decisions_path.read_text().splitlines()]
+    next(row for row in decisions if row["turn"] == 1)["action_source_response"] += " "
+    decisions_path.write_text(
+        "".join(json.dumps(row) + "\n" for row in decisions),
+        encoding="utf-8",
+    )
+    envelope["artifacts"]["decisions_jsonl"] = _descriptor(decisions_path)
+
+    row = normalize_runner_result(job, envelope)
+
+    assert row["prompt_telemetry_failures"] > 0
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    (
+        ("raw_action", {"move": "earthquake"}),
+        ("action_chosen", '{"move":"earthquake"}'),
+    ),
+)
+def test_normalizer_rejects_prose_fallback_with_proposal(tmp_path, field, value):
+    schedule = _schedule()
+    job = next(job for job in schedule["jobs"] if job["phase"] == "holdout")
+    envelope = _runner_envelope(job, tmp_path)
+    _rewrite_normalizer_prose_action_evidence(
+        tmp_path,
+        envelope,
+        llm_response="Recommendation:\nUse earthquake now.",
+    )
+    decisions_path = tmp_path / "battle" / "memory" / "decisions.jsonl"
+    decisions = [json.loads(line) for line in decisions_path.read_text().splitlines()]
+    next(row for row in decisions if row["turn"] == 1)[field] = value
+    decisions_path.write_text(
+        "".join(json.dumps(row) + "\n" for row in decisions),
+        encoding="utf-8",
+    )
+    envelope["artifacts"]["decisions_jsonl"] = _descriptor(decisions_path)
+
+    with pytest.raises(EvolutionAnalysisError, match="prose fallback fields"):
+        normalize_runner_result(job, envelope)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    (
+        ("json_parse_failures", 1),
+        ("action_fallbacks", 1),
+        ("json_parse_failures", -1),
+        ("action_fallbacks", None),
+    ),
+)
+def test_normalizer_audits_battle_fallback_counter_mismatch(tmp_path, field, value):
+    schedule = _schedule()
+    job = next(job for job in schedule["jobs"] if job["phase"] == "holdout")
+    envelope = _runner_envelope(job, tmp_path)
+    if value is None:
+        envelope["battle"].pop(field)
+    else:
+        envelope["battle"][field] = value
+
+    row = normalize_runner_result(job, envelope)
+
+    assert row["prompt_telemetry_failures"] > 0
+
+
+@pytest.mark.parametrize(
+    "mutation", ("raw_action_mismatch", "missing_proposed", "source_mismatch")
+)
+def test_normalizer_closes_raw_action_provenance_chain(tmp_path, mutation):
+    schedule = _schedule()
+    job = next(job for job in schedule["jobs"] if job["phase"] == "holdout")
+    envelope = _runner_envelope(job, tmp_path)
+    decisions_path = tmp_path / "battle" / "memory" / "decisions.jsonl"
+    decisions = [json.loads(line) for line in decisions_path.read_text().splitlines()]
+    decision = next(row for row in decisions if row["turn"] == 1)
+    if mutation == "raw_action_mismatch":
+        decision["raw_action"] = {"move": "protect"}
+    elif mutation == "missing_proposed":
+        decision.pop("proposed_action_id")
+    else:
+        decision["action_source_response"] += " "
+    decisions_path.write_text(
+        "".join(json.dumps(row) + "\n" for row in decisions),
+        encoding="utf-8",
+    )
+    envelope["artifacts"]["decisions_jsonl"] = _descriptor(decisions_path)
+
+    if mutation == "missing_proposed":
+        with pytest.raises(EvolutionAnalysisError, match="parse validity"):
+            normalize_runner_result(job, envelope)
+        return
+    row = normalize_runner_result(job, envelope)
+
+    assert row["prompt_telemetry_failures"] > 0
+
+
+@pytest.mark.parametrize(
+    "llm_response",
+    (
+        '{"move":"terablast"}',
+        '{"dynamax":"terablast"}',
+        '{"terastallize":"protect"}',
+    ),
+)
+def test_normalizer_rejects_tera_modifier_conflict_or_absence(tmp_path, llm_response):
+    schedule = _schedule()
+    job = next(job for job in schedule["jobs"] if job["phase"] == "holdout")
+    envelope = _runner_envelope(job, tmp_path)
+    _rewrite_normalizer_action_evidence(
+        job,
+        tmp_path,
+        envelope,
+        action_id="move:terablast:tera",
+        llm_response=llm_response,
+    )
+
+    row = normalize_runner_result(job, envelope)
+
+    assert row["prompt_telemetry_failures"] > 0
+
+
+@pytest.mark.parametrize("mutation", ["prompt_hash", "order", "derived_critic", "hits"])
 def test_normalize_runner_result_crosschecks_preview_memory_decision(
     tmp_path, mutation
 ):
@@ -731,6 +989,12 @@ def test_normalize_runner_result_crosschecks_preview_memory_decision(
     elif mutation == "order":
         preview["order"] = "213456"
         preview["response"] = '{"team_order":"213456"}'
+    elif mutation == "derived_critic":
+        preview["critic"] = {
+            "applied": True,
+            "revised_order": "123456",
+            "critic_response": '{"revised_order":"123456"}',
+        }
     else:
         preview["memory_decision"]["memory_telemetry"]["l5_skill_count"] = 1
     preview_path.write_text(json.dumps(preview) + "\n", encoding="utf-8")

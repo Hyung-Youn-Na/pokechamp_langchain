@@ -1251,6 +1251,8 @@ class DecisionTelemetry:
     fallback_reason: str = ""
     prompt_hash: str = ""
     raw_action: Optional[str] = None
+    action_source_response: str = ""
+    action_parse_mode: str = ""
     experience_index: int = 0
     memory_mode: str = "read_only"
     memory_layers: str = "both"
@@ -1294,6 +1296,8 @@ class DecisionTelemetry:
             fallback_reason=str(d.get("fallback_reason", "")),
             prompt_hash=str(d.get("prompt_hash", "")),
             raw_action=d.get("raw_action"),
+            action_source_response=str(d.get("action_source_response", "")),
+            action_parse_mode=str(d.get("action_parse_mode", "")),
             experience_index=int(d.get("experience_index", 0)),
             memory_mode=str(d.get("memory_mode", "read_only")),
             memory_layers=str(d.get("memory_layers", "both")),

@@ -1592,6 +1592,9 @@ class LangChainPlayer(LLMPlayer):
             action_legal: bool,
             fallback_used: bool,
             fallback_reason: str = "",
+            parse_valid: Optional[bool] = None,
+            action_source_response: str = "",
+            action_parse_mode: str = "",
         ) -> None:
             """Persist the executed action after legality/fallback resolution."""
 
@@ -1617,6 +1620,9 @@ class LangChainPlayer(LLMPlayer):
                     fallback_reason=fallback_reason,
                     prompt_hash=prompt_hash,
                     raw_action=raw_action,
+                    parse_valid=parse_valid,
+                    action_source_response=action_source_response,
+                    action_parse_mode=action_parse_mode,
                 )
                 if recorded is False:
                     self.memory_telemetry_errors += 1
@@ -1704,17 +1710,43 @@ class LangChainPlayer(LLMPlayer):
 
         # Parse result
         action = result.get("chosen_action")
+        action_source_response = result.get("action_source_response")
+        action_parse_mode = result.get("action_parse_mode")
+        source_is_valid = isinstance(action_source_response, str) and bool(
+            action_source_response
+        )
+        mode_is_valid = action_parse_mode in {"json", "prose"}
         if action is not None:
             order = action_to_battle_order(action, battle)
-            if order is not None and self._order_is_available_in_snapshot(
-                order, snapshot
+            if (
+                order is not None
+                and self._order_is_available_in_snapshot(order, snapshot)
+                and source_is_valid
+                and mode_is_valid
             ):
-                _record_memory_decision(
-                    order,
-                    action,
-                    action_legal=True,
-                    fallback_used=False,
-                )
+                if action_parse_mode == "json":
+                    _record_memory_decision(
+                        order,
+                        action,
+                        action_legal=True,
+                        fallback_used=False,
+                        parse_valid=True,
+                        action_source_response=action_source_response,
+                        action_parse_mode=action_parse_mode,
+                    )
+                else:
+                    self.json_parse_failures += 1
+                    self.action_fallbacks += 1
+                    _record_memory_decision(
+                        order,
+                        None,
+                        action_legal=True,
+                        fallback_used=True,
+                        fallback_reason="prose_action_fallback",
+                        parse_valid=False,
+                        action_source_response=action_source_response,
+                        action_parse_mode=action_parse_mode,
+                    )
                 # Log the reasoning
                 reasoning = result.get("reasoning", "")
                 if reasoning:
@@ -1726,11 +1758,22 @@ class LangChainPlayer(LLMPlayer):
         self.action_fallbacks += 1
         print("LangGraph agent returned no valid action. Using max damage.")
         fallback_order = self.choose_max_damage_move(battle)
+        json_provenance_valid = (
+            action_parse_mode == "json"
+            and isinstance(action_source_response, str)
+            and bool(action_source_response)
+            and action is not None
+        )
         _record_memory_decision(
             fallback_order,
-            action,
+            action if json_provenance_valid else None,
             action_legal=False,
             fallback_used=True,
             fallback_reason="invalid_or_missing_action",
+            parse_valid=json_provenance_valid,
+            action_source_response=(
+                action_source_response if json_provenance_valid else ""
+            ),
+            action_parse_mode="json" if json_provenance_valid else "",
         )
         return fallback_order

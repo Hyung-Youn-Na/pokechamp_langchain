@@ -16,7 +16,12 @@ from ..evaluation import (
     REGISTERED_LLM_ENDPOINT_MODE,
     REGISTERED_LLM_PROVIDER_MODEL,
 )
-from ..keys import normalize_species
+from ..keys import (
+    action_to_id,
+    json_source_action_id,
+    normalize_species,
+    preview_response_supports_order,
+)
 from .artifacts import fsync_directory, read_json
 from .models import Assignment, BattleArtifact, RunnerPaths
 from .snapshots import SnapshotRepository
@@ -318,6 +323,8 @@ class SubprocessBattleRunner:
             return False
         if row.get("legal_action_count") != 1 or row.get("legal") is not True:
             return False
+        if row.get("parse_valid") is not True or row.get("fallback_used") is not False:
+            return False
         actual = row.get("actual_action_id")
         if (
             not isinstance(actual, str)
@@ -335,16 +342,6 @@ class SubprocessBattleRunner:
             )
         ).hexdigest()
         return prompt_hash == expected
-
-    @staticmethod
-    def _action_target(action_id: Any) -> str:
-        if not isinstance(action_id, str) or ":" not in action_id:
-            return ""
-        return "".join(
-            character
-            for character in action_id.split(":", 1)[1].lower()
-            if character.isalnum()
-        )
 
     @staticmethod
     def _lead_roster_from_preview_prompt(user_prompt: str) -> tuple[str, ...] | None:
@@ -460,6 +457,8 @@ class SubprocessBattleRunner:
             != actual_action
         ):
             raise RunnerContractError("preview final order cross-check failed")
+        if not preview_response_supports_order(preview, len(prompt_roster)):
+            raise RunnerContractError("preview lead action is absent from LLM response")
         memory_telemetry = memory_decision.get("memory_telemetry")
         if not isinstance(memory_telemetry, Mapping):
             raise RunnerContractError("preview memory context is missing")
@@ -533,6 +532,25 @@ class SubprocessBattleRunner:
             for identity, row in nondeterministic.items()
             if row.get("decision_type") != "lead"
         }
+        in_turn_decisions = {
+            identity: row
+            for identity, row in decisions.items()
+            if row.get("decision_type") != "lead"
+        }
+        expected_fallbacks = sum(
+            decision.get("fallback_used") is True
+            for decision in in_turn_decisions.values()
+        )
+        fallback_counters = tuple(
+            cls._exact_int(battle.get(field), f"battle {field}")
+            for field in ("json_parse_failures", "action_fallbacks")
+        )
+        if any(value < 0 for value in fallback_counters):
+            raise RunnerContractError("battle fallback counters cannot be negative")
+        if fallback_counters != (expected_fallbacks, expected_fallbacks):
+            raise RunnerContractError(
+                "battle fallback counters differ from decision telemetry"
+            )
         preview_memory_enabled = config.get("preview_memory_enabled") is True
         if len(lead_decisions) != int(preview_memory_enabled):
             raise RunnerContractError(
@@ -621,15 +639,63 @@ class SubprocessBattleRunner:
             ):
                 raise RunnerContractError("decision raw action telemetry is missing")
             proposed = decision.get("proposed_action_id")
-            target = cls._action_target(proposed)
-            response_text = "".join(
-                character
-                for row in joined
-                for character in str(row.get("llm_response", "")).lower()
-                if character.isalnum()
-            )
-            if target and target not in response_text:
-                raise RunnerContractError("proposed action is absent from LLM response")
+            raw_action = decision.get("raw_action")
+            source_response = decision.get("action_source_response")
+            parse_mode = decision.get("action_parse_mode")
+            if not isinstance(source_response, str) or not isinstance(parse_mode, str):
+                raise RunnerContractError(
+                    "decision action source telemetry is malformed"
+                )
+            durable_responses = {str(row.get("llm_response", "")) for row in joined}
+            if parse_mode in {"json", "prose"}:
+                if not source_response or source_response not in durable_responses:
+                    raise RunnerContractError(
+                        "selected action source is absent from LLM telemetry"
+                    )
+            elif parse_mode or source_response:
+                raise RunnerContractError("decision action source mode is invalid")
+
+            if parse_mode == "json":
+                raw_action_id = action_to_id(raw_action)
+                if (
+                    not isinstance(proposed, str)
+                    or not proposed
+                    or decision.get("parse_valid") is not True
+                    or json_source_action_id(source_response) != proposed
+                    or raw_action_id != proposed
+                ):
+                    raise RunnerContractError(
+                        "JSON action source differs from proposed/raw action"
+                    )
+            elif parse_mode == "prose":
+                snapshot = decision.get("snapshot")
+                available_actions = (
+                    snapshot.get("available_actions", ())
+                    if isinstance(snapshot, Mapping)
+                    else ()
+                )
+                actual_action = decision.get("actual_action_id")
+                if (
+                    proposed is not None
+                    or raw_action is not None
+                    or decision.get("action_chosen") is not None
+                    or decision.get("parse_valid") is not False
+                    or decision.get("legal") is not True
+                    or decision.get("fallback_used") is not True
+                    or decision.get("fallback_reason") != "prose_action_fallback"
+                    or actual_action not in available_actions
+                ):
+                    raise RunnerContractError(
+                        "prose action fallback telemetry mismatch"
+                    )
+            elif (
+                proposed is not None
+                or raw_action is not None
+                or decision.get("action_chosen") is not None
+                or decision.get("parse_valid") is not False
+                or decision.get("fallback_used") is not True
+            ):
+                raise RunnerContractError("source-free fallback telemetry mismatch")
 
         tool_path = cls._optional_artifact_path(
             artifacts.get("langgraph_tool_log"),

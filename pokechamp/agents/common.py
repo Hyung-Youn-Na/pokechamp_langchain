@@ -139,6 +139,8 @@ def build_battle_state(
         chosen_action=None,
         chosen_dynamax=False,
         chosen_tera=False,
+        action_source_response="",
+        action_parse_mode="",
         memory_context="",
         memory_telemetry={},
         decision_index=0,

@@ -593,6 +593,8 @@ class BattleMemoryService:
         prompt_hash: str = "",
         raw_action: Any = None,
         parse_valid: Optional[bool] = None,
+        action_source_response: str = "",
+        action_parse_mode: str = "",
         next_snapshot_fingerprint: str = "",
         next_public_snapshot: Optional[Dict[str, Any]] = None,
     ) -> bool:
@@ -629,6 +631,8 @@ class BattleMemoryService:
                 fallback_reason=str(fallback_reason),
                 prompt_hash=str(prompt_hash),
                 raw_action=(str(raw_action) if raw_action is not None else None),
+                action_source_response=str(action_source_response),
+                action_parse_mode=str(action_parse_mode),
                 experience_index=effective.experience_index,
                 memory_mode=self._mode.value,
                 memory_layers=self._layers.value,

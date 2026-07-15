@@ -608,6 +608,7 @@ detail을 다음 author attempt에 전달해 동일 오류를 반복하지 않�
 ```bash
 FROZEN=.temp/experiments/agenticsts-evolution/frozen
 P0=2bd8d13dab76f45cf3492338fef2d2dabbe41ae3054a54a4ae0b9a42fff49f5a
+ROOT=.temp/experiments/agenticsts-forced-diagnostic/s10-seed42-$(git rev-parse --short=7 HEAD)
 
 env -u OLLAMA_API_KEY -u PYTHONPATH \
   PYTHONHASHSEED=0 PYTHONNOUSERSITE=1 SHOWDOWN_PORT=8000 \
@@ -617,7 +618,7 @@ env -u OLLAMA_API_KEY -u PYTHONPATH \
   POKECHAMP_OLLAMA_CLOUD_REQUEST_TIMEOUT_SECONDS=600 \
   POKECHAMP_OLLAMA_CLOUD_MAX_EMPTY_RETRIES=3 \
   uv run python scripts/exp/run_forced_evolution_diagnostic.py \
-  --root .temp/experiments/agenticsts-forced-diagnostic/s10-seed42 \
+  --root "$ROOT" \
   --source-snapshot-root .temp/experiments/agenticsts-evolution/snapshots \
   --p0-hash "$P0" \
   --train-manifest "$FROZEN/train.manifest.json" \
@@ -631,3 +632,14 @@ lock, empty-response 재시도, pre-action-only process 재시도, durable postr
 그대로 사용한다. 결과의 `analysis.json`은 paired win delta와 survivor/turn/token/call/time
 차이, L4/L5 hit rate, 실제 forced skill retrieval coverage를 함께 기록하며
 `promotion_eligible=false`를 고정한다.
+
+Action provenance 검증은 move 이름의 문자열 포함 여부를 사용하지 않는다. Gameplay
+parser가 실제 선택한 LLM 응답과 `json|prose` mode를 decision telemetry에 보존한다. JSON
+경로는 그 원문을 `parse_action_json`으로 다시 파싱한 typed action ID, durable
+`raw_action`, `proposed_action_id`가 모두 정확히 같아야 한다. 따라서
+`move:terablast:tera`는 `{"terastallize":"terablast"}`와 일치하지만 plain Tera Blast나
+Dynamax Tera Blast와는 일치하지 않는다. Prose로 선택한 legal action은 결과에는 남기되
+`parse_valid=false`, `fallback_used=true`로 계수하고 proposed action 증거로 사용하지
+않는다. Preview도 파생 order가 아니라 원본 `team_order`를 검증하며, critic revision이
+적용된 경우에는 원본 `critic_response.revised_team_order`, 파생 `revised_order`, 최종
+lead order가 모두 일치해야 한다.

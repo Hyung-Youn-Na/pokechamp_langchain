@@ -114,9 +114,14 @@ def test_decision_telemetry_roundtrip():
         failopen=False,
         action_chosen="earthquake",
         legal_action_count=3,
+        action_source_response='  {"move":"earthquake"}\n',
+        action_parse_mode="json",
     )
-    assert DecisionTelemetry.from_dict(dt.to_dict()) == dt
-    assert DecisionTelemetry.from_dict(dt.to_dict()).guide_id == "g1"
+    roundtrip = DecisionTelemetry.from_dict(dt.to_dict())
+    assert roundtrip == dt
+    assert roundtrip.guide_id == "g1"
+    assert roundtrip.action_source_response == '  {"move":"earthquake"}\n'
+    assert roundtrip.action_parse_mode == "json"
     # snapshot defaults to None (a pre-Phase-B / stale row).
     assert DecisionTelemetry.from_dict(dt.to_dict()).snapshot is None
 

@@ -273,6 +273,79 @@ def test_parse_action_json_strategy_keys_need_action():
     assert out is None
 
 
+def _run_agent_action_parser(parser_name, state):
+    if parser_name == "react":
+        from pokechamp.agents.react_agent import parse_action
+
+        return parse_action(state)
+    if parser_name == "io":
+        from pokechamp.agents.io_agent import parse_action
+
+        return parse_action(state)
+    from pokechamp.agents.cot_agent import decide
+
+    return decide(state)
+
+
+@pytest.mark.parametrize("parser_name", ("react", "io", "cot"))
+@pytest.mark.parametrize(
+    ("response", "expected_action", "expected_mode", "expected_source"),
+    (
+        (
+            '  {"move":"earthquake"}\n',
+            {"move": "earthquake"},
+            "json",
+            '  {"move":"earthquake"}\n',
+        ),
+        (
+            "Recommendation:\nUse earthquake now.",
+            {"move": "earthquake"},
+            "prose",
+            "Recommendation:\nUse earthquake now.",
+        ),
+        ("No usable action is named.", None, "", ""),
+    ),
+)
+def test_agent_action_parsers_preserve_selected_response_provenance(
+    parser_name, response, expected_action, expected_mode, expected_source
+):
+    from langchain_core.messages import AIMessage
+
+    state = {
+        "messages": [AIMessage(content=response)],
+        "available_moves": [{"id": "earthquake"}],
+        "available_switches": [{"species": "Rotom-Wash"}],
+    }
+
+    result = _run_agent_action_parser(parser_name, state)
+
+    assert result["chosen_action"] == expected_action
+    assert result["action_parse_mode"] == expected_mode
+    assert result["action_source_response"] == expected_source
+
+
+def test_react_action_parser_preserves_strategy_keys_with_exact_source():
+    from langchain_core.messages import AIMessage
+    from pokechamp.agents.react_agent import parse_action
+
+    response = (
+        '{"move":"earthquake","win_condition_opponent":"Kingambit endgame",'
+        '"my_plan":"preserve Great Tusk"}'
+    )
+    result = parse_action(
+        {
+            "messages": [AIMessage(content=response)],
+            "available_moves": [{"id": "earthquake"}],
+            "available_switches": [],
+        }
+    )
+
+    assert result["opp_win_condition"] == "Kingambit endgame"
+    assert result["my_plan"] == "preserve Great Tusk"
+    assert result["action_source_response"] == response
+    assert result["action_parse_mode"] == "json"
+
+
 def test_parse_action_json_strips_copied_move_choice_annotation():
     out = parse_action_json(
         '{"move":"calmmind [SETUP — +1 SpA/+1 SpD ' '(special sweep/tank setup)]"}',
@@ -483,3 +556,5 @@ def test_build_battle_state_resets_invalidated_flag():
     assert "gholdengo was removed" in state["replan_reason"]
     assert mem.plan_invalidated is False  # consumed — reset
     assert mem.replan_reason == ""
+    assert state["action_source_response"] == ""
+    assert state["action_parse_mode"] == ""

@@ -69,21 +69,35 @@ def parse_action(state: BattleAgentState) -> dict:
     # Get last AI message
     last_msg = state["messages"][-1] if state["messages"] else None
     if not isinstance(last_msg, AIMessage):
-        return {"chosen_action": None}
+        return {
+            "chosen_action": None,
+            "action_source_response": "",
+            "action_parse_mode": "",
+        }
 
     content = last_msg.content
     action = parse_action_json(content, None)  # battle not needed here
+    parse_mode = "json"
 
     # Prose fallback: search for move/switch names in the text
     if action is None:
         move_ids = [m["id"] for m in state.get("available_moves", [])]
         switch_species = [s["species"] for s in state.get("available_switches", [])]
         action = extract_action_from_prose(content, move_ids, switch_species)
+        parse_mode = "prose"
 
     if action is None:
-        return {"chosen_action": None}
+        return {
+            "chosen_action": None,
+            "action_source_response": "",
+            "action_parse_mode": "",
+        }
 
-    result: Dict[str, Any] = {"chosen_action": action}
+    result: Dict[str, Any] = {
+        "chosen_action": action,
+        "action_source_response": content,
+        "action_parse_mode": parse_mode,
+    }
     if action.get("dynamax"):
         result["chosen_dynamax"] = True
     if action.get("tera"):

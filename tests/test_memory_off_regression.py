@@ -16,7 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from .memory_helpers import make_snapshot
+from .memory_helpers import make_snapshot, write_store
 
 from pokechamp.memory import NullBattleMemoryService
 
@@ -182,8 +182,10 @@ class _FakeLocalSim:
 
 
 class _DeterministicGraph:
-    def __init__(self, chosen_action):
+    def __init__(self, chosen_action, *, parse_mode="json", response_text=None):
         self.chosen_action = dict(chosen_action)
+        self.parse_mode = parse_mode
+        self.response_text = response_text
         self.trace = []
         self.states = []
         self.messages = []
@@ -200,7 +202,9 @@ class _DeterministicGraph:
             {"role": message.type, "content": message.content} for message in messages
         ]
         self.messages.append(semantic_messages)
-        response_text = json.dumps(self.chosen_action, sort_keys=True)
+        response_text = self.response_text
+        if response_text is None:
+            response_text = json.dumps(self.chosen_action, sort_keys=True)
         callbacks = list((config or {}).get("callbacks", ()))
         for callback in callbacks:
             self.trace.append("llm.start")
@@ -229,6 +233,8 @@ class _DeterministicGraph:
         return {
             **state,
             "chosen_action": dict(self.chosen_action),
+            "action_source_response": response_text,
+            "action_parse_mode": self.parse_mode,
             "reasoning": "",
             "total_prompt_tokens": 17,
             "total_completion_tokens": 4,
@@ -269,20 +275,8 @@ def _execution_summary(player, graph, order, log_dir):
     }
 
 
-@pytest.mark.parametrize(
-    ("chosen_action", "expected_action", "expected_failures"),
-    [
-        ({"move": "earthquake"}, "earthquake", 0),
-        ({"move": "not-a-legal-move"}, "closecombat", 1),
-    ],
-)
-def test_explicit_off_matches_default_full_react_execution(
-    tmp_path, monkeypatch, chosen_action, expected_action, expected_failures
-):
-    """Default omission and explicit off traverse the exact same action path."""
+def _patch_langchain_runtime(monkeypatch):
     import pokechamp.langchain_player as player_module
-    from poke_env.player.battle_order import BattleOrder
-    from pokechamp.langchain_player import LangChainPlayer
 
     def fake_base_init(self, *args, **kwargs):
         self.llm = kwargs["llm_backend"]
@@ -317,6 +311,23 @@ def test_explicit_off_matches_default_full_react_execution(
         player_module, "detect_plan_disruption", lambda *args: (False, "")
     )
     monkeypatch.setattr(player_module, "set_battle_context", lambda *args: None)
+
+
+@pytest.mark.parametrize(
+    ("chosen_action", "expected_action", "expected_failures"),
+    [
+        ({"move": "earthquake"}, "earthquake", 0),
+        ({"move": "not-a-legal-move"}, "closecombat", 1),
+    ],
+)
+def test_explicit_off_matches_default_full_react_execution(
+    tmp_path, monkeypatch, chosen_action, expected_action, expected_failures
+):
+    """Default omission and explicit off traverse the exact same action path."""
+    from poke_env.player.battle_order import BattleOrder
+    from pokechamp.langchain_player import LangChainPlayer
+
+    _patch_langchain_runtime(monkeypatch)
 
     def run(label, *, explicit_off):
         log_dir = tmp_path / label
@@ -360,3 +371,57 @@ def test_explicit_off_matches_default_full_react_execution(
     assert baseline["selected_action"]["id"] == expected_action
     assert baseline["counters"]["json_parse_failures"] == expected_failures
     assert baseline["counters"]["action_fallbacks"] == expected_failures
+
+
+def test_prose_action_executes_and_records_one_explicit_fallback(tmp_path, monkeypatch):
+    from poke_env.player.battle_order import BattleOrder
+    from pokechamp.langchain_player import LangChainPlayer
+    from pokechamp.memory import TelemetryStore, open_read_only_memory_service
+
+    _patch_langchain_runtime(monkeypatch)
+    store = tmp_path / "store"
+    telemetry = tmp_path / "telemetry"
+    log_dir = tmp_path / "logs"
+    write_store(str(store))
+    service, _ = open_read_only_memory_service(
+        str(store),
+        telemetry_dir=str(telemetry),
+        model="test",
+        prompt_algo="react",
+    )
+    player = LangChainPlayer(
+        llm_backend=_FakeBackend(),
+        prompt_algo="react",
+        battle_format="gen9ou",
+        log_dir=str(log_dir),
+        memory_service=service,
+    )
+    response = "Recommendation:\nUse earthquake now."
+    graph = _DeterministicGraph(
+        {"move": "earthquake"},
+        parse_mode="prose",
+        response_text=response,
+    )
+    player._get_graph = lambda algorithm: graph
+    player.choose_max_damage_move = lambda battle: BattleOrder(
+        battle.available_moves[1]
+    )
+
+    order = player._run_langgraph_agent(_FakeBattle(), "react")
+
+    assert order.order.id == "earthquake"
+    assert player.json_parse_failures == 1
+    assert player.action_fallbacks == 1
+    rows = TelemetryStore(str(telemetry / "decisions.jsonl")).read_all()
+    assert len(rows) == 1
+    row = rows[0]
+    assert row.proposed_action_id is None
+    assert row.raw_action is None
+    assert row.action_chosen is None
+    assert row.actual_action_id == "move:earthquake"
+    assert row.parse_valid is False
+    assert row.legal is True
+    assert row.fallback_used is True
+    assert row.fallback_reason == "prose_action_fallback"
+    assert row.action_source_response == response
+    assert row.action_parse_mode == "prose"

@@ -94,6 +94,8 @@ class BattleAgentState(TypedDict):
     chosen_action: Optional[Dict[str, Any]]
     chosen_dynamax: bool
     chosen_tera: bool
+    action_source_response: str
+    action_parse_mode: str
 
     # -- Memory context (set once per decision, before invoke) --
     # Plain (no reducer): written once by the player, last-write-wins.

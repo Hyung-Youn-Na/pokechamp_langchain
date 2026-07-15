@@ -41,12 +41,14 @@ from .keys import (
     classify_decision_type,
     field_state_key,
     hp_bucket,
+    json_source_action_id,
     matchup_key,
     multi_species_key,
     normalize_action_target,
     normalize_species,
     opponent_team_key,
     preview_matchup_key,
+    preview_response_supports_order,
     turn_bucket,
 )
 from .models import (
@@ -179,6 +181,8 @@ __all__ = [
     "matchup_key",
     "preview_matchup_key",
     "action_to_id",
+    "json_source_action_id",
+    "preview_response_supports_order",
     "normalize_action_target",
     "opponent_team_key",
     "multi_species_key",

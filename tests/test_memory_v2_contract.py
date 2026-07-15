@@ -25,8 +25,10 @@ from pokechamp.memory import (
     build_memory_snapshot,
     build_provenance,
     compute_store_hash,
+    json_source_action_id,
     matchup_key,
     open_read_only_memory_service,
+    preview_response_supports_order,
     trim_working_context,
     WorkingContext,
 )
@@ -146,6 +148,138 @@ def test_action_to_id_duck_types_battle_order():
     )
     assert action_to_id(move_order) == "move:terablast:tera"
     assert action_to_id(switch_order) == "switch:ogerponwellspring"
+
+
+@pytest.mark.parametrize(
+    ("action_id", "response"),
+    (
+        ("move:earthquake", '{"move":"Earthquake"}'),
+        ("move:earthquake", '{"move_name":"Earthquake"}'),
+        ("switch:slowkinggalar", '{"switch":"Slowking-Galar"}'),
+        ("switch:slowkinggalar", '{"switch_target":"Slowking-Galar"}'),
+        ("move:terablast:tera", '{"terastallize":"terablast"}'),
+        ("move:earthquake:dynamax", '{"dynamax":"earthquake"}'),
+    ),
+)
+def test_response_supports_runtime_action_semantics(action_id, response):
+    assert json_source_action_id(response) == action_id
+
+
+@pytest.mark.parametrize(
+    ("action_id", "response"),
+    (
+        # The same base move without the required modifier is a conflict.
+        ("move:terablast:tera", '{"move":"terablast"}'),
+        ("move:terablast:tera", '{"dynamax":"terablast"}'),
+        ("move:terablast", '{"terastallize":"terablast"}'),
+        ("switch:dragonite", '{"move":"dragonite"}'),
+        ("move:terablast:tera", "Use Tera Blast and Terastallize now."),
+        ("move:terablast:tera", '{"terastallize":"protect"}'),
+        (
+            "move:terablast:tera",
+            '{"move":"protect","hypothetical":{"terastallize":"terablast"}}',
+        ),
+        ("move:terablast:tera", '{"move":"terablast","tera":"false"}'),
+        ("move:terablast:tera", '{"move":"terablast","tera":true}'),
+        ("move:terablast:dynamax", '{"move":"terablast","dynamax":true}'),
+    ),
+)
+def test_response_rejects_modifier_conflicts_and_absence(action_id, response):
+    assert json_source_action_id(response) != action_id
+
+
+def test_preview_response_uses_authoritative_raw_primary_or_critic_order():
+    primary = {
+        "order": "213456",
+        "response": '{"team_order":"213456"}',
+        "critic": None,
+    }
+    assert preview_response_supports_order(primary, 6)
+
+    revised = {
+        "order": "213456",
+        "response": '{"team_order":"123456"}',
+        "critic": {
+            "applied": True,
+            "revised_order": "213456",
+            "critic_response": '{"revised_team_order":"213456"}',
+        },
+    }
+    assert preview_response_supports_order(revised, 6)
+
+    unchanged = {
+        "order": "123456",
+        "response": '{"team_order":"123456"}',
+        "critic": {
+            "applied": False,
+            "revised_order": None,
+            "critic_response": '{"consistent":true,"revised_team_order":null}',
+        },
+    }
+    assert preview_response_supports_order(unchanged, 6)
+
+    derived_only = {
+        **revised,
+        "critic": {
+            "applied": True,
+            "revised_order": "213456",
+            "critic_response": '{"revised_order":"213456"}',
+        },
+    }
+    assert not preview_response_supports_order(derived_only, 6)
+
+
+@pytest.mark.parametrize(
+    "preview",
+    (
+        {
+            "order": "213456",
+            "response": '{"team_order":"123456"}',
+            "critic": {
+                "applied": True,
+                "revised_order": "312456",
+                "critic_response": '{"revised_team_order":"213456"}',
+            },
+        },
+        {
+            "order": "123456",
+            "response": '{"team_order":"123456"}',
+            "critic": {
+                "applied": False,
+                "revised_order": "213456",
+                "critic_response": '{"revised_team_order":"213456"}',
+            },
+        },
+        {
+            "order": "213456",
+            "response": '{"team_order":"123456"}',
+            "critic": {
+                "applied": False,
+                "revised_order": None,
+                "critic_response": '{"consistent":true}',
+            },
+        },
+        {
+            "order": "123456",
+            "response": '{"team_order":"123456"}',
+            "critic": {
+                "revised_order": None,
+                "critic_response": '{"consistent":true}',
+            },
+        },
+        {
+            "order": "213456",
+            "response": "not a team order",
+            "critic": {
+                "applied": True,
+                "revised_order": "213456",
+                "critic_response": '{"revised_team_order":"213456"}',
+            },
+        },
+    ),
+)
+def test_preview_response_rejects_inconsistent_critic_fields(preview):
+    assert not preview_response_supports_order(preview, 6)
 
 
 def test_extended_trigger_requires_action_hazard_tera_and_plan():

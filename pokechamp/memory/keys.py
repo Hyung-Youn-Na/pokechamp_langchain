@@ -9,6 +9,9 @@ matchup with different revealed moves or hazards cannot be mis-remembered.
 from __future__ import annotations
 
 import ast
+import json
+import re
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, List, Optional, Sequence
 
 if TYPE_CHECKING:  # duck-typed at runtime
@@ -86,6 +89,106 @@ def action_to_id(action: Any) -> Optional[str]:
     elif obj.get("dynamax"):
         suffix = ":dynamax"
     return f"move:{target}{suffix}"
+
+
+def json_source_action_id(response: Any) -> Optional[str]:
+    """Parse the explicitly selected JSON response into its typed action ID."""
+
+    if not isinstance(response, str) or not response:
+        return None
+    # Lazy import avoids imposing the battle-agent module graph on memory-store
+    # readers that never audit gameplay telemetry.
+    from pokechamp.agents.common import parse_action_json
+
+    parsed = parse_action_json(response, None)  # type: ignore[arg-type]
+    return action_to_id(parsed)
+
+
+def _valid_team_order(order: str, team_size: int) -> bool:
+    return len(order) == team_size and set(order) == {
+        str(index) for index in range(1, team_size + 1)
+    }
+
+
+def _parse_preview_order_response(
+    response: Any,
+    team_size: int,
+    *,
+    critic: bool,
+) -> Optional[str]:
+    """Mirror the runtime primary/critic preview order parsers."""
+
+    if not isinstance(response, str) or not response:
+        return None
+    raw = response.strip()
+    if raw.startswith("```"):
+        raw = raw.strip("`")
+        if raw[:4].lower() == "json":
+            raw = raw[4:]
+    try:
+        value = json.loads(raw)
+        parsed_json = True
+    except (json.JSONDecodeError, ValueError):
+        value = None
+        parsed_json = False
+
+    if isinstance(value, Mapping):
+        if critic:
+            order_value = value.get("revised_team_order")
+        else:
+            order_value = value.get("team_order") or value.get("order")
+        if isinstance(order_value, str):
+            digits = "".join(
+                character for character in order_value if character.isdigit()
+            )
+            if _valid_team_order(digits, team_size):
+                return digits
+    if critic and parsed_json:
+        return None
+
+    match = re.search(r"\b(\d{%d})\b" % team_size, raw)
+    if match and _valid_team_order(match.group(1), team_size):
+        return match.group(1)
+    return None
+
+
+def preview_response_supports_order(preview: Mapping[str, Any], team_size: int) -> bool:
+    """Cross-check primary/critic raw output, derived fields, and final order."""
+
+    order = preview.get("order")
+    if not isinstance(order, str) or not _valid_team_order(order, team_size):
+        return False
+    primary_order = _parse_preview_order_response(
+        preview.get("response"),
+        team_size,
+        critic=False,
+    )
+    if primary_order is None:
+        return False
+    critic = preview.get("critic")
+    if critic is None:
+        return order == primary_order
+    if not isinstance(critic, Mapping) or type(critic.get("applied")) is not bool:
+        return False
+    if "revised_order" not in critic or not isinstance(
+        critic.get("critic_response"), str
+    ):
+        return False
+    raw_revised_order = _parse_preview_order_response(
+        critic["critic_response"],
+        team_size,
+        critic=True,
+    )
+    revised_order = critic.get("revised_order")
+    if critic["applied"] is True:
+        return (
+            isinstance(revised_order, str)
+            and _valid_team_order(revised_order, team_size)
+            and raw_revised_order == revised_order == order
+        )
+    return (
+        revised_order is None and raw_revised_order is None and order == primary_order
+    )
 
 
 def classify_decision_type(

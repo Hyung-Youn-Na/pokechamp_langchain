@@ -240,11 +240,14 @@ Opponent's Team (species/types only - moves/items unknown):
             "snapshot": source.to_dict(),
             "actual_action_id": "move:earthquake",
             "proposed_action_id": "move:earthquake",
+            "parse_valid": True,
             "legal": True,
             "fallback_used": False,
             "fallback_reason": "",
             "prompt_hash": "a" * 64,
             "raw_action": {"move": "earthquake"},
+            "action_source_response": '{"move":"earthquake"}',
+            "action_parse_mode": "json",
             "retrieved_skill_ids": ["probation-1"],
             "retrieved_episode_ids": ["episode-1"],
         },
@@ -388,6 +391,8 @@ Opponent's Team (species/types only - moves/items unknown):
                 "memory_decisions_total": len(default_rows if rows is None else rows)
             },
             "llm_calls": 1,
+            "json_parse_failures": 0,
+            "action_fallbacks": 0,
             "preview_status": "llm_ok",
             "preview_retry": {
                 "attempt_count": 1,
@@ -408,6 +413,85 @@ Opponent's Team (species/types only - moves/items unknown):
     paths.result_path.parent.mkdir(parents=True, exist_ok=True)
     paths.result_path.write_text(json.dumps(envelope), encoding="utf-8")
     return envelope, default_rows, default_terminal
+
+
+def _rewrite_turn_action_evidence(paths, envelope, *, action_id, llm_response):
+    decisions_path = paths.log_dir / "memory/decisions.jsonl"
+    decision_rows = [
+        json.loads(line) for line in decisions_path.read_text().splitlines()
+    ]
+    decision = next(row for row in decision_rows if row["turn"] == 5)
+    source = make_snapshot(
+        snapshot_id="source",
+        battle_tag="battle-1",
+        battle_format="gen9ou",
+        available_actions=(action_id,),
+        can_tera=action_id.endswith(":tera"),
+        experience_index=1,
+    )
+    kind, target, *modifiers = action_id.split(":")
+    raw_action = {kind: target}
+    if kind == "move" and "tera" in modifiers:
+        raw_action = {"move": target, "tera": True}
+    elif kind == "move" and "dynamax" in modifiers:
+        raw_action = {"move": target, "dynamax": True}
+    decision.update(
+        {
+            "snapshot": source.to_dict(),
+            "snapshot_id": source.snapshot_id,
+            "snapshot_fingerprint": source.fingerprint(),
+            "legal_action_count": 1,
+            "actual_action_id": action_id,
+            "proposed_action_id": action_id,
+            "parse_valid": True,
+            "legal": True,
+            "raw_action": raw_action,
+            "action_chosen": llm_response,
+            "action_source_response": llm_response,
+            "action_parse_mode": "json",
+        }
+    )
+    _write_jsonl(decisions_path, decision_rows)
+    envelope["artifacts"]["decisions_jsonl"] = _descriptor(decisions_path)
+
+    llm_path = paths.log_dir / "langgraph_llm_log.jsonl"
+    llm_rows = [json.loads(line) for line in llm_path.read_text().splitlines()]
+    llm_rows[-1]["llm_response"] = llm_response
+    _write_jsonl(llm_path, llm_rows)
+    envelope["artifacts"]["langgraph_llm_log"] = _descriptor(llm_path)
+    paths.result_path.write_text(json.dumps(envelope), encoding="utf-8")
+
+
+def _rewrite_turn_prose_action_evidence(paths, envelope, *, llm_response):
+    decisions_path = paths.log_dir / "memory/decisions.jsonl"
+    decision_rows = [
+        json.loads(line) for line in decisions_path.read_text().splitlines()
+    ]
+    decision = next(row for row in decision_rows if row["turn"] == 5)
+    decision.update(
+        {
+            "proposed_action_id": None,
+            "parse_valid": False,
+            "legal": True,
+            "fallback_used": True,
+            "fallback_reason": "prose_action_fallback",
+            "raw_action": None,
+            "action_chosen": None,
+            "action_source_response": llm_response,
+            "action_parse_mode": "prose",
+        }
+    )
+    _write_jsonl(decisions_path, decision_rows)
+    envelope["artifacts"]["decisions_jsonl"] = _descriptor(decisions_path)
+
+    llm_path = paths.log_dir / "langgraph_llm_log.jsonl"
+    llm_rows = [json.loads(line) for line in llm_path.read_text().splitlines()]
+    llm_rows[-1]["llm_response"] = llm_response
+    _write_jsonl(llm_path, llm_rows)
+    envelope["artifacts"]["langgraph_llm_log"] = _descriptor(llm_path)
+    envelope["battle"]["json_parse_failures"] = 1
+    envelope["battle"]["action_fallbacks"] = 1
+    paths.result_path.write_text(json.dumps(envelope), encoding="utf-8")
 
 
 def test_nested_result_hydrates_rich_transitions_and_command_contract(tmp_path):
@@ -440,6 +524,113 @@ def test_nested_result_hydrates_rich_transitions_and_command_contract(tmp_path):
     )
     assert command[command.index("--memory_snapshot") + 1] == parent.snapshot_hash
     assert command[command.index("--memory_experience_index") + 1] == "1"
+
+
+def test_hydrator_accepts_exact_semantic_tera_action_response(tmp_path):
+    parent, assignment, paths, runner = _fixture(tmp_path)
+    envelope, _rows, _terminals = _envelope(tmp_path, parent, assignment, paths)
+    _rewrite_turn_action_evidence(
+        paths,
+        envelope,
+        action_id="move:terablast:tera",
+        llm_response='{"terastallize":"terablast"}',
+    )
+
+    artifact = runner.read_result(paths.result_path, assignment)
+
+    assert artifact.decision_segments[1]["proposed_action_id"] == (
+        "move:terablast:tera"
+    )
+
+
+def test_hydrator_accepts_exact_prose_action_fallback(tmp_path):
+    parent, assignment, paths, runner = _fixture(tmp_path)
+    envelope, _rows, _terminals = _envelope(tmp_path, parent, assignment, paths)
+    response = "Recommendation:\nUse earthquake now."
+    _rewrite_turn_prose_action_evidence(
+        paths,
+        envelope,
+        llm_response=response,
+    )
+
+    artifact = runner.read_result(paths.result_path, assignment)
+
+    decision = artifact.decision_segments[1]
+    assert decision["actual_action_id"] == "move:earthquake"
+    assert decision["proposed_action_id"] is None
+    assert decision["importance"] == 4.0
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    (
+        ("raw_action", {"move": "earthquake"}),
+        ("action_chosen", '{"move":"earthquake"}'),
+        ("fallback_reason", "invalid_or_missing_action"),
+        ("legal", False),
+    ),
+)
+def test_hydrator_rejects_inconsistent_prose_action_fallback(tmp_path, field, value):
+    parent, assignment, paths, runner = _fixture(tmp_path)
+    envelope, _rows, _terminals = _envelope(tmp_path, parent, assignment, paths)
+    _rewrite_turn_prose_action_evidence(
+        paths,
+        envelope,
+        llm_response="Recommendation:\nUse earthquake now.",
+    )
+    decisions_path = paths.log_dir / "memory/decisions.jsonl"
+    decisions = [json.loads(line) for line in decisions_path.read_text().splitlines()]
+    next(row for row in decisions if row["turn"] == 5)[field] = value
+    _write_jsonl(decisions_path, decisions)
+    envelope["artifacts"]["decisions_jsonl"] = _descriptor(decisions_path)
+    paths.result_path.write_text(json.dumps(envelope), encoding="utf-8")
+
+    with pytest.raises(RunnerContractError, match="prose action fallback"):
+        runner.read_result(paths.result_path, assignment)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    (
+        ("json_parse_failures", 1),
+        ("action_fallbacks", 1),
+        ("json_parse_failures", -1),
+        ("action_fallbacks", None),
+    ),
+)
+def test_hydrator_rejects_battle_fallback_counter_mismatch(tmp_path, field, value):
+    parent, assignment, paths, runner = _fixture(tmp_path)
+    envelope, _rows, _terminals = _envelope(tmp_path, parent, assignment, paths)
+    if value is None:
+        envelope["battle"].pop(field)
+    else:
+        envelope["battle"][field] = value
+    paths.result_path.write_text(json.dumps(envelope), encoding="utf-8")
+
+    with pytest.raises(RunnerContractError, match="fallback|must be an integer"):
+        runner.read_result(paths.result_path, assignment)
+
+
+@pytest.mark.parametrize(
+    "llm_response",
+    (
+        '{"move":"terablast"}',
+        '{"dynamax":"terablast"}',
+        '{"terastallize":"protect"}',
+    ),
+)
+def test_hydrator_rejects_tera_modifier_conflict_or_absence(tmp_path, llm_response):
+    parent, assignment, paths, runner = _fixture(tmp_path)
+    envelope, _rows, _terminals = _envelope(tmp_path, parent, assignment, paths)
+    _rewrite_turn_action_evidence(
+        paths,
+        envelope,
+        action_id="move:terablast:tera",
+        llm_response=llm_response,
+    )
+
+    with pytest.raises(RunnerContractError, match="differs from proposed/raw action"):
+        runner.read_result(paths.result_path, assignment)
 
 
 def test_hydrator_joins_canonical_tool_resolution_by_call_id(tmp_path):
@@ -508,7 +699,10 @@ def test_hydrator_rejects_nonlocal_llm_contract(tmp_path, field, value, match):
         ("missing_llm", "was not durably recorded"),
         ("provider", "provider telemetry mismatch"),
         ("raw_action", "raw action telemetry is missing"),
-        ("action_response", "absent from LLM response"),
+        ("raw_action_mismatch", "differs from proposed/raw action"),
+        ("missing_proposed", "differs from proposed/raw action"),
+        ("action_response", "selected action source is absent"),
+        ("source_whitespace", "selected action source is absent"),
     ],
 )
 def test_hydrator_rejects_incomplete_original_prompt_action_telemetry(
@@ -520,8 +714,20 @@ def test_hydrator_rejects_incomplete_original_prompt_action_telemetry(
     if mutation == "missing_llm":
         llm_path.unlink()
         envelope["artifacts"]["langgraph_llm_log"] = _absent_descriptor(llm_path)
-    elif mutation == "raw_action":
-        rows[0].pop("raw_action")
+    elif mutation in {
+        "raw_action",
+        "raw_action_mismatch",
+        "missing_proposed",
+        "source_whitespace",
+    }:
+        if mutation == "raw_action":
+            rows[0].pop("raw_action")
+        elif mutation == "raw_action_mismatch":
+            rows[0]["raw_action"] = {"move": "protect"}
+        elif mutation == "missing_proposed":
+            rows[0].pop("proposed_action_id")
+        else:
+            rows[0]["action_source_response"] += " "
         decisions_path = paths.log_dir / "memory/decisions.jsonl"
         _write_jsonl(decisions_path, rows)
         envelope["artifacts"]["decisions_jsonl"] = _descriptor(decisions_path)
@@ -561,6 +767,7 @@ def test_hydrator_requires_complete_local_preview_before_postrun(tmp_path):
         ("marker", "preview-memory marker"),
         ("prompt_hash", "prompt hash cross-check"),
         ("order", "final order cross-check"),
+        ("derived_critic", "lead action is absent"),
         ("hits", "memory context cross-check"),
     ],
 )
@@ -577,6 +784,12 @@ def test_hydrator_rejects_preview_memory_contract_mismatch(tmp_path, mutation, m
         elif mutation == "order":
             preview_row["order"] = "213456"
             preview_row["response"] = '{"team_order":"213456"}'
+        elif mutation == "derived_critic":
+            preview_row["critic"] = {
+                "applied": True,
+                "revised_order": "123456",
+                "critic_response": '{"revised_order":"123456"}',
+            }
         else:
             preview_row["memory_decision"]["memory_telemetry"]["l5_skill_count"] = 1
         _write_jsonl(preview_path, [preview_row])

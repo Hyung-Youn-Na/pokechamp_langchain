@@ -916,7 +916,11 @@ def parse_action(state: BattleAgentState) -> dict:
         # Primary: JSON parse
         action = parse_action_json(content, None)
         if action is not None:
-            result: Dict[str, Any] = {"chosen_action": action}
+            result: Dict[str, Any] = {
+                "chosen_action": action,
+                "action_source_response": content,
+                "action_parse_mode": "json",
+            }
             if action.get("dynamax"):
                 result["chosen_dynamax"] = True
             if action.get("tera"):
@@ -934,7 +938,11 @@ def parse_action(state: BattleAgentState) -> dict:
         switch_species = [s["species"] for s in state.get("available_switches", [])]
         action = extract_action_from_prose(content, move_ids, switch_species)
         if action is not None:
-            result = {"chosen_action": action}
+            result = {
+                "chosen_action": action,
+                "action_source_response": content,
+                "action_parse_mode": "prose",
+            }
             if action.get("dynamax"):
                 result["chosen_dynamax"] = True
             if action.get("tera"):
@@ -960,7 +968,11 @@ def parse_action(state: BattleAgentState) -> dict:
                 if parsed is not None:
                     return parsed
 
-    return {"chosen_action": None}
+    return {
+        "chosen_action": None,
+        "action_source_response": "",
+        "action_parse_mode": "",
+    }
 
 
 # ---------------------------------------------------------------------------
