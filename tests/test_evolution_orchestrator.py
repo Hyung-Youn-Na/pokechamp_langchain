@@ -456,6 +456,173 @@ class CapturingModel(SequencedModel):
         return super().invoke_json(system_prompt, user_prompt)
 
 
+def _guide_episodes(matchup_key, prefix, count):
+    return [
+        {
+            "episode_id": f"{prefix}-{index}",
+            "matchup_key": matchup_key,
+            "won": index % 2 == 0,
+            "terminal_reason": "win" if index % 2 == 0 else "loss",
+            "decision_segments": [],
+        }
+        for index in range(count)
+    ]
+
+
+def _guide_candidate(matchup_key, source_episode_ids, experience_index=1):
+    return {
+        "guide_id": "guide-selected",
+        "matchup_key": matchup_key,
+        "battle_format": "gen9ou",
+        "mechanic_summary": "Preserve the speed check before committing the lead.",
+        "confidence": 0.75,
+        "sample_size": len(source_episode_ids),
+        "source_episode_ids": list(source_episode_ids),
+        "experience_index": experience_index,
+        "updated_at": 0.0,
+    }
+
+
+def test_force_active_guide_accepts_one_fence_and_selects_one_group(tmp_path):
+    repository = SnapshotRepository(tmp_path / "snapshots")
+    parent = _root(repository)
+    manifest = tmp_path / "train.json"
+    digest = _write_manifest(manifest)
+    assignment = _assignment(parent, manifest, digest)
+    selected_key = "ours-aa>theirs-aa@gen9ou"
+    selected_ids = [f"aa-{index}" for index in range(4)]
+    episodes = [
+        *_guide_episodes("ours-a>theirs-a@gen9ou", "a", 3),
+        *_guide_episodes("ours-b>theirs-b@gen9ou", "b", 4),
+        *_guide_episodes(selected_key, "aa", 4),
+    ]
+    response = {"guide_candidate": _guide_candidate(selected_key, selected_ids)}
+    raw = "```json\n" + json.dumps(response) + "\n```"
+    battle_raw = json.dumps({"segment_annotations": [], "candidate_skill": {}})
+    identity = ModelIdentity(
+        backend="ollama:glm-5.2:cloud",
+        model_version="glm-5.2",
+        temperature=0.3,
+        prompt_hash="q" * 64,
+    )
+    model = CapturingModel([battle_raw, raw])
+    author = DurableModelAuthor(
+        model=model,
+        identity=identity,
+        response_store=DurableResponseStore(tmp_path / "responses", identity),
+        require_skill_candidate=True,
+    )
+
+    author._invoke_battle(_artifact(assignment), assignment)
+    guide = author.consolidate_guide(episodes, _artifact(assignment), assignment)
+
+    assert guide is not None
+    assert guide["matchup_key"] == selected_key
+    system_prompt, user_prompt = model.prompts[1]
+    request = json.loads(user_prompt)
+    assert list(request["eligible_directional_matchups"]) == [selected_key]
+    assert request["response_contract"]["top_level_keys"] == ["guide_candidate"]
+    assert set(
+        request["response_contract"]["guide_candidate"]["when_object_exact_keys"]
+    ) == {
+        "guide_id",
+        "matchup_key",
+        "battle_format",
+        "mechanic_summary",
+        "confidence",
+        "sample_size",
+        "source_episode_ids",
+        "experience_index",
+        "updated_at",
+    }
+    field_contract = request["response_contract"]["guide_candidate"]["field_contract"]
+    assert field_contract["matchup_key"] == selected_key
+    assert field_contract["source_episode_ids"] == selected_ids
+    assert field_contract["experience_index"] == 1
+    assert field_contract["updated_at"] == 0.0
+    assert "exactly one Pokemon directional matchup guide" in system_prompt
+    assert "Do not return arrays of guides" in system_prompt
+    records = {record["key"]: record for record in author.audit_records()}
+    assert "diagnostic_normalizations" not in records["author-battle-attempt-1"]
+    assert records["author-guide-attempt-1"]["diagnostic_normalizations"] == [
+        "single_json_markdown_fence_removed"
+    ]
+    durable = json.loads(
+        (tmp_path / "responses/author-guide-attempt-1.json").read_text()
+    )
+    assert durable["raw_response"] == raw
+    assert durable["raw_response_sha256"] == hashlib.sha256(raw.encode()).hexdigest()
+    assert (
+        records["author-guide-attempt-1"]["raw_response_sha256"]
+        == durable["raw_response_sha256"]
+    )
+
+
+def test_registered_guide_still_rejects_fenced_json(tmp_path):
+    repository = SnapshotRepository(tmp_path / "snapshots")
+    parent = _root(repository)
+    manifest = tmp_path / "train.json"
+    digest = _write_manifest(manifest)
+    assignment = _assignment(parent, manifest, digest)
+    matchup_key = "ours>theirs@gen9ou"
+    source_ids = [f"episode-{index}" for index in range(3)]
+    response = {"guide_candidate": _guide_candidate(matchup_key, source_ids)}
+    raw = "```json\n" + json.dumps(response) + "\n```"
+    identity = ModelIdentity(
+        backend="ollama:glm-5.1:cloud",
+        model_version="glm-5.1",
+        temperature=0.3,
+        prompt_hash="q" * 64,
+    )
+    author = DurableModelAuthor(
+        model=CapturingModel([raw]),
+        identity=identity,
+        response_store=DurableResponseStore(tmp_path / "responses", identity),
+    )
+
+    with pytest.raises(AuthoringError, match="not exact JSON"):
+        author.consolidate_guide(
+            _guide_episodes(matchup_key, "episode", 3),
+            _artifact(assignment),
+            assignment,
+        )
+
+
+def test_force_active_guide_rejects_multi_matchup_wrapper(tmp_path):
+    repository = SnapshotRepository(tmp_path / "snapshots")
+    parent = _root(repository)
+    manifest = tmp_path / "train.json"
+    digest = _write_manifest(manifest)
+    assignment = _assignment(parent, manifest, digest)
+    matchup_key = "ours>theirs@gen9ou"
+    source_ids = [f"episode-{index}" for index in range(3)]
+    response = {
+        "guide_candidate": {"matchups": [_guide_candidate(matchup_key, source_ids)]}
+    }
+    identity = ModelIdentity(
+        backend="ollama:glm-5.2:cloud",
+        model_version="glm-5.2",
+        temperature=0.3,
+        prompt_hash="q" * 64,
+    )
+    author = DurableModelAuthor(
+        model=CapturingModel([json.dumps(response)]),
+        identity=identity,
+        response_store=DurableResponseStore(tmp_path / "responses", identity),
+        require_skill_candidate=True,
+    )
+
+    with pytest.raises(
+        AuthoringError,
+        match="guide_candidate fields do not match MatchupGuide",
+    ):
+        author.consolidate_guide(
+            _guide_episodes(matchup_key, "episode", 3),
+            _artifact(assignment),
+            assignment,
+        )
+
+
 def test_force_active_author_receives_compact_prior_memory_context(tmp_path):
     repository = SnapshotRepository(tmp_path / "snapshots")
     parent = _root(repository)

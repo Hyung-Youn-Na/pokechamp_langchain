@@ -408,6 +408,19 @@ _FORCED_DIAGNOSTIC_LEAD_ROSTER_KEYS = (
     "requires_opponent_team_species",
     "requires_any_opponent_team_species",
 )
+_MATCHUP_GUIDE_FIELDS = frozenset(
+    {
+        "guide_id",
+        "matchup_key",
+        "battle_format",
+        "mechanic_summary",
+        "confidence",
+        "sample_size",
+        "source_episode_ids",
+        "experience_index",
+        "updated_at",
+    }
+)
 
 
 class DurableModelAuthor:
@@ -430,7 +443,7 @@ class DurableModelAuthor:
         self.base = ArtifactAuthor()
         self._battle_response: dict[str, Any] | None = None
         self._attempt = 1
-        self._diagnostic_normalizations: dict[int, list[str]] = {}
+        self._diagnostic_normalizations: dict[str, list[str]] = {}
         self._diagnostic_rejection_feedback: str | None = None
         self._diagnostic_feedback_by_attempt: dict[int, str] = {}
         self._parent_context: dict[str, Any] = {}
@@ -675,8 +688,11 @@ class DurableModelAuthor:
             self._battle_response = _parse_json_object(raw, "author-battle")
         return self._battle_response
 
-    def _record_diagnostic_normalization(self, name: str) -> None:
-        records = self._diagnostic_normalizations.setdefault(self._attempt, [])
+    def _record_diagnostic_normalization(
+        self, name: str, *, response_key: str | None = None
+    ) -> None:
+        key = response_key or f"author-battle-attempt-{self._attempt}"
+        records = self._diagnostic_normalizations.setdefault(key, [])
         if name not in records:
             records.append(name)
 
@@ -960,36 +976,119 @@ class DurableModelAuthor:
         }
         if not eligible:
             return None
-        system = (
-            "Consolidate a Pokemon matchup guide using only the supplied public "
-            'episodes. Return exact JSON: {"guide_candidate": object|null}. '
-            "Cite at least three source_episode_ids."
-        )
-        user = json.dumps(
-            {
+        response_eligible = eligible
+        request: dict[str, Any] = {
+            "assignment": assignment.to_dict(),
+            "eligible_directional_matchups": response_eligible,
+        }
+        if self.require_skill_candidate:
+            selected_key = min(
+                eligible,
+                key=lambda key: (
+                    -len({row["episode_id"] for row in eligible[key]}),
+                    key,
+                ),
+            )
+            response_eligible = {selected_key: eligible[selected_key]}
+            request = {
                 "assignment": assignment.to_dict(),
-                "eligible_directional_matchups": eligible,
-            },
+                "eligible_directional_matchups": response_eligible,
+                "response_contract": {
+                    "top_level_keys": ["guide_candidate"],
+                    "guide_candidate": {
+                        "type": "object_or_null",
+                        "when_object_exact_keys": sorted(_MATCHUP_GUIDE_FIELDS),
+                        "field_contract": {
+                            "guide_id": "non-empty string",
+                            "matchup_key": selected_key,
+                            "battle_format": artifact.battle_format,
+                            "mechanic_summary": (
+                                "non-empty public-information strategy string"
+                            ),
+                            "confidence": "JSON number between 0 and 1",
+                            "sample_size": (
+                                "integer equal to source_episode_ids count"
+                            ),
+                            "source_episode_ids": sorted(
+                                {
+                                    row["episode_id"]
+                                    for row in response_eligible[selected_key]
+                                }
+                            ),
+                            "experience_index": assignment.experience_index,
+                            "updated_at": 0.0,
+                        },
+                    },
+                    "forbidden": [
+                        "multiple guide candidates",
+                        "guide arrays",
+                        "alternate wrappers",
+                        "extra fields",
+                        "prose",
+                        "markdown fences",
+                    ],
+                },
+            }
+            system = (
+                "Consolidate exactly one Pokemon directional matchup guide using "
+                "only the one supplied public episode group. Return exact JSON with "
+                "exactly one top-level key, guide_candidate. guide_candidate must "
+                "be null or one object with exactly these MatchupGuide fields: "
+                "guide_id, matchup_key, battle_format, mechanic_summary, confidence, "
+                "sample_size, source_episode_ids, experience_index, updated_at. "
+                "Use every supplied source_episode_id exactly once and set "
+                "sample_size to their count. Use the supplied matchup_key, "
+                "battle_format, and experience_index exactly; set updated_at to "
+                "0.0; make confidence a JSON number from 0 through 1. Do not "
+                "return arrays of guides, alternate wrappers, extra fields, prose, "
+                "or Markdown fences."
+            )
+        else:
+            system = (
+                "Consolidate a Pokemon matchup guide using only the supplied public "
+                'episodes. Return exact JSON: {"guide_candidate": object|null}. '
+                "Cite at least three source_episode_ids."
+            )
+        user = json.dumps(
+            request,
             ensure_ascii=False,
             sort_keys=True,
         )
+        response_key = f"author-guide-attempt-{self._attempt}"
         raw = self.responses.get_or_invoke(
-            f"author-guide-attempt-{self._attempt}",
+            response_key,
             system_prompt=system,
             user_prompt=user,
             model=self.model,
         )
-        candidate = _parse_json_object(raw, "author-guide").get("guide_candidate")
+        if self.require_skill_candidate:
+            response, fenced = _parse_single_fenced_json_object(raw, "author-guide")
+            if fenced:
+                self._record_diagnostic_normalization(
+                    "single_json_markdown_fence_removed",
+                    response_key=response_key,
+                )
+        else:
+            response = _parse_json_object(raw, "author-guide")
+        if self.require_skill_candidate and set(response) != {"guide_candidate"}:
+            raise AuthoringError(
+                "diagnostic guide response must contain only guide_candidate"
+            )
+        candidate = response.get("guide_candidate")
         if candidate is None:
             return None
         if not isinstance(candidate, Mapping):
             raise AuthoringError("guide_candidate must be an object or null")
+        if self.require_skill_candidate and set(candidate) != _MATCHUP_GUIDE_FIELDS:
+            raise AuthoringError(
+                "diagnostic guide_candidate fields do not match MatchupGuide"
+            )
         result = dict(candidate)
         key = str(result.get("matchup_key", ""))
         source_ids = {str(item) for item in result.get("source_episode_ids", ())}
-        eligible_ids = {row["episode_id"] for row in eligible.get(key, ())}
+        eligible_ids = {row["episode_id"] for row in response_eligible.get(key, ())}
         if (
-            key not in eligible
+            key not in response_eligible
             or len(source_ids) < 3
             or not source_ids.issubset(eligible_ids)
         ):
@@ -1003,17 +1102,14 @@ class DurableModelAuthor:
         records = self.responses.audit_records()
         for record in records:
             key = str(record.get("key", ""))
-            match = re.fullmatch(r"author-battle-attempt-(\d+)", key)
-            if match is None:
-                continue
-            normalizations = self._diagnostic_normalizations.get(
-                int(match.group(1)), ()
-            )
+            normalizations = self._diagnostic_normalizations.get(key, ())
             if normalizations:
                 record["diagnostic_normalizations"] = list(normalizations)
-            feedback = self._diagnostic_feedback_by_attempt.get(int(match.group(1)))
-            if feedback:
-                record["diagnostic_retry_feedback"] = feedback
+            match = re.fullmatch(r"author-battle-attempt-(\d+)", key)
+            if match is not None:
+                feedback = self._diagnostic_feedback_by_attempt.get(int(match.group(1)))
+                if feedback:
+                    record["diagnostic_retry_feedback"] = feedback
         return records
 
 
