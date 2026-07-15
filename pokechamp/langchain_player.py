@@ -165,6 +165,10 @@ class LangChainPlayer(LLMPlayer):
         self.memory_retrieval_attempts = 0
         self.memory_retrieval_errors = 0
         self.memory_telemetry_errors = 0
+        # Team preview precedes choose_move().  Track which battle already
+        # reset the shared preview+turn memory accounting so turn 1 cannot
+        # erase the lead retrieval/telemetry.
+        self._memory_accounting_battle_tag: Optional[str] = None
         self._preview_status_by_battle: dict[str, str] = {}
         self._preview_retry_by_battle: dict[str, dict] = {}
 
@@ -567,6 +571,24 @@ class LangChainPlayer(LLMPlayer):
             return None
         return int(after - before)
 
+    def _begin_memory_battle(self, battle_tag: str) -> None:
+        """Reset memory accounting once across preview and in-battle play."""
+
+        service = getattr(self, "_memory_service", None)
+        if service is None:
+            return
+        tag = str(battle_tag or "")
+        if getattr(self, "_memory_accounting_battle_tag", None) == tag:
+            return
+        self._memory_accounting_battle_tag = tag
+        self.memory_retrieval_attempts = 0
+        self.memory_retrieval_errors = 0
+        self.memory_telemetry_errors = 0
+        try:
+            service.per_battle_telemetry_reset()
+        except Exception:
+            self.memory_telemetry_errors += 1
+
     def teampreview(self, battle: AbstractBattle) -> str:
         """Team preview: LLM oneshot -> /team order + BattleMemory win-plan seed.
 
@@ -581,6 +603,7 @@ class LangChainPlayer(LLMPlayer):
             return self.random_teampreview(battle)
 
         retry_info = self._new_preview_retry_info()
+        user_prompt = None
         try:
             own_team = list(battle.team.values())
             opp_team = list(battle._teampreview_opponent_team)
@@ -598,6 +621,35 @@ class LangChainPlayer(LLMPlayer):
             refresh_own_team_roles(memory, battle)
             refresh_team_roles(memory, battle)
             self._overlay_own_pack(battle)  # EXP-050d: own ability/EV recovery
+
+            # Lead selection is a first-class turn-0 memory decision.  Build
+            # the public-only snapshot before prompt assembly so read_only can
+            # prepend retrieved lessons; shadow retrieves and records the same
+            # telemetry while leaving the prompt byte-identical.
+            preview_snapshot = None
+            preview_context = None
+            memory_service = getattr(self, "_memory_service", None)
+            if memory_service is not None:
+                self._begin_memory_battle(battle.battle_tag)
+                self.memory_retrieval_attempts += 1
+                try:
+                    from pokechamp.memory import build_preview_memory_snapshot
+
+                    preview_snapshot = build_preview_memory_snapshot(
+                        battle,
+                        battle_format=self.format,
+                        provenance=memory_service.provenance,
+                        experience_index=getattr(memory_service, "experience_index", 0),
+                    )
+                    preview_context = memory_service.retrieve(preview_snapshot)
+                except Exception as e:
+                    self.memory_retrieval_errors += 1
+                    print(
+                        f"Preview memory retrieval error: {e}. "
+                        "Continuing without memory."
+                    )
+                    preview_snapshot = None
+                    preview_context = None
 
             # EXP-050a v2: full-info analysis (bloat limit lifted per user
             # policy) — opponent likely-lead prediction, Smogon strategy
@@ -635,6 +687,8 @@ class LangChainPlayer(LLMPlayer):
                 '"my_plan":"<long-term win path>",'
                 '"opp_win_condition":"<their long-term win path>"}'
             )
+            if preview_context is not None and preview_context.rendered_context:
+                user_prompt = preview_context.rendered_context + user_prompt
 
             # EXP-060 feedback A1: thinking mode now lives on a SEPARATE
             # backend instance (``self.preview_llm``, think=True) instead of
@@ -671,16 +725,73 @@ class LangChainPlayer(LLMPlayer):
                 elif critic_info:
                     critic_info["applied"] = False
 
+            memory_decision = None
+            if (
+                order
+                and memory_service is not None
+                and preview_snapshot is not None
+                and preview_context is not None
+            ):
+                lead_species = str(
+                    getattr(own_team[int(order[0]) - 1], "species", "") or ""
+                )
+                from pokechamp.memory import action_to_id
+
+                lead_action_id = action_to_id({"lead": lead_species})
+                prompt_hash = hashlib.sha256(
+                    (self._PREVIEW_SYSTEM_PROMPT + "\n\0\n" + user_prompt).encode(
+                        "utf-8"
+                    )
+                ).hexdigest()
+                try:
+                    recorded = memory_service.record_decision(
+                        preview_snapshot,
+                        preview_context,
+                        action_chosen=json.dumps(
+                            {"lead": lead_species}, sort_keys=True
+                        ),
+                        legal_action_count=len(preview_snapshot.available_actions),
+                        executed_action_id=lead_action_id,
+                        action_legal=(
+                            lead_action_id in preview_snapshot.available_actions
+                        ),
+                        fallback_used=False,
+                        prompt_hash=prompt_hash,
+                        raw_action={"lead": lead_species},
+                        parse_valid=True,
+                    )
+                    if recorded is False:
+                        self.memory_telemetry_errors += 1
+                    memory_service.per_battle_telemetry_accumulate(preview_context)
+                except Exception:
+                    self.memory_telemetry_errors += 1
+                memory_decision = {
+                    "snapshot_id": preview_snapshot.snapshot_id,
+                    "snapshot_fingerprint": preview_snapshot.fingerprint(),
+                    "decision_type": "lead",
+                    "prompt_hash": prompt_hash,
+                    "proposed_action_id": lead_action_id,
+                    "actual_action_id": lead_action_id,
+                    "legal_action_ids": list(preview_snapshot.available_actions),
+                    "memory_telemetry": preview_context.telemetry(),
+                }
+
             self._log_preview(
                 battle,
                 status="llm_ok" if order else "parse_fail_fallback",
                 order=order,
                 seed=seed,
                 response=response,
+                system_prompt=self._PREVIEW_SYSTEM_PROMPT,
                 user_prompt=user_prompt,
                 extra={
                     **self._preview_trace_extra(critic_info),
                     **retry_info,
+                    **(
+                        {"memory_decision": memory_decision}
+                        if memory_decision is not None
+                        else {}
+                    ),
                 },
             )
             if order:
@@ -723,6 +834,8 @@ class LangChainPlayer(LLMPlayer):
             self._log_preview(
                 battle,
                 status="exception_fallback",
+                system_prompt=self._PREVIEW_SYSTEM_PROMPT,
+                user_prompt=user_prompt,
                 error=tb,
                 extra={
                     **self._preview_trace_extra(None),
@@ -923,6 +1036,7 @@ class LangChainPlayer(LLMPlayer):
         order: Optional[str] = None,
         seed: Optional[dict] = None,
         response: Optional[str] = None,
+        system_prompt: Optional[str] = None,
         user_prompt: Optional[str] = None,
         error: Optional[str] = None,
         extra: Optional[dict] = None,
@@ -974,6 +1088,8 @@ class LangChainPlayer(LLMPlayer):
             entry["seed"] = seed
         if response is not None:
             entry["response"] = response or ""
+        if system_prompt is not None:
+            entry["system_prompt"] = system_prompt or ""
         if user_prompt is not None:
             entry["user_prompt"] = user_prompt or ""
         if error:
@@ -1123,16 +1239,15 @@ class LangChainPlayer(LLMPlayer):
             self.in_turn_prompt_tokens = 0
             self.in_turn_completion_tokens = 0
             self.graph_invocation_errors = 0
-            self.memory_retrieval_attempts = 0
-            self.memory_retrieval_errors = 0
-            self.memory_telemetry_errors = 0
             self._last_battle_tag = battle.battle_tag
-            # Reset per-battle memory telemetry aggregate (held by the service).
-            if self._memory_service is not None:
-                try:
-                    self._memory_service.per_battle_telemetry_reset()
-                except Exception:
-                    self.memory_telemetry_errors += 1
+            # Preview may already have reset and populated the same battle's
+            # memory accounting.  Preserve it; otherwise initialize here.
+            if getattr(self, "_memory_service", None) is not None:
+                self._begin_memory_battle(battle.battle_tag)
+            else:
+                self.memory_retrieval_attempts = 0
+                self.memory_retrieval_errors = 0
+                self.memory_telemetry_errors = 0
             # New battle → fresh memory (design D, EXP-049a). teampreview()
             # (EXP-050a) may have already created + seeded memory for this
             # battle with a win plan; keep it if present so the preview plan

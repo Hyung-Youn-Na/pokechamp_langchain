@@ -385,7 +385,18 @@ def _flatten_trigger(value: Any, prefix: str = "") -> set[str]:
         for item in value:
             tokens.update(_flatten_trigger(item, prefix))
     elif value not in (None, "", -1, False):
-        tokens.add(f"{prefix}={str(value).lower()}")
+        rendered = str(value).lower()
+        if prefix in {
+            "requires_own_team_species",
+            "requires_any_own_team_species",
+            "requires_opponent_team_species",
+            "requires_any_opponent_team_species",
+        }:
+            from pokechamp.memory.keys import normalize_species
+
+            rendered = normalize_species(str(value))
+        if rendered:
+            tokens.add(f"{prefix}={rendered}")
     return tokens
 
 
@@ -456,6 +467,10 @@ def episode_schema_gate(
         for segment in parsed.decision_segments:
             if not segment.segment_id or not segment.public_snapshot:
                 raise ValueError("segment id/public snapshot missing")
+            if segment.matchup_key != str(
+                segment.public_snapshot.get("matchup_key", "")
+            ):
+                raise ValueError("segment/public snapshot matchup key mismatch")
             if not segment.legal_action_ids:
                 raise ValueError("segment legal actions missing")
             if not segment.actual_action_id:
@@ -492,9 +507,85 @@ def skill_schema_gate(
             )
         if not isinstance(candidate.get("trigger"), Mapping):
             raise ValueError("typed trigger is required")
-        parsed_trigger = SkillTrigger.from_dict(dict(candidate["trigger"]))
+        unknown_candidate_fields = sorted(
+            set(candidate) - set(Skill.__dataclass_fields__)
+        )
+        if unknown_candidate_fields:
+            raise ValueError(f"unknown candidate fields: {unknown_candidate_fields}")
+        if candidate.get("category") not in {"combat", "general", "lead"}:
+            raise ValueError("category must be combat, general, or lead")
+        if candidate.get("policy") != candidate.get("content"):
+            raise ValueError("policy and content must be identical")
+        raw_trigger = dict(candidate["trigger"])
+        unknown_trigger_fields = sorted(
+            set(raw_trigger) - set(SkillTrigger.__dataclass_fields__)
+        )
+        if unknown_trigger_fields:
+            raise ValueError(f"unknown trigger fields: {unknown_trigger_fields}")
+        parsed_trigger = SkillTrigger.from_dict(raw_trigger)
         if parsed_trigger._active_count() <= 0:
             raise ValueError("candidate trigger cannot be a global wildcard")
+        decision_type = raw_trigger.get("decision_type")
+        if decision_type not in {
+            None,
+            "lead",
+            "normal_move",
+            "forced_switch",
+            "pivot_reselect",
+            "other",
+        }:
+            raise ValueError("trigger decision_type is unsupported")
+        is_lead_category = candidate.get("category") == "lead"
+        is_lead_trigger = decision_type == "lead"
+        if is_lead_category != is_lead_trigger:
+            raise ValueError(
+                "lead candidate category and trigger decision_type must agree"
+            )
+        roster_keys = (
+            "requires_own_team_species",
+            "requires_any_own_team_species",
+            "requires_opponent_team_species",
+            "requires_any_opponent_team_species",
+        )
+        has_roster_condition = any(getattr(parsed_trigger, key) for key in roster_keys)
+        if has_roster_condition and not is_lead_trigger:
+            raise ValueError("roster trigger conditions are lead-only")
+        if is_lead_trigger:
+            if not has_roster_condition:
+                raise ValueError(
+                    "lead candidate requires an own/opponent roster condition"
+                )
+            forbidden_future_keys = {
+                "actual_opponent_lead",
+                "realized_opponent_lead",
+                "opponent_actual_lead",
+                "next_public_snapshot",
+                "battle_outcome",
+                "terminal_reason",
+                "won",
+            }
+            leaked = sorted(forbidden_future_keys & set(raw_trigger))
+            if leaked:
+                raise ValueError(
+                    f"lead trigger uses post-decision information: {leaked}"
+                )
+            policy = str(candidate.get("policy", candidate.get("content", ""))).lower()
+            hindsight_markers = (
+                "actual opponent lead",
+                "realized opponent lead",
+                "realised opponent lead",
+                "next public state",
+                "battle outcome",
+                "because we won",
+                "because we lost",
+            )
+            used_markers = sorted(
+                marker for marker in hindsight_markers if marker in policy
+            )
+            if used_markers:
+                raise ValueError(
+                    "lead policy uses post-decision information: " f"{used_markers}"
+                )
         for key in ("priority", "confidence"):
             value = candidate.get(key)
             if (
@@ -513,6 +604,20 @@ def skill_schema_gate(
                 raise ValueError(
                     f"new candidate {key} must equal the current experience index"
                 )
+        if (
+            type(candidate.get("usage_count")) is not int
+            or candidate.get("usage_count") != 0
+        ):
+            raise ValueError("new candidate usage_count must be the system value 0")
+        if (
+            type(candidate.get("last_used_turn")) is not int
+            or candidate.get("last_used_turn") != -1
+        ):
+            raise ValueError("new candidate last_used_turn must be the system value -1")
+        if candidate.get("superseded_by") is not None:
+            raise ValueError(
+                "new candidate superseded_by must be the system value null"
+            )
         parsed = Skill.from_dict(dict(candidate))
         if not parsed.skill_id or not parsed.policy.strip():
             raise ValueError("skill_id and policy are required")
@@ -539,6 +644,14 @@ def source_trigger_gate(
             if segment is None:
                 raise ValueError(f"unknown evidence decision: {evidence_id}")
             snapshot = BattleMemorySnapshot.from_dict(dict(segment["public_snapshot"]))
+            source_is_lead = snapshot.decision_type == "lead"
+            candidate_is_lead = candidate.get("category") == "lead"
+            trigger_is_lead = trigger.decision_type == "lead"
+            if source_is_lead != candidate_is_lead or source_is_lead != trigger_is_lead:
+                raise ValueError(
+                    "source decision type, candidate category, and trigger "
+                    "decision_type disagree"
+                )
             ok, _score = trigger.matches(snapshot)
             if ok:
                 matched.append(evidence_id)
@@ -723,7 +836,8 @@ def replay_b3_gate(
     judge: ReplayJudge,
     experience_index: int,
 ) -> tuple[GateOutcome, tuple[ReplayVerdict, ...]]:
-    verdicts = tuple(judge.evaluate(candidate, evidence, i) for i in range(3))
+    source_evidence = project_source_evidence(evidence)
+    verdicts = tuple(judge.evaluate(candidate, source_evidence, i) for i in range(3))
     parse_legal = all(v.parse_valid and v.legal for v in verdicts)
     helpful = sum(v.helpful for v in verdicts)
     hard_harm = sum(v.hard_harm for v in verdicts)
@@ -733,6 +847,36 @@ def replay_b3_gate(
         GateOutcome("replay_b3", passed, detail, experience_index=experience_index),
         verdicts,
     )
+
+
+def project_source_evidence(
+    evidence: Mapping[str, Any],
+) -> dict[str, dict[str, Any]]:
+    """Return the only evidence a same-state B=3 re-decision may observe.
+
+    Future public state and terminal outcome are valid retrospective labels
+    for post-battle authoring and probation exposure grading, but revealing
+    them to the re-decision model would turn a replay gate into hindsight.
+    The projection deliberately omits proposed/actual actions as well as
+    annotations, corrections, next state, and outcome.
+    """
+
+    projected: dict[str, dict[str, Any]] = {}
+    for evidence_id, segment in sorted(evidence.items()):
+        if not isinstance(segment, Mapping):
+            continue
+        snapshot = segment.get("public_snapshot")
+        legal_actions = segment.get("legal_action_ids")
+        projected[str(evidence_id)] = {
+            "segment_id": str(segment.get("segment_id", evidence_id)),
+            "public_snapshot": (
+                dict(snapshot) if isinstance(snapshot, Mapping) else {}
+            ),
+            "legal_action_ids": (
+                list(legal_actions) if isinstance(legal_actions, (list, tuple)) else []
+            ),
+        }
+    return projected
 
 
 __all__ = [
@@ -748,6 +892,7 @@ __all__ = [
     "episode_schema_gate",
     "normalize_policy",
     "public_episode_gate",
+    "project_source_evidence",
     "replay_b3_gate",
     "skill_schema_gate",
     "source_mistake_gate",

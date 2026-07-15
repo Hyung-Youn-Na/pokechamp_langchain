@@ -33,12 +33,31 @@ GUIDE_CHECKPOINTS = frozenset({10, 20, 30})
 MAX_LINEAGE_CANDIDATES = 6
 _SYSTEM_OWNED_CANDIDATE_FIELDS = frozenset(
     {
+        "usage_count",
+        "last_used_turn",
         "created_experience_index",
         "updated_experience_index",
         "exposure_count",
         "helpful_count",
         "hard_harm_count",
         "gate_results",
+        "superseded_by",
+        "provenance",
+    }
+)
+_AUTHOR_CANDIDATE_FIELDS = frozenset(
+    {
+        "skill_id",
+        "name",
+        "category",
+        "priority",
+        "confidence",
+        "status",
+        "trigger",
+        "policy",
+        "content",
+        "evidence_decision_ids",
+        "supersedes_skill_ids",
     }
 )
 
@@ -81,15 +100,31 @@ class ArtifactAuthor:
             DecisionSegment.from_dict(dict(item)).to_dict()
             for item in artifact.decision_segments
         ]
-        ranked = sorted(
-            parsed,
-            key=lambda item: (
+
+        def rank_key(item: Mapping[str, Any]) -> tuple[Any, ...]:
+            return (
                 -float(item.get("importance", 0.0)),
                 int(item.get("turn", 0)),
                 int(item.get("decision_index", 0)),
                 str(item.get("segment_id", "")),
-            ),
-        )[:3]
+            )
+
+        # Team preview is a strategic decision in its own right.  Reserving
+        # exactly one of the three L4 slots prevents a high-importance combat
+        # annotation from silently evicting all lead-selection evidence.
+        lead_segments = [
+            item
+            for item in parsed
+            if str((item.get("public_snapshot") or {}).get("decision_type", ""))
+            == "lead"
+        ]
+        non_lead_segments = [item for item in parsed if item not in lead_segments]
+        ranked: list[dict[str, Any]] = []
+        if lead_segments:
+            ranked.append(sorted(lead_segments, key=rank_key)[0])
+            ranked.extend(sorted(non_lead_segments, key=rank_key)[:2])
+        else:
+            ranked.extend(sorted(non_lead_segments, key=rank_key)[:3])
         return sorted(
             ranked,
             key=lambda item: (
@@ -104,6 +139,30 @@ class ArtifactAuthor:
     ) -> Mapping[str, Any]:
         segments = self._important_segments(artifact)
         first_snapshot = segments[0].get("public_snapshot", {})
+        # A retained turn-0 preview segment sorts first chronologically, but
+        # the episode's legacy top-level matchup remains the first combat
+        # matchup.  Preview retrieval uses the preview segment's own directed
+        # roster key instead of replacing combat identity for the whole battle.
+        ordered_source = sorted(
+            (
+                DecisionSegment.from_dict(dict(item)).to_dict()
+                for item in artifact.decision_segments
+            ),
+            key=lambda item: (
+                int(item.get("turn", 0)),
+                int(item.get("decision_index", 0)),
+                str(item.get("segment_id", "")),
+            ),
+        )
+        combat_snapshot = next(
+            (
+                item.get("public_snapshot", {})
+                for item in ordered_source
+                if str((item.get("public_snapshot") or {}).get("decision_type", ""))
+                in {"normal_move", "forced_switch", "pivot_reselect"}
+            ),
+            first_snapshot,
+        )
         last_snapshot = segments[-1].get("next_public_snapshot", {})
         episode_id = (
             "evolved-"
@@ -138,8 +197,8 @@ class ArtifactAuthor:
             "episode_id": episode_id,
             "battle_tag": artifact.battle_tag,
             "battle_format": artifact.battle_format,
-            "matchup_key": str(first_snapshot.get("matchup_key", "")),
-            "opponent_team_key": str(first_snapshot.get("opponent_team_key", "")),
+            "matchup_key": str(combat_snapshot.get("matchup_key", "")),
+            "opponent_team_key": str(combat_snapshot.get("opponent_team_key", "")),
             "decision_count": artifact.decision_count,
             "turns": artifact.turns,
             "won": artifact.outcome == "win",
@@ -727,31 +786,36 @@ class PostBattleUpdater:
             authored_system_fields = sorted(
                 set(candidate) & _SYSTEM_OWNED_CANDIDATE_FIELDS
             )
+            authored_unknown_fields = sorted(
+                set(candidate)
+                - _AUTHOR_CANDIDATE_FIELDS
+                - _SYSTEM_OWNED_CANDIDATE_FIELDS
+            )
+            candidate["usage_count"] = 0
+            candidate["last_used_turn"] = -1
             candidate["created_experience_index"] = assignment.experience_index
             candidate["updated_experience_index"] = assignment.experience_index
             candidate["exposure_count"] = 0
             candidate["helpful_count"] = 0
             candidate["hard_harm_count"] = 0
+            candidate["superseded_by"] = None
             candidate.pop("gate_results", None)
             candidate.setdefault("content", candidate.get("policy", ""))
             candidate.setdefault("policy", candidate.get("content", ""))
-            candidate.setdefault(
-                "provenance",
-                {
-                    "schema_version": SCHEMA_VERSION,
-                    "format": MEMORY_FORMAT,
-                    "model": str(artifact.provenance.get("model", "")),
-                    "prompt_algo": str(artifact.provenance.get("prompt_algo", "")),
-                    "source_battle_tag": artifact.battle_tag,
-                    "source": "evolved",
-                    "public_info_mask": str(
-                        artifact.provenance.get("public_info_mask", "")
-                    ),
-                    "model_version": str(artifact.provenance.get("model_version", "")),
-                    "temperature": artifact.provenance.get("temperature"),
-                    "prompt_hash": str(artifact.provenance.get("prompt_hash", "")),
-                },
-            )
+            candidate["provenance"] = {
+                "schema_version": SCHEMA_VERSION,
+                "format": MEMORY_FORMAT,
+                "model": str(artifact.provenance.get("model", "")),
+                "prompt_algo": str(artifact.provenance.get("prompt_algo", "")),
+                "source_battle_tag": artifact.battle_tag,
+                "source": "evolved",
+                "public_info_mask": str(
+                    artifact.provenance.get("public_info_mask", "")
+                ),
+                "model_version": str(artifact.provenance.get("model_version", "")),
+                "temperature": artifact.provenance.get("temperature"),
+                "prompt_hash": str(artifact.provenance.get("prompt_hash", "")),
+            }
             evidence_by_id = {
                 str(item.get("segment_id", "")): item
                 for item in episode.get("decision_segments", ())
@@ -766,11 +830,21 @@ class PostBattleUpdater:
                 if key in evidence_by_id
             }
             schema_gate = skill_schema_gate(candidate, assignment.experience_index)
-            if authored_system_fields:
+            if authored_system_fields or authored_unknown_fields:
+                details = []
+                if authored_system_fields:
+                    details.append(
+                        "author supplied system-owned fields: "
+                        f"{authored_system_fields}"
+                    )
+                if authored_unknown_fields:
+                    details.append(
+                        f"author supplied unknown fields: {authored_unknown_fields}"
+                    )
                 schema_gate = GateOutcome(
                     "schema",
                     False,
-                    "author supplied system-owned fields: " f"{authored_system_fields}",
+                    "; ".join(details),
                     experience_index=assignment.experience_index,
                 )
             gates: list[GateOutcome] = [

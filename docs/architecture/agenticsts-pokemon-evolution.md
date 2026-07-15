@@ -41,6 +41,13 @@ pilot의 구현 계약과 실행 절차를 설명한다. 구현의 진입점은
 > 검증하지 않았다. 다음 live 검증은 기존 실패 artifact를 고치지 않고 새 protocol root에서
 > 수행해야 한다. 아직 326 live battle의 `complete.json`이나 promotion 결과는 없다.
 
+> 위 세 root와 수치는 모두 **과거의 preview-memory 제외 설계**에서 나온 기록이다.
+> 당시 팀 프리뷰는 bounded-memory retrieval/decision telemetry 밖에 있었으므로 새 계약의
+> live 증거로 재해석하거나 resume할 수 없다. 아래 팀 프리뷰 계약을 포함한 소스 해시와
+> protocol identity로 빈 immutable root를 만들고 Gate 0부터 다시 실행해야 한다. 기존
+> frozen split/ledger와 감사된 P0 snapshot은 byte/hash 및 Showdown identity 검증을 다시
+> 통과하면 재사용할 수 있지만, 기존 protocol root의 completion prefix는 재사용하지 않는다.
+
 > **현재 환경의 LLM transport 계약:** 실험은 Ollama 직접 API가 아니라
 > `http://127.0.0.1:11434`의 로컬 Ollama client를 경유하며, 모델명은
 > `glm-5.1:cloud`다. 로컬 daemon이 Cloud 인증과 원격 실행을 proxy한다.
@@ -89,7 +96,10 @@ state로 시작하므로 직전 ReAct 원문 transcript를 다음 결정에 넘�
 결정에서는 공개 battle state와 구조화된 battle-scoped plan을 바탕으로 bounded context를
 새로 검색·조립한다.
 
-매 TRAIN battle은 공개 상태 transition이 있는 L4 episode 하나를 추가한다. Guide
+매 TRAIN battle은 공개 상태 transition이 있는 L4 episode 하나를 추가한다. episode는
+중요 decision segment를 최대 3개 보존하며, 정상 lead telemetry가 있으면 lead segment
+하나를 우선 보존하고 나머지 두 슬롯을 비-lead importance 순으로 채운다. episode의
+대표 matchup key는 시간상 첫 비-lead 공개 상태에서 가져온다. Guide
 consolidation은 `S10`, `S20`, `S30`에서만 시도하고 최소 3개의 방향성 일치 episode를
 요구한다. L5 후보는 lineage당 최대 6개이고, public/schema -> mechanics -> source
 trigger/mistake -> duplicate/contradiction -> 동일 source state B=3 순으로 gate한다.
@@ -97,20 +107,55 @@ source mistake는 critic의 설명 문자열만으로 통과하지 않는다. cr
 `actual_action_id`와 적어도 한 개의 `public_snapshot.*`/`next_public_snapshot.*`
 경로를 지정하면 시스템이 원본 transition에서 값을 다시 채우고, gate가 저장된
 evidence와 원본 값의 정확한 일치를 확인한다.
-B=3의 세 응답이 모두 parse/legal이고 helpful이 2회 이상, hard-harm이 0회일 때만
+B=3 재결정 judge에는 source의 `segment_id`, `public_snapshot`, `legal_action_ids`만
+전달한다. actual/proposed action, 다음 상태, outcome, mistake/correction은 제거해 정답
+누설 없이 source state에서 다시 결정한다. 세 응답이 모두 parse/legal이고 helpful이
+2회 이상, hard-harm이 0회일 때만
 probation이 된다. `S30`에서 평가 가능한 노출이 3회 이상, helpful 비율이 2/3 이상,
 hard-harm이 0인 probation만 active로 승격한다. 통과 후보가 없는 null evolution도
 정상 결과다.
 
 ## 2. 팀 프리뷰 범위
 
-현재 `LangChainPlayer.teampreview()`는 LangGraph와 bounded L4/L5 retrieval 밖에서
-실행된다. 따라서 lead 선택 자체에는 episode/guide/skill을 주입하지 않는다. 다만
-프로토콜은 `--enable-llm-lead-selection`을 runtime identity에 고정하고, 프리뷰에서 만든
-battle-scoped plan을 turn 1 이후 상태에 전달한다. 프리뷰 prompt 구현도 implementation
-hash에 포함되며, 프리뷰 호출·토큰·빈 응답 재시도·parse/fallback 텔레메트리는 Gate 0와
-비용 분석에 포함된다. 즉 lead policy는 모든 arm에서 같은 frozen 조건이지만, 이번
-pilot에서 진화하는 memory decision은 battle turn의 `choose_move()` 경로다.
+`LangChainPlayer.teampreview()`도 이제 bounded-memory decision이다. own descriptor에는
+플레이어가 아는 packed set의 species/type/ability/item/moves/base stats를 사용할 수 있지만,
+opponent descriptor는 preview에서 보이는 species/type/base stats/possible abilities만
+허용한다. 상대의 exact ability/item/moves/Tera는 읽지 않는 fail-closed public contract다.
+이 양 팀 roster와 own roster 순서로 `decision_type=lead`, turn/index `0/0`인 snapshot을 만들고,
+현재 arm의 frozen L4/L5를 검색한 뒤 그 context를 실제 preview user prompt 앞에 붙인다.
+각 프리뷰 요청은 기존 ReAct transcript와 무관한 fresh prompt다. `off`는 서비스를 만들지
+않아 기존 prompt/action 경로를 보존하고, `shadow`는 검색과 telemetry만 수행하며 prompt에
+주입하지 않고, `read_only`만 검색 결과를 주입한다.
+
+결과 envelope의 `config.preview_memory_enabled`는 `memory_mode != off`이면서
+`--enable-llm-lead-selection`일 때만 `true`여야 한다. 등록 프로토콜에서는 모든 arm이
+`shadow` 또는 `read_only`이고 LLM lead selection이 고정되므로 항상 `true`다. 이때 battle
+당 다음 항목이 정확히 하나씩 있어야 하며, memory summary의 decision cardinality에도 lead가
+포함된다.
+
+- `decisions.jsonl`의 `lead:<canonical-species>` DecisionTelemetry row
+- `preview_llm_log.jsonl`의 실제 `system_prompt`, memory가 반영된 `user_prompt`, 최종
+  `order`, `memory_decision`
+
+검증기는 preview prompt의 SHA-256, snapshot ID/fingerprint, proposed/actual/legal lead ID,
+최종 order의 첫 digit과 own roster species, memory mode/layers/injection/hit context를 두
+artifact 사이에서 다시 대조한다. prompt hash는 정확히
+`sha256((system_prompt + "\n\0\n" + user_prompt).encode("utf-8"))`이며, 여기의
+`user_prompt`는 memory prepend까지 끝난 실제 요청이다. lead row는 LangGraph in-turn
+prompt/tool join에서 분리하므로
+팀 프리뷰 호출을 ReAct 호출로 잘못 결합하지 않는다. preview parse/fallback으로 정상 lead
+decision을 남길 수 없으면 조용히 학습하지 않고 Gate 0/authoring 계약을 실패한다.
+
+명시적 gameplay prompt contract는
+`pokechamp/agents/react_agent.py`, `pokechamp/agents/common.py`,
+`pokechamp/langchain_player.py`, `pokechamp/prompts.py` 네 파일이다. 따라서 preview prompt,
+retrieval 위치 또는 lead telemetry 변경은 새 protocol identity를 요구한다.
+
+현재 P0는 injectable L4가 비어 있고 active L5 skill도 lead trigger가 아니므로, M0 Gate 0의
+정상 실행은 **preview retrieval 시도와 decision 기록**을 입증하지만 실제 hint가 preview
+prompt에 주입됐음을 입증하지 않을 수 있다. read-only lead context 주입 자체는 unit/golden
+fixture에서 검증한다. live injection 효과를 주장하려면 이후 snapshot에 평가 가능한 lead
+record가 생긴 별도 frozen probe가 필요하다.
 
 ## 3. 사전 준비
 
@@ -352,9 +397,12 @@ dry-run과 live 모두 frozen `--authoring-protected-ledger`, `--pool-ledger`,
 경로에 TRAIN journal과 postrun response를 두므로 보통은 옵션을 생략한다.
 
 Gate 0는 terminal outcome, hard-failure counter, parse/action fallback, graph/memory
-오류, preview parse/retry/local-client gate 상태, preview를 포함한 token accounting을 모두
-검사한다. 하나라도 실패하면 `gate0.json`과 `failure.json`을 남기고 TRAIN을 시작하지
-않는다. LLM/tool-resolution telemetry의 open·write·flush·fsync 실패는 provider 오류
+오류, preview parse/retry/local-client gate 상태, `preview_memory_enabled=true`, 정확히 한
+개의 lead decision/preview log와 양쪽의 prompt/action/context join, preview를 포함한 token
+accounting을 모두 검사한다. M0이므로 이 Gate 0는 preview 검색·기록 경로를 검증하되, P0에
+matching lead record가 없으면 non-empty context 주입의 live 검증은 아니다. 하나라도
+실패하면 `gate0.json`과 `failure.json`을 남기고 TRAIN을 시작하지 않는다.
+LLM/tool-resolution/preview-memory telemetry의 open·write·flush·fsync 실패는 provider 오류
 fallback으로 흡수하지 않고 즉시 전파한다.
 
 모델이 budget 0인 마지막 `tool_agent`, `plan_reconcile`, terminal `strategy_synthesis`
@@ -386,8 +434,9 @@ gameplay를 다시 실행하지 않고 postrun만 이어간다.
 
 TRAIN postrun을 시작하기 전에 decision/terminal뿐 아니라 LangGraph prompt/response,
 canonical tool-call ID resolution, LLM lead-preview descriptor·digest·cardinality·battle
-identity·local-client provider metadata를 검증한다. `draft.json`의 atomic install 직후
-journal append 전에 중단된 경우에는 같은
+identity·local-client provider metadata뿐 아니라 lead DecisionTelemetry와 실제 preview
+system/user prompt, prompt hash, snapshot/action/order/context join을 검증한다.
+`draft.json`의 atomic install 직후 journal append 전에 중단된 경우에는 같은
 assignment/parent/result artifact에 결박된 정상 draft만 재검증하여 commit event를
 복구하고, author를 다시 호출하지 않는다.
 
@@ -445,6 +494,11 @@ uv run python scripts/exp/analyze_agenticsts_evolution.py \
 difference다. lineage별 exact McNemar 결과와 lineage·matchup을 함께 resample하는
 100,000회 two-way cluster bootstrap 95% CI를 보고한다. decision/turn/retrieval row는
 독립 표본으로 세지 않는다.
+
+새 계약에서 M4-M1은 팀 프리뷰 lead와 battle-turn action에 같은 frozen memory를 적용한
+**joint 326-battle 효과**다. 이 설계만으로 개선을 lead retrieval에 단독 귀속하지 않는다.
+lead-only 기여도를 추정하려면 preview memory만 켜거나 끄고 turn memory를 고정한 별도
+사전등록 arm과 추가 live budget이 필요하며, 현재 326 schedule에는 그 arm이 없다.
 
 promotion은 다음 조건을 **모두** 만족할 때만 `true`다.
 

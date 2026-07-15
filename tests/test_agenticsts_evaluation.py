@@ -1,6 +1,7 @@
 import copy
 import hashlib
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -14,6 +15,7 @@ from pokechamp.memory.evaluation import (
     validate_schedule,
 )
 from pokechamp.memory.models import BattleMemorySnapshot
+from pokechamp.memory import build_preview_memory_snapshot, build_provenance
 from pokechamp.memory.evolution.artifacts import (
     canonical_json_bytes,
     sha256_bytes,
@@ -37,6 +39,59 @@ ZERO_HARD_FIELDS = {
     "mechanics_validation_failures": 0,
     "prompt_telemetry_failures": 0,
 }
+
+
+def _lead_snapshot(battle_tag: str, experience_index: int):
+    own_species = (
+        "Dragonite",
+        "Gholdengo",
+        "Great Tusk",
+        "Kingambit",
+        "Rillaboom",
+        "Slowking-Galar",
+    )
+    opponent_species = (
+        "Gliscor",
+        "Kingambit",
+        "Ogerpon-Wellspring",
+        "Raging Bolt",
+        "Samurott-Hisui",
+        "Zamazenta",
+    )
+
+    def own(species):
+        return SimpleNamespace(
+            species=species,
+            type_1=None,
+            type_2=None,
+            ability=None,
+            item=None,
+            moves={},
+            base_stats={},
+        )
+
+    def opponent(species):
+        return SimpleNamespace(
+            species=species,
+            type_1=None,
+            type_2=None,
+            possible_abilities=(),
+            base_stats={},
+        )
+
+    battle = SimpleNamespace(
+        battle_tag=battle_tag,
+        team={str(index): own(species) for index, species in enumerate(own_species)},
+        _teampreview_opponent_team=[opponent(species) for species in opponent_species],
+    )
+    return build_preview_memory_snapshot(
+        battle,
+        "gen9ou",
+        build_provenance(model="test"),
+        snapshot_id="lead-source",
+        timestamp=1.0,
+        experience_index=experience_index,
+    )
 
 
 def _digest(value):
@@ -171,6 +226,7 @@ def _holdout_rows(*, m1="loss", m4="win"):
                         "json_parse_failures": 0,
                         "action_fallbacks": 0,
                         "memory_snapshot_hash": snapshot,
+                        "preview_memory_enabled": True,
                         "memory_store_hash_start": _digest(800 + lineage),
                         "memory_store_hash_end": _digest(800 + lineage),
                         "surviving_pokemon": 1 if arm == "M1" else 2,
@@ -192,6 +248,52 @@ def _runner_envelope(job, tmp_path):
     llm_path = tmp_path / "battle" / "langgraph_llm_log.jsonl"
     tool_path = tmp_path / "battle" / "langgraph_tool_log.jsonl"
     preview_path = tmp_path / "battle" / "preview_llm_log.jsonl"
+    preview_system_prompt = "Choose the optimal lead and team order."
+    preview_user_prompt = """Your Team (choose the best lead):
+1. Dragonite (DRAGON/FLYING)
+2. Gholdengo (STEEL/GHOST)
+3. Great Tusk (GROUND/FIGHTING)
+4. Kingambit (DARK/STEEL)
+5. Rillaboom (GRASS)
+6. Slowking-Galar (POISON/PSYCHIC)
+
+Opponent's Team (species/types only - moves/items unknown):
+- Gliscor (GROUND/FLYING)
+"""
+    preview_prompt_hash = hashlib.sha256(
+        "\n\0\n".join((preview_system_prompt, preview_user_prompt)).encode("utf-8")
+    ).hexdigest()
+    lead_snapshot = _lead_snapshot(battle_tag, job.get("experience_index", 0))
+    lead_decision = {
+        "timestamp": lead_snapshot.timestamp,
+        "battle_tag": battle_tag,
+        "battle_format": "gen9ou",
+        "turn": 0,
+        "decision_index": 0,
+        "decision_type": "lead",
+        "snapshot_id": lead_snapshot.snapshot_id,
+        "snapshot_fingerprint": lead_snapshot.fingerprint(),
+        "retrieved_skill_ids": [],
+        "retrieved_episode_ids": [],
+        "guide_id": None,
+        "estimated_tokens": 0,
+        "retrieval_latency_ms": 0.1,
+        "failopen": False,
+        "action_chosen": '{"lead":"dragonite"}',
+        "legal_action_count": 6,
+        "proposed_action_id": "lead:dragonite",
+        "actual_action_id": "lead:dragonite",
+        "parse_valid": True,
+        "legal": True,
+        "fallback_used": False,
+        "fallback_reason": "",
+        "prompt_hash": preview_prompt_hash,
+        "raw_action": "{'lead': 'dragonite'}",
+        "experience_index": job.get("experience_index", 0),
+        "memory_mode": job["memory_mode"],
+        "memory_layers": job["memory_layers"],
+        "snapshot": lead_snapshot.to_dict(),
+    }
     decision = make_decision_row(
         battle_tag,
         1,
@@ -211,6 +313,9 @@ def _runner_envelope(job, tmp_path):
             "snapshot_id": public_snapshot.snapshot_id,
             "snapshot_fingerprint": public_snapshot.fingerprint(),
             "legal_action_count": len(public_snapshot.available_actions),
+            "experience_index": job.get("experience_index", 0),
+            "memory_mode": job["memory_mode"],
+            "memory_layers": job["memory_layers"],
         }
     )
     terminal = {
@@ -221,7 +326,11 @@ def _runner_envelope(job, tmp_path):
         ).to_dict(),
         "result": {"outcome": "loss"},
     }
-    decisions_path.write_text(json.dumps(decision) + "\n", encoding="utf-8")
+    decision_rows = (lead_decision, decision)
+    decisions_path.write_text(
+        "".join(json.dumps(row) + "\n" for row in decision_rows),
+        encoding="utf-8",
+    )
     terminal_path.write_text(json.dumps(terminal) + "\n", encoding="utf-8")
     llm_rows = [
         {
@@ -250,7 +359,34 @@ def _runner_envelope(job, tmp_path):
                 "status": "llm_ok",
                 "order": "123456",
                 "response": '{"team_order":"123456"}',
-                "user_prompt": "choose a lead and plan",
+                "system_prompt": preview_system_prompt,
+                "user_prompt": preview_user_prompt,
+                "memory_decision": {
+                    "snapshot_id": lead_snapshot.snapshot_id,
+                    "snapshot_fingerprint": lead_snapshot.fingerprint(),
+                    "decision_type": "lead",
+                    "prompt_hash": preview_prompt_hash,
+                    "proposed_action_id": "lead:dragonite",
+                    "actual_action_id": "lead:dragonite",
+                    "legal_action_ids": list(lead_snapshot.available_actions),
+                    "memory_telemetry": {
+                        "snapshot_id": lead_snapshot.snapshot_id,
+                        "decision_type": "lead",
+                        "estimated_tokens": 0,
+                        "retrieved_estimated_tokens": 0,
+                        "retrieval_latency_ms": 0.1,
+                        "failopen": False,
+                        "mode": job["memory_mode"],
+                        "layers": job["memory_layers"],
+                        "injected": job["memory_mode"] == "read_only",
+                        "l4_episode_count": 0,
+                        "l5_skill_count": 0,
+                        "guide_hit": False,
+                        "skill_ids": [],
+                        "episode_ids": [],
+                        "guide_id": None,
+                    },
+                },
                 "attempt_count": 2,
                 "attempt_usage": [
                     {
@@ -295,6 +431,8 @@ def _runner_envelope(job, tmp_path):
             "memory_snapshot_hash": snapshot_hash,
             "memory_store_hash_start": store_hash,
             "memory_experience_index": job.get("experience_index", 0),
+            "enable_llm_lead_selection": True,
+            "preview_memory_enabled": True,
         },
         "battle": {
             "battle_index": 0,
@@ -324,7 +462,7 @@ def _runner_envelope(job, tmp_path):
             "player_team_idx": job["player_team_idx"],
             "opponent_team_idx": job["opponent_team_idx"],
             "memory": {
-                "memory_decisions_total": 1,
+                "memory_decisions_total": 2,
                 "memory_failopen_count": 0,
                 "token_ceiling_violations": 0,
                 "memory_l4_hit_rate": 0.5,
@@ -497,7 +635,8 @@ def test_normalize_runner_result_joins_envelope_and_derives_hard_failures(tmp_pa
     assert row["langgraph_prompt_records"] == 8
     assert row["langgraph_tool_records"] == 0
     assert row["preview_prompt_records"] == 1
-    assert row["nondeterministic_decisions"] == 1
+    assert row["nondeterministic_decisions"] == 2
+    assert row["preview_memory_enabled"] is True
     assert row["postrun_audit_complete"] is True
     assert {field: row[field] for field in ZERO_HARD_FIELDS} == ZERO_HARD_FIELDS
 
@@ -522,6 +661,11 @@ def test_normalize_runner_result_joins_envelope_and_derives_hard_failures(tmp_pa
     direct_endpoint["config"]["llm_endpoint_mode"] = "direct_api"
     with pytest.raises(EvolutionAnalysisError, match="runner LLM endpoint"):
         normalize_runner_result(job, direct_endpoint)
+
+    missing_preview_marker = copy.deepcopy(envelope)
+    missing_preview_marker["config"]["preview_memory_enabled"] = False
+    with pytest.raises(EvolutionAnalysisError, match="preview-memory marker"):
+        normalize_runner_result(job, missing_preview_marker)
 
     bad_descriptor = copy.deepcopy(envelope)
     bad_descriptor["artifacts"]["decisions_jsonl"]["sha256"] = "0" * 64
@@ -571,6 +715,29 @@ def test_normalize_runner_result_joins_envelope_and_derives_hard_failures(tmp_pa
     prompt_mismatch["artifacts"]["langgraph_llm_log"] = _descriptor(llm_path)
     failed_prompt_row = normalize_runner_result(job, prompt_mismatch)
     assert failed_prompt_row["prompt_telemetry_failures"] > 0
+
+
+@pytest.mark.parametrize("mutation", ["prompt_hash", "order", "hits"])
+def test_normalize_runner_result_crosschecks_preview_memory_decision(
+    tmp_path, mutation
+):
+    schedule = _schedule()
+    job = next(job for job in schedule["jobs"] if job["phase"] == "holdout")
+    envelope = _runner_envelope(job, tmp_path)
+    preview_path = tmp_path / "battle" / "preview_llm_log.jsonl"
+    preview = json.loads(preview_path.read_text(encoding="utf-8"))
+    if mutation == "prompt_hash":
+        preview["memory_decision"]["prompt_hash"] = "0" * 64
+    elif mutation == "order":
+        preview["order"] = "213456"
+        preview["response"] = '{"team_order":"213456"}'
+    else:
+        preview["memory_decision"]["memory_telemetry"]["l5_skill_count"] = 1
+    preview_path.write_text(json.dumps(preview) + "\n", encoding="utf-8")
+    envelope["artifacts"]["preview_llm_log"] = _descriptor(preview_path)
+
+    row = normalize_runner_result(job, envelope)
+    assert row["prompt_telemetry_failures"] > 0
 
 
 def test_prompt_audit_joins_canonical_tool_resolution_by_call_id(tmp_path):
@@ -665,9 +832,15 @@ def test_normalize_runner_result_recomputes_action_legality_from_snapshot(tmp_pa
     job = next(job for job in schedule["jobs"] if job["phase"] == "holdout")
     envelope = _runner_envelope(job, tmp_path)
     decisions_path = tmp_path / "battle" / "memory" / "decisions.jsonl"
-    decision = json.loads(decisions_path.read_text(encoding="utf-8"))
-    decision["actual_action_id"] = "move:earthquake:tera"
-    decisions_path.write_text(json.dumps(decision) + "\n", encoding="utf-8")
+    decisions = [
+        json.loads(line)
+        for line in decisions_path.read_text(encoding="utf-8").splitlines()
+    ]
+    decisions[1]["actual_action_id"] = "move:earthquake:tera"
+    decisions_path.write_text(
+        "".join(json.dumps(decision) + "\n" for decision in decisions),
+        encoding="utf-8",
+    )
     envelope["artifacts"]["decisions_jsonl"] = _descriptor(decisions_path)
 
     with pytest.raises(EvolutionAnalysisError, match="executed action is not legal"):
@@ -679,9 +852,15 @@ def test_normalize_runner_result_rejects_inconsistent_action_flags(tmp_path):
     job = next(job for job in schedule["jobs"] if job["phase"] == "holdout")
     envelope = _runner_envelope(job, tmp_path)
     decisions_path = tmp_path / "battle" / "memory" / "decisions.jsonl"
-    decision = json.loads(decisions_path.read_text(encoding="utf-8"))
-    decision["legal"] = False
-    decisions_path.write_text(json.dumps(decision) + "\n", encoding="utf-8")
+    decisions = [
+        json.loads(line)
+        for line in decisions_path.read_text(encoding="utf-8").splitlines()
+    ]
+    decisions[1]["legal"] = False
+    decisions_path.write_text(
+        "".join(json.dumps(decision) + "\n" for decision in decisions),
+        encoding="utf-8",
+    )
     envelope["artifacts"]["decisions_jsonl"] = _descriptor(decisions_path)
 
     with pytest.raises(EvolutionAnalysisError, match="proposal legality differs"):
@@ -744,6 +923,11 @@ def test_analyzer_rejects_missing_pair_and_blocks_hard_or_cost_regression():
     rows = _holdout_rows()
     with pytest.raises(EvolutionAnalysisError, match="180 HOLDOUT"):
         analyze_agenticsts_evolution(rows[:-1], bootstrap_samples=20)
+
+    preview_disabled = copy.deepcopy(rows)
+    preview_disabled[0]["preview_memory_enabled"] = False
+    with pytest.raises(EvolutionAnalysisError, match="preview-memory"):
+        analyze_agenticsts_evolution(preview_disabled, bootstrap_samples=20)
 
     hard = copy.deepcopy(rows)
     hard[0]["hidden_leak_count"] = 1

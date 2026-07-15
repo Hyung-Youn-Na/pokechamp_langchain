@@ -4,17 +4,27 @@ import pytest
 
 from tests.memory_helpers import make_snapshot
 
+from pokechamp.memory.config import PREVIEW_PUBLIC_INFO_MASK
 from pokechamp.memory.evolution.gates import (
     AcceptingMechanicsValidator,
     BuiltinPokemonMechanicsValidator,
+    duplicate_gate,
+    replay_b3_gate,
+    skill_schema_gate,
+    source_trigger_gate,
 )
-from pokechamp.memory.evolution.models import Assignment, BattleArtifact
+from pokechamp.memory.evolution.models import (
+    Assignment,
+    BattleArtifact,
+    ReplayVerdict,
+)
 from pokechamp.memory.evolution.postbattle import (
     ArtifactAuthor,
     PostBattleUpdater,
     StaticReplayJudge,
 )
 from pokechamp.memory.evolution.snapshots import SnapshotRepository
+from pokechamp.memory.keys import opponent_team_key, preview_matchup_key
 
 
 PLAYER_FP = "a" * 64
@@ -176,6 +186,113 @@ def _candidate(index: int) -> dict:
     }
 
 
+def _preview_segment(index: int = 1, *, importance: float = 1.0) -> dict:
+    own_species = ("glimmora", "dragapult")
+    opponent_species = ("gholdengo", "samurotthisui")
+    source = make_snapshot(
+        snapshot_id=f"preview-{index}",
+        turn=0,
+        # Build a baseline dataclass first, then install the additive preview
+        # fields in the durable artifact dict.  Shared model tests separately
+        # own strict lead-snapshot construction and descriptor validation.
+        decision_type="normal_move",
+        active_species="",
+        opp_species="",
+        revealed_opp_species=opponent_species,
+        available_actions=("lead:glimmora", "lead:dragapult"),
+        experience_index=index,
+    ).to_dict()
+    # These additive v2 fields are the typed, pre-decision roster contract.
+    # Keeping the fixture as a dict lets the evolution test focus on the
+    # durable artifact while the shared model tests own round-trip validation.
+    source.update(
+        {
+            "decision_type": "lead",
+            "preview_own_species": list(own_species),
+            "preview_opponent_species": list(opponent_species),
+            "preview_own_team": [
+                {
+                    "species": species,
+                    "types": [],
+                    "ability": None,
+                    "item": None,
+                    "moves": [],
+                    "base_stats": {},
+                }
+                for species in own_species
+            ],
+            "preview_opponent_team": [
+                {
+                    "species": species,
+                    "types": [],
+                    "possible_abilities": [],
+                    "base_stats": {},
+                }
+                for species in opponent_species
+            ],
+            "matchup_key": preview_matchup_key(own_species, opponent_species, "gen9ou"),
+            "opponent_team_key": opponent_team_key(opponent_species, "gen9ou"),
+            "public_info_mask": PREVIEW_PUBLIC_INFO_MASK,
+        }
+    )
+    next_snapshot = make_snapshot(
+        snapshot_id=f"preview-{index}-next",
+        turn=1,
+        active_species="glimmora",
+        opp_species="samurott-hisui",
+        revealed_opp_species=("samurott-hisui", "gholdengo"),
+        available_actions=("earthpower",),
+        experience_index=index,
+    )
+    return {
+        "segment_id": f"preview-seg-{index}",
+        "turn": 0,
+        "decision_index": 0,
+        "matchup_key": source["matchup_key"],
+        "public_snapshot": source,
+        "legal_action_ids": ["lead:dragapult", "lead:glimmora"],
+        "proposed_action_id": "lead:glimmora",
+        "actual_action_id": "lead:glimmora",
+        "next_public_snapshot": next_snapshot.to_dict(),
+        "next_snapshot_fingerprint": next_snapshot.fingerprint(),
+        "battle_outcome": "win",
+        "mistake": "The lead exposed the plan to the visible opposing roster.",
+        "correction": "Choose a lead from only the two public rosters.",
+        "mistake_public_evidence": {
+            "actual_action_id": "lead:glimmora",
+            "public_snapshot.preview_opponent_species": source[
+                "preview_opponent_species"
+            ],
+        },
+        "importance": importance,
+    }
+
+
+def _lead_candidate(index: int = 1) -> dict:
+    return {
+        "skill_id": f"lead-candidate-{index}",
+        "name": "Preview roster lead",
+        "category": "lead",
+        "priority": 1.0,
+        "confidence": 0.7,
+        "status": "candidate",
+        "trigger": {
+            "decision_type": "lead",
+            "requires_own_team_species": ["glimmora"],
+            "requires_opponent_team_species": ["gholdengo"],
+        },
+        "policy": (
+            "At team preview, choose a legal lead using only the two visible "
+            "rosters and preserve the stated win path."
+        ),
+        "content": (
+            "At team preview, choose a legal lead using only the two visible "
+            "rosters and preserve the stated win path."
+        ),
+        "evidence_decision_ids": [f"preview-seg-{index}"],
+    }
+
+
 def _helpful_verdicts():
     return [
         {
@@ -241,6 +358,250 @@ def test_rich_episode_and_b3_candidate_enter_probation(tmp_path):
     assert all("raw_response" not in row for row in attempt["replay_verdicts"])
 
 
+def test_episode_reserves_exactly_one_preview_slot_and_keeps_combat_identity():
+    parent = type("Parent", (), {"snapshot_hash": "a" * 64})()
+    assignment = _assignment(parent, 1)
+    first_combat = _segment(1)
+    first_combat["importance"] = 0.1
+    later_a = _segment(2)
+    later_a["segment_id"] = "combat-high-a"
+    later_a["importance"] = 9.0
+    later_b = _segment(3)
+    later_b["segment_id"] = "combat-high-b"
+    later_b["importance"] = 8.0
+    artifact = BattleArtifact.from_mapping(
+        {
+            **_artifact(assignment).to_dict(),
+            "decision_count": 5,
+            "decision_segments": [
+                _preview_segment(1, importance=1.0),
+                {**_preview_segment(1, importance=10.0), "segment_id": "preview-best"},
+                first_combat,
+                later_a,
+                later_b,
+            ],
+        }
+    )
+
+    episode = ArtifactAuthor().build_episode(artifact, assignment)
+
+    retained_ids = [row["segment_id"] for row in episode["decision_segments"]]
+    assert retained_ids == ["preview-best", "combat-high-a", "combat-high-b"]
+    assert (
+        sum(
+            row["public_snapshot"]["decision_type"] == "lead"
+            for row in episode["decision_segments"]
+        )
+        == 1
+    )
+    assert episode["matchup_key"] == first_combat["public_snapshot"]["matchup_key"]
+    assert (
+        episode["opponent_team_key"]
+        == first_combat["public_snapshot"]["opponent_team_key"]
+    )
+
+
+def test_lead_candidate_requires_lead_category_and_roster_condition():
+    candidate = _lead_candidate()
+    candidate.update(
+        {
+            "usage_count": 0,
+            "last_used_turn": -1,
+            "created_experience_index": 1,
+            "updated_experience_index": 1,
+            "exposure_count": 0,
+            "helpful_count": 0,
+            "hard_harm_count": 0,
+            "superseded_by": None,
+        }
+    )
+    assert skill_schema_gate(candidate, 1).passed is True
+
+    wrong_category = {**candidate, "category": "general"}
+    gate = skill_schema_gate(wrong_category, 1)
+    assert gate.passed is False
+    assert "must agree" in gate.detail
+
+    no_roster = {
+        **candidate,
+        "trigger": {"decision_type": "lead"},
+    }
+    gate = skill_schema_gate(no_roster, 1)
+    assert gate.passed is False
+    assert "roster condition" in gate.detail
+
+    hindsight_policy = {
+        **candidate,
+        "policy": "Use the actual opponent lead and battle outcome.",
+        "content": "Use the actual opponent lead and battle outcome.",
+    }
+    gate = skill_schema_gate(hindsight_policy, 1)
+    assert gate.passed is False
+    assert "post-decision information" in gate.detail
+
+
+def test_lead_candidate_rejects_schema_and_source_type_bypasses():
+    candidate = _lead_candidate()
+    candidate.update(
+        {
+            "usage_count": 0,
+            "last_used_turn": -1,
+            "created_experience_index": 1,
+            "updated_experience_index": 1,
+            "exposure_count": 0,
+            "helpful_count": 0,
+            "hard_harm_count": 0,
+            "superseded_by": None,
+        }
+    )
+
+    unknown_trigger = {
+        **candidate,
+        "trigger": {
+            **candidate["trigger"],
+            "opponent_lead_species": "samurotthisui",
+        },
+    }
+    gate = skill_schema_gate(unknown_trigger, 1)
+    assert gate.passed is False
+    assert "unknown trigger fields" in gate.detail
+
+    unknown_candidate = {**candidate, "battle_outcome": "win"}
+    gate = skill_schema_gate(unknown_candidate, 1)
+    assert gate.passed is False
+    assert "unknown candidate fields" in gate.detail
+
+    lifecycle_forgery = {**candidate, "usage_count": 999}
+    gate = skill_schema_gate(lifecycle_forgery, 1)
+    assert gate.passed is False
+    assert "usage_count" in gate.detail
+
+    hindsight_alias = {**candidate, "content": "Choose the lead because we won."}
+    gate = skill_schema_gate(hindsight_alias, 1)
+    assert gate.passed is False
+    assert "policy and content" in gate.detail
+
+    segment = _preview_segment()
+    general_bypass = {
+        **candidate,
+        "category": "general",
+        "trigger": {"min_turn": 0},
+    }
+    gate = source_trigger_gate(general_bypass, {segment["segment_id"]: segment}, 1)
+    assert gate.passed is False
+    assert "decision type" in gate.detail
+
+
+def test_roster_trigger_duplicate_jaccard_uses_canonical_species():
+    policy = (
+        "At team preview choose a legal lead from the visible rosters and "
+        "preserve the stated win path."
+    )
+    candidate = {
+        "skill_id": "candidate-lead",
+        "trigger": {
+            "decision_type": "lead",
+            "requires_own_team_species": ["Great Tusk"],
+        },
+        "policy": policy,
+    }
+    existing = {
+        "skill_id": "existing-lead",
+        "status": "active",
+        "trigger": {
+            "decision_type": "lead",
+            "requires_own_team_species": ["greattusk"],
+        },
+        "policy": policy + " Carefully.",
+    }
+
+    gate = duplicate_gate(candidate, [existing], 1)
+
+    assert gate.passed is False
+    assert "Jaccard duplicate" in gate.detail
+
+
+def test_lead_candidate_passes_full_postbattle_gates_and_enters_probation(tmp_path):
+    repository = SnapshotRepository(tmp_path / "snapshots")
+    parent = _parent_at(repository, 0)
+    assignment = _assignment(parent, 1)
+    candidate = _lead_candidate()
+    segment = _preview_segment()
+    artifact = BattleArtifact.from_mapping(
+        {
+            **_artifact(assignment).to_dict(),
+            "decision_count": 1,
+            "decision_segments": [segment],
+            "candidate_skill": candidate,
+        }
+    )
+    updater = PostBattleUpdater(
+        author=ArtifactAuthor(),
+        mechanics=BuiltinPokemonMechanicsValidator(),
+        replay_judge=StaticReplayJudge(
+            {
+                candidate["skill_id"]: [
+                    {
+                        "parse_valid": True,
+                        "legal": True,
+                        "helpful": helpful,
+                        "hard_harm": False,
+                        "action_id": "lead:glimmora",
+                    }
+                    for helpful in (True, True, False)
+                ]
+            }
+        ),
+    )
+
+    draft = updater.update(parent, artifact, assignment)
+
+    assert draft.candidate_disposition == "probation"
+    assert draft.skills[-1]["category"] == "lead"
+    assert draft.skills[-1]["status"] == "probation"
+    assert draft.episodes[-1]["decision_segments"][0]["actual_action_id"] == (
+        "lead:glimmora"
+    )
+
+
+def test_b3_judge_receives_source_state_only():
+    class CapturingJudge:
+        def __init__(self):
+            self.evidence = []
+
+        def evaluate(self, candidate, evidence, replicate):
+            self.evidence.append(evidence)
+            return ReplayVerdict(
+                parse_valid=True,
+                legal=True,
+                helpful=replicate < 2,
+                hard_harm=False,
+                action_id="lead:glimmora",
+            )
+
+    segment = _preview_segment()
+    judge = CapturingJudge()
+    outcome, _verdicts = replay_b3_gate(
+        _lead_candidate(), {segment["segment_id"]: segment}, judge, 1
+    )
+
+    assert outcome.passed is True
+    assert len(judge.evidence) == 3
+    for evidence in judge.evidence:
+        assert set(evidence[segment["segment_id"]]) == {
+            "segment_id",
+            "public_snapshot",
+            "legal_action_ids",
+        }
+        serialized = str(evidence)
+        assert "next_public_snapshot" not in serialized
+        assert "battle_outcome" not in serialized
+        assert "actual_action_id" not in serialized
+        assert "proposed_action_id" not in serialized
+        assert "mistake" not in serialized
+        assert "correction" not in serialized
+
+
 def test_candidate_requires_exactly_one_source_state(tmp_path):
     repository = SnapshotRepository(tmp_path / "snapshots")
     parent = _parent_at(repository, 0)
@@ -268,10 +629,13 @@ def test_candidate_cannot_forge_probation_counters_or_gate_history(tmp_path):
     assignment = _assignment(parent, 1)
     candidate = {
         **_candidate(1),
+        "usage_count": 999,
+        "last_used_turn": 999,
         "exposure_count": 3,
         "helpful_count": 3,
         "hard_harm_count": 0,
         "gate_results": [{"gate": "forged", "passed": True}],
+        "superseded_by": "forged-skill",
     }
     updater = PostBattleUpdater(
         author=ArtifactAuthor(),

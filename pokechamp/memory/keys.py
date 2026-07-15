@@ -29,7 +29,8 @@ def action_to_id(action: Any) -> Optional[str]:
     """Convert a parsed action to a stable typed ID.
 
     IDs are ``move:<id>``, ``move:<id>:tera``,
-    ``move:<id>:dynamax`` or ``switch:<species>``.  ``action`` may be the
+    ``move:<id>:dynamax``, ``switch:<species>`` or ``lead:<species>``.
+    ``action`` may be the
     parsed dict itself or the legacy ``str(dict)`` telemetry value.
     """
     if action is None:
@@ -57,7 +58,7 @@ def action_to_id(action: Any) -> Optional[str]:
         return None
     if isinstance(obj, str):
         raw = obj.strip()
-        if raw.startswith(("move:", "switch:")):
+        if raw.startswith(("move:", "switch:", "lead:")):
             return raw
         try:
             obj = ast.literal_eval(raw)
@@ -67,6 +68,9 @@ def action_to_id(action: Any) -> Optional[str]:
             return f"move:{target}" if target else None
     if not isinstance(obj, dict):
         return None
+    if obj.get("lead"):
+        target = normalize_species(str(obj["lead"]))
+        return f"lead:{target}" if target else None
     if obj.get("switch"):
         target = normalize_species(str(obj["switch"]))
         return f"switch:{target}" if target else None
@@ -120,6 +124,21 @@ def matchup_key(active_species: str, opp_active_species: str, fmt: str) -> str:
     ours = normalize_species(active_species)
     opp = normalize_species(opp_active_species)
     return f"ours:{ours}|opp:{opp}@{fmt}"
+
+
+def preview_matchup_key(
+    own_species: Sequence[str], opponent_species: Sequence[str], fmt: str
+) -> str:
+    """Directed, composition-level team-preview key.
+
+    Slot order is intentionally excluded from retrieval identity: the same
+    two compositions must retrieve the same lessons even when a packed team
+    lists its members in another order.  Direction remains explicit.
+    """
+
+    ours = "+".join(sorted(normalize_species(s) for s in own_species if s))
+    opponents = "+".join(sorted(normalize_species(s) for s in opponent_species if s))
+    return f"ours-team:{ours}|opp-team:{opponents}@{fmt}"
 
 
 def opponent_team_key(revealed_opp_species: Sequence[str], fmt: str) -> str:

@@ -442,6 +442,16 @@ class SequencedModel:
         return next(self.responses)
 
 
+class CapturingModel(SequencedModel):
+    def __init__(self, responses):
+        super().__init__(responses)
+        self.prompts = []
+
+    def invoke_json(self, system_prompt, user_prompt):
+        self.prompts.append((system_prompt, user_prompt))
+        return super().invoke_json(system_prompt, user_prompt)
+
+
 def test_failed_author_response_uses_new_durable_attempt_key(tmp_path):
     repository = SnapshotRepository(tmp_path / "snapshots")
     parent = _root(repository)
@@ -644,6 +654,68 @@ def test_model_judge_rejects_string_booleans_and_retains_raw(tmp_path):
     assert verdict.detail == "malformed judge response types"
     record = json.loads((store.root / "b3-attempt-1-0.json").read_text())
     assert record["raw_response"] == raw
+
+
+def test_model_b3_prompt_projects_away_future_transition(tmp_path):
+    identity = ModelIdentity(
+        backend="ollama:glm-5.1:cloud",
+        model_version="glm-5.1",
+        temperature=0.3,
+        prompt_hash="q" * 64,
+    )
+    model = CapturingModel(
+        [
+            json.dumps(
+                {
+                    "action_id": "lead:glimmora",
+                    "parse_valid": True,
+                    "legal": True,
+                    "helpful": True,
+                    "hard_harm": False,
+                    "detail": "source-only decision",
+                }
+            )
+        ]
+    )
+    judge = DurableModelReplayJudge(
+        model=model,
+        identity=identity,
+        response_store=DurableResponseStore(tmp_path / "responses", identity),
+    )
+    evidence = {
+        "preview-seg": {
+            "segment_id": "preview-seg",
+            "public_snapshot": {"decision_type": "lead", "turn": 0},
+            "legal_action_ids": ["lead:glimmora", "lead:dragapult"],
+            "proposed_action_id": "lead:dragapult",
+            "actual_action_id": "lead:glimmora",
+            "next_public_snapshot": {"opponent_active_species": "samurotthisui"},
+            "battle_outcome": "win",
+            "mistake": "hindsight annotation",
+            "correction": "hindsight correction",
+        }
+    }
+
+    verdict = judge.evaluate({"skill_id": "lead-skill"}, evidence, 0)
+
+    assert verdict.legal is True
+    prompt = json.loads(model.prompts[0][1])
+    projected = prompt["evidence"]["preview-seg"]
+    assert set(projected) == {
+        "segment_id",
+        "public_snapshot",
+        "legal_action_ids",
+    }
+    serialized = model.prompts[0][1]
+    for forbidden in (
+        "next_public_snapshot",
+        "battle_outcome",
+        "actual_action_id",
+        "proposed_action_id",
+        "hindsight annotation",
+        "samurotthisui",
+    ):
+        assert forbidden not in serialized
 
 
 def test_durable_model_response_detects_raw_tampering(tmp_path):

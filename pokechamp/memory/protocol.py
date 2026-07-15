@@ -569,6 +569,7 @@ class ProtocolRuntimeConfig:
     prompt_contract_files: tuple[str, ...] = (
         "pokechamp/agents/react_agent.py",
         "pokechamp/agents/common.py",
+        "pokechamp/langchain_player.py",
         "pokechamp/prompts.py",
     )
     showdown_dir: Path = Path("pokemon-showdown")
@@ -638,6 +639,7 @@ class ProtocolRuntimeConfig:
         expected_prompt_files = (
             "pokechamp/agents/react_agent.py",
             "pokechamp/agents/common.py",
+            "pokechamp/langchain_player.py",
             "pokechamp/prompts.py",
         )
         if self.prompt_contract_files != expected_prompt_files:
@@ -2439,6 +2441,9 @@ class AgenticSTSProtocolController:
             "max_tokens": self.runtime.player_max_tokens,
             "max_tool_calls": self.runtime.max_tool_calls,
             "enable_llm_lead_selection": self.runtime.enable_llm_lead_selection,
+            # Every registered arm is shadow/read_only and lead selection is
+            # mandatory, so preview retrieval/telemetry must be enabled.
+            "preview_memory_enabled": True,
             "battle_format": self.runtime.battle_format,
             "showdown_endpoint": (
                 f"http://{self.runtime.showdown_host}:{self.runtime.showdown_port}"

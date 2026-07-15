@@ -1127,6 +1127,9 @@ async def main():
                     "max_tokens": args.max_tokens,
                     "max_tool_calls": args.max_tool_calls,
                     "enable_llm_lead_selection": args.enable_llm_lead_selection,
+                    "preview_memory_enabled": (
+                        args.memory_mode != "off" and args.enable_llm_lead_selection
+                    ),
                     "battle_format": args.battle_format,
                     "showdown_endpoint": (
                         f"http://127.0.0.1:{effective_showdown_port}"
@@ -1152,6 +1155,7 @@ async def main():
                     "prompt_contract_hash": _source_contract_hash(
                         "pokechamp/agents/react_agent.py",
                         "pokechamp/agents/common.py",
+                        "pokechamp/langchain_player.py",
                         "pokechamp/prompts.py",
                     ),
                 },
@@ -1380,6 +1384,9 @@ async def main():
             "enable_showdown_oracle": args.enable_showdown_oracle,
             "oracle_backend": args.oracle_backend,
             "enable_llm_lead_selection": args.enable_llm_lead_selection,
+            "preview_memory_enabled": (
+                args.memory_mode != "off" and args.enable_llm_lead_selection
+            ),
             "critic_backend": args.critic_backend,
             "preview_backend": args.preview_backend,
             "plan_reconcile": (not args.disable_plan_reconcile),
@@ -1404,6 +1411,7 @@ async def main():
             "prompt_contract_hash": _source_contract_hash(
                 "pokechamp/agents/react_agent.py",
                 "pokechamp/agents/common.py",
+                "pokechamp/langchain_player.py",
                 "pokechamp/prompts.py",
             ),
             "llm_call_metric": "in_turn_graph_only_excludes_preview",
@@ -1480,6 +1488,7 @@ async def main():
         prompt_contract_hash = _source_contract_hash(
             "pokechamp/agents/react_agent.py",
             "pokechamp/agents/common.py",
+            "pokechamp/langchain_player.py",
             "pokechamp/prompts.py",
         )
         block_result = {

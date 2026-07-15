@@ -23,7 +23,7 @@ from .artifacts import (
 )
 from .models import Assignment, BattleArtifact, ReplayVerdict
 from .postbattle import ArtifactAuthor
-from .gates import hydrate_mistake_public_evidence
+from .gates import hydrate_mistake_public_evidence, project_source_evidence
 
 
 class AuthoringError(RuntimeError):
@@ -292,8 +292,12 @@ class DurableModelAuthor:
             "public_snapshot or next_public_snapshot in public_evidence_paths; give "
             "that segment high importance so it is retained. Never infer hidden "
             "item, ability, move, "
-            "or Tera. Do not emit counters, gate history, provenance, or experience "
-            "indices; those fields are system-owned."
+            "or Tera. A team-preview source has decision_type lead: its candidate "
+            "must use category lead and at least one pre-decision own/opponent "
+            "roster trigger. Never put the realized opponent lead, next state, or "
+            "battle outcome into a lead trigger or policy; those are retrospective "
+            "evidence only. Do not emit counters, gate history, provenance, or "
+            "experience indices; those fields are system-owned."
         )
         user = json.dumps(
             {
@@ -316,11 +320,15 @@ class DurableModelAuthor:
                     "candidate_skill_fields": {
                         "skill_id": "string",
                         "name": "string",
-                        "category": "string",
+                        "category": "combat, general, or lead",
                         "priority": "finite number",
                         "confidence": "finite number",
                         "status": "candidate",
-                        "trigger": "non-wildcard typed public trigger object",
+                        "trigger": (
+                            "non-wildcard typed public trigger object; lead requires "
+                            "requires_own_team_species and/or "
+                            "requires_opponent_team_species"
+                        ),
                         "policy": "string",
                         "content": "same policy string",
                         "evidence_decision_ids": ["exactly one annotated segment_id"],
@@ -428,9 +436,7 @@ class DurableModelAuthor:
             return None
         if not isinstance(candidate, Mapping):
             raise AuthoringError("candidate_skill must be an object or null")
-        result = dict(candidate)
-        result["provenance"] = self._provenance(artifact)
-        return result
+        return dict(candidate)
 
     def consolidate_guide(
         self,
@@ -466,6 +472,14 @@ class DurableModelAuthor:
                                 for key in (
                                     "active_species",
                                     "opponent_active_species",
+                                    "decision_type",
+                                    "preview_own_species",
+                                    "preview_opponent_species",
+                                    "preview_own_team",
+                                    "preview_opponent_team",
+                                    "revealed_opponent_species",
+                                    "opponent_team_key",
+                                    "matchup_key",
                                     "weather",
                                     "terrain",
                                     "own_hazards",
@@ -487,6 +501,7 @@ class DurableModelAuthor:
                                 for key in (
                                     "active_species",
                                     "opponent_active_species",
+                                    "revealed_opponent_species",
                                     "own_hazards",
                                     "opponent_hazards",
                                 )
@@ -587,8 +602,11 @@ class DurableModelReplayJudge:
             "policy. Return exact JSON with action_id, parse_valid, legal, helpful, "
             "hard_harm, detail. Select only a listed legal action."
         )
+        # Defense in depth: replay_b3_gate already projects this evidence,
+        # while direct callers must not be able to disclose a future state.
+        source_evidence = project_source_evidence(evidence)
         user = json.dumps(
-            {"candidate": dict(candidate), "evidence": dict(evidence)},
+            {"candidate": dict(candidate), "evidence": source_evidence},
             ensure_ascii=False,
             sort_keys=True,
         )
@@ -622,7 +640,7 @@ class DurableModelReplayJudge:
             )
         legal_actions = {
             str(action_id)
-            for segment in evidence.values()
+            for segment in source_evidence.values()
             if isinstance(segment, Mapping)
             for action_id in segment.get("legal_action_ids", ())
         }

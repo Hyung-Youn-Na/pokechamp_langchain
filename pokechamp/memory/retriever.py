@@ -125,10 +125,47 @@ def _team_overlap(ep_team_key: str, snap_team_key: str) -> float:
     return len(a & b) / len(a | b)
 
 
+def _normalized_species_set(values) -> frozenset[str]:
+    from .keys import normalize_species
+
+    if not isinstance(values, (list, tuple, set, frozenset)):
+        return frozenset()
+    return frozenset(
+        slug for slug in (normalize_species(str(value)) for value in values) if slug
+    )
+
+
+def _preview_roster_relevance(
+    ep: BattleEpisode, snapshot: BattleMemorySnapshot
+) -> float:
+    """Roster Jaccard against preview decision segments only."""
+
+    snap_own = _normalized_species_set(snapshot.preview_own_species)
+    snap_opp = _normalized_species_set(snapshot.preview_opponent_species)
+    if not snap_own or not snap_opp:
+        return 0.0
+    best = 0.0
+    for segment in ep.decision_segments:
+        public = segment.public_snapshot
+        if not isinstance(public, dict) or public.get("decision_type") != "lead":
+            continue
+        ep_own = _normalized_species_set(public.get("preview_own_species"))
+        ep_opp = _normalized_species_set(public.get("preview_opponent_species"))
+        if not ep_own or not ep_opp:
+            continue
+        intersection = len(snap_own & ep_own) + len(snap_opp & ep_opp)
+        union = len(snap_own | ep_own) + len(snap_opp | ep_opp)
+        if union:
+            best = max(best, intersection / union)
+    return best
+
+
 def _episode_relevance(ep: BattleEpisode, snapshot: BattleMemorySnapshot) -> float:
     """Typed relevance before importance/recency weighting."""
     if ep.battle_format != snapshot.battle_format:
         return 0.0
+    if snapshot.decision_type == "lead":
+        return _preview_roster_relevance(ep, snapshot)
     episode_keys = {ep.matchup_key}
     episode_keys.update(
         segment.matchup_key for segment in ep.decision_segments if segment.matchup_key
@@ -166,6 +203,7 @@ def _score_episode(
 # --------------------------------------------------------------------------- #
 def decision_type_to_category(decision_type: str) -> str:
     return {
+        "lead": "lead",
         "normal_move": "combat",
         "forced_switch": "combat",
         "pivot_reselect": "combat",

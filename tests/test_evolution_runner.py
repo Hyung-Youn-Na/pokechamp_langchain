@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from pokechamp.memory import build_preview_memory_snapshot, build_provenance
 from tests.memory_helpers import make_snapshot
 
 from pokechamp.memory.evolution.models import Assignment, RunnerPaths
@@ -21,6 +22,59 @@ from pokechamp.memory.evolution.snapshots import SnapshotRepository
 PLAYER_FP = "a" * 64
 OPPONENT_FP = "b" * 64
 MANIFEST_HASH = "c" * 64
+
+
+def _lead_snapshot(battle_tag: str, experience_index: int):
+    own_species = (
+        "Dragonite",
+        "Gholdengo",
+        "Great Tusk",
+        "Kingambit",
+        "Rillaboom",
+        "Slowking-Galar",
+    )
+    opponent_species = (
+        "Gliscor",
+        "Kingambit",
+        "Ogerpon-Wellspring",
+        "Raging Bolt",
+        "Samurott-Hisui",
+        "Zamazenta",
+    )
+
+    def own(species):
+        return SimpleNamespace(
+            species=species,
+            type_1=None,
+            type_2=None,
+            ability=None,
+            item=None,
+            moves={},
+            base_stats={},
+        )
+
+    def opponent(species):
+        return SimpleNamespace(
+            species=species,
+            type_1=None,
+            type_2=None,
+            possible_abilities=(),
+            base_stats={},
+        )
+
+    battle = SimpleNamespace(
+        battle_tag=battle_tag,
+        team={str(index): own(species) for index, species in enumerate(own_species)},
+        _teampreview_opponent_team=[opponent(species) for species in opponent_species],
+    )
+    return build_preview_memory_snapshot(
+        battle,
+        "gen9ou",
+        build_provenance(model="test"),
+        snapshot_id="lead-source",
+        timestamp=1.0,
+        experience_index=experience_index,
+    )
 
 
 def _descriptor(path: Path) -> dict:
@@ -108,6 +162,7 @@ def _fixture(tmp_path):
                 "5",
                 "--battle_format",
                 "gen9ou",
+                "--enable_llm_lead_selection",
             ),
         )
     )
@@ -130,6 +185,50 @@ def _envelope(tmp_path, parent, assignment, paths, *, rows=None, terminal_rows=N
         available_actions=(),
         experience_index=1,
     )
+    preview_system_prompt = "Choose the optimal lead and team order."
+    preview_user_prompt = """Your Team (choose the best lead):
+1. Dragonite (DRAGON/FLYING)
+2. Gholdengo (STEEL/GHOST)
+3. Great Tusk (GROUND/FIGHTING)
+4. Kingambit (DARK/STEEL)
+5. Rillaboom (GRASS)
+6. Slowking-Galar (POISON/PSYCHIC)
+
+Opponent's Team (species/types only - moves/items unknown):
+- Gliscor (GROUND/FLYING)
+"""
+    preview_prompt_hash = hashlib.sha256(
+        "\n\0\n".join((preview_system_prompt, preview_user_prompt)).encode("utf-8")
+    ).hexdigest()
+    lead = _lead_snapshot("battle-1", 1)
+    lead_row = {
+        "battle_tag": "battle-1",
+        "battle_format": "gen9ou",
+        "turn": 0,
+        "decision_index": 0,
+        "decision_type": "lead",
+        "experience_index": 1,
+        "memory_mode": "read_only",
+        "memory_layers": "both",
+        "snapshot_id": lead.snapshot_id,
+        "snapshot_fingerprint": lead.fingerprint(),
+        "snapshot": lead.to_dict(),
+        "actual_action_id": "lead:dragonite",
+        "proposed_action_id": "lead:dragonite",
+        "legal": True,
+        "parse_valid": True,
+        "fallback_used": False,
+        "fallback_reason": "",
+        "legal_action_count": 6,
+        "prompt_hash": preview_prompt_hash,
+        "raw_action": "{'lead': 'dragonite'}",
+        "action_chosen": '{"lead":"dragonite"}',
+        "retrieved_skill_ids": [],
+        "retrieved_episode_ids": [],
+        "guide_id": None,
+        "estimated_tokens": 0,
+        "failopen": False,
+    }
     default_rows = [
         {
             "battle_tag": "battle-1",
@@ -148,7 +247,8 @@ def _envelope(tmp_path, parent, assignment, paths, *, rows=None, terminal_rows=N
             "raw_action": {"move": "earthquake"},
             "retrieved_skill_ids": ["probation-1"],
             "retrieved_episode_ids": ["episode-1"],
-        }
+        },
+        lead_row,
     ]
     default_terminal = [
         {
@@ -188,6 +288,54 @@ def _envelope(tmp_path, parent, assignment, paths, *, rows=None, terminal_rows=N
             }
         ],
     )
+    attempt_usage = [
+        {
+            "attempt": 1,
+            "prompt_tokens": 10,
+            "completion_tokens": 5,
+            "response_empty": False,
+            "error_type": None,
+            "provider_model": "glm-5.1",
+            "endpoint_mode": "local_client",
+        }
+    ]
+    preview_row = {
+        "battle_tag": "battle-1",
+        "status": "llm_ok",
+        "order": "123456",
+        "response": '{"team_order":"123456"}',
+        "system_prompt": preview_system_prompt,
+        "user_prompt": preview_user_prompt,
+        "attempt_count": 1,
+        "attempt_usage": attempt_usage,
+        "memory_decision": {
+            "snapshot_id": lead.snapshot_id,
+            "snapshot_fingerprint": lead.fingerprint(),
+            "decision_type": "lead",
+            "prompt_hash": preview_prompt_hash,
+            "proposed_action_id": "lead:dragonite",
+            "actual_action_id": "lead:dragonite",
+            "legal_action_ids": list(lead.available_actions),
+            "memory_telemetry": {
+                "snapshot_id": lead.snapshot_id,
+                "decision_type": "lead",
+                "estimated_tokens": 0,
+                "retrieved_estimated_tokens": 0,
+                "retrieval_latency_ms": 0.1,
+                "failopen": False,
+                "mode": "read_only",
+                "layers": "both",
+                "injected": True,
+                "l4_episode_count": 0,
+                "l5_skill_count": 0,
+                "guide_hit": False,
+                "skill_ids": [],
+                "episode_ids": [],
+                "guide_id": None,
+            },
+        },
+    }
+    _write_jsonl(preview_path, [preview_row])
     envelope = {
         "schema": "pokechamp-evolution-battle-result-v1",
         "assignment_id": assignment.assignment_id,
@@ -200,7 +348,8 @@ def _envelope(tmp_path, parent, assignment, paths, *, rows=None, terminal_rows=N
             "temperature": 0.3,
             "max_tokens": 8192,
             "max_tool_calls": 5,
-            "enable_llm_lead_selection": False,
+            "enable_llm_lead_selection": True,
+            "preview_memory_enabled": True,
             "battle_format": "gen9ou",
             "seed": 42,
             "team_manifest_hash": f"sha256:{MANIFEST_HASH}",
@@ -239,6 +388,13 @@ def _envelope(tmp_path, parent, assignment, paths, *, rows=None, terminal_rows=N
                 "memory_decisions_total": len(default_rows if rows is None else rows)
             },
             "llm_calls": 1,
+            "preview_status": "llm_ok",
+            "preview_retry": {
+                "attempt_count": 1,
+                "attempt_usage": attempt_usage,
+            },
+            "preview_usage_complete": True,
+            "token_accounting_verified": True,
         },
         "artifacts": {
             "log_dir": str(paths.log_dir.resolve()),
@@ -246,7 +402,7 @@ def _envelope(tmp_path, parent, assignment, paths, *, rows=None, terminal_rows=N
             "terminal_jsonl": _descriptor(terminal_path),
             "langgraph_llm_log": _descriptor(llm_path),
             "langgraph_tool_log": _absent_descriptor(tool_path),
-            "preview_llm_log": _absent_descriptor(preview_path),
+            "preview_llm_log": _descriptor(preview_path),
         },
     }
     paths.result_path.parent.mkdir(parents=True, exist_ok=True)
@@ -260,8 +416,12 @@ def test_nested_result_hydrates_rich_transitions_and_command_contract(tmp_path):
 
     artifact = runner.read_result(paths.result_path, assignment)
     assert artifact.outcome == "win"
-    assert artifact.decision_segments[0]["actual_action_id"] == "move:earthquake"
+    assert artifact.decision_segments[0]["actual_action_id"] == "lead:dragonite"
     assert artifact.decision_segments[0]["next_public_snapshot"]["snapshot_id"] == (
+        "source"
+    )
+    assert artifact.decision_segments[1]["actual_action_id"] == "move:earthquake"
+    assert artifact.decision_segments[1]["next_public_snapshot"]["snapshot_id"] == (
         "terminal"
     )
     assert artifact.skill_exposures == (
@@ -383,59 +543,48 @@ def test_hydrator_requires_complete_local_preview_before_postrun(tmp_path):
     parent, assignment, paths, runner = _fixture(tmp_path)
     envelope, _rows, _terminals = _envelope(tmp_path, parent, assignment, paths)
     preview_path = paths.log_dir / "preview_llm_log.jsonl"
-    attempt_usage = [
-        {
-            "attempt": 1,
-            "prompt_tokens": 10,
-            "completion_tokens": 5,
-            "response_empty": False,
-            "error_type": None,
-            "provider_model": "glm-5.1",
-            "endpoint_mode": "local_client",
-        }
-    ]
-    preview_row = {
-        "battle_tag": "battle-1",
-        "status": "llm_ok",
-        "order": "123456",
-        "response": '{"team_order":"123456"}',
-        "user_prompt": "Choose a lead from the public team preview.",
-        "attempt_count": 1,
-        "attempt_usage": attempt_usage,
-    }
-    _write_jsonl(preview_path, [preview_row])
-    envelope["config"]["enable_llm_lead_selection"] = True
-    envelope["battle"].update(
-        {
-            "preview_status": "llm_ok",
-            "preview_retry": {
-                "attempt_count": 1,
-                "attempt_usage": attempt_usage,
-            },
-            "preview_usage_complete": True,
-            "token_accounting_verified": True,
-        }
-    )
-    envelope["artifacts"]["preview_llm_log"] = _descriptor(preview_path)
-    paths.result_path.write_text(json.dumps(envelope), encoding="utf-8")
-    preview_runner = SubprocessBattleRunner(
-        replace(
-            runner.config,
-            base_args=runner.config.base_args + ("--enable_llm_lead_selection",),
-        )
-    )
+    assert runner.read_result(paths.result_path, assignment).battle_tag == "battle-1"
 
-    assert preview_runner.read_result(paths.result_path, assignment).battle_tag == (
-        "battle-1"
-    )
-
+    preview_row = json.loads(preview_path.read_text(encoding="utf-8"))
     preview_row["attempt_usage"][0]["endpoint_mode"] = "direct_api"
     _write_jsonl(preview_path, [preview_row])
     envelope["battle"]["preview_retry"]["attempt_usage"] = preview_row["attempt_usage"]
     envelope["artifacts"]["preview_llm_log"] = _descriptor(preview_path)
     paths.result_path.write_text(json.dumps(envelope), encoding="utf-8")
     with pytest.raises(RunnerContractError, match="preview provider telemetry"):
-        preview_runner.read_result(paths.result_path, assignment)
+        runner.read_result(paths.result_path, assignment)
+
+
+@pytest.mark.parametrize(
+    ("mutation", "match"),
+    [
+        ("marker", "preview-memory marker"),
+        ("prompt_hash", "prompt hash cross-check"),
+        ("order", "final order cross-check"),
+        ("hits", "memory context cross-check"),
+    ],
+)
+def test_hydrator_rejects_preview_memory_contract_mismatch(tmp_path, mutation, match):
+    parent, assignment, paths, runner = _fixture(tmp_path)
+    envelope, _rows, _terminals = _envelope(tmp_path, parent, assignment, paths)
+    if mutation == "marker":
+        envelope["config"]["preview_memory_enabled"] = False
+    else:
+        preview_path = paths.log_dir / "preview_llm_log.jsonl"
+        preview_row = json.loads(preview_path.read_text(encoding="utf-8"))
+        if mutation == "prompt_hash":
+            preview_row["memory_decision"]["prompt_hash"] = "0" * 64
+        elif mutation == "order":
+            preview_row["order"] = "213456"
+            preview_row["response"] = '{"team_order":"213456"}'
+        else:
+            preview_row["memory_decision"]["memory_telemetry"]["l5_skill_count"] = 1
+        _write_jsonl(preview_path, [preview_row])
+        envelope["artifacts"]["preview_llm_log"] = _descriptor(preview_path)
+    paths.result_path.write_text(json.dumps(envelope), encoding="utf-8")
+
+    with pytest.raises(RunnerContractError, match=match):
+        runner.read_result(paths.result_path, assignment)
 
 
 @pytest.mark.parametrize(
@@ -459,7 +608,7 @@ def test_hydrator_rejects_tag_duplicate_count_and_terminal_format(
     elif mutation == "duplicate":
         rows.append(dict(rows[0]))
     elif mutation == "count":
-        envelope["battle"]["memory"]["memory_decisions_total"] = 2
+        envelope["battle"]["memory"]["memory_decisions_total"] = 3
     elif mutation == "terminal_format":
         terminals[0] = {
             **terminals[0],

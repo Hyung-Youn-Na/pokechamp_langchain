@@ -16,6 +16,7 @@ from ..evaluation import (
     REGISTERED_LLM_ENDPOINT_MODE,
     REGISTERED_LLM_PROVIDER_MODEL,
 )
+from ..keys import normalize_species
 from .artifacts import fsync_directory, read_json
 from .models import Assignment, BattleArtifact, RunnerPaths
 from .snapshots import SnapshotRepository
@@ -345,6 +346,154 @@ class SubprocessBattleRunner:
             if character.isalnum()
         )
 
+    @staticmethod
+    def _lead_roster_from_preview_prompt(user_prompt: str) -> tuple[str, ...] | None:
+        own_marker = "Your Team (choose the best lead):"
+        opponent_marker = "Opponent's Team (species/types only - moves/items unknown):"
+        start = user_prompt.rfind(own_marker)
+        if start < 0:
+            return None
+        start += len(own_marker)
+        end = user_prompt.find(opponent_marker, start)
+        if end < 0:
+            return None
+        indexed_species: dict[str, str] = {}
+        for raw_line in user_prompt[start:end].splitlines():
+            line = raw_line.strip()
+            if (
+                len(line) < 4
+                or line[0] not in "123456"
+                or not line.startswith(f"{line[0]}. ")
+            ):
+                continue
+            species, separator, _details = line[3:].partition(" (")
+            canonical = normalize_species(species) if separator else ""
+            if not canonical or line[0] in indexed_species:
+                return None
+            indexed_species[line[0]] = canonical
+        if set(indexed_species) != set("123456"):
+            return None
+        return tuple(indexed_species[str(index)] for index in range(1, 7))
+
+    @classmethod
+    def _lead_action_from_preview_prompt(
+        cls, user_prompt: str, order: Any
+    ) -> str | None:
+        if not isinstance(order, str) or len(order) != 6 or set(order) != set("123456"):
+            return None
+        roster = cls._lead_roster_from_preview_prompt(user_prompt)
+        if roster is None:
+            return None
+        return f"lead:{roster[int(order[0]) - 1]}"
+
+    @classmethod
+    def _validate_preview_memory_decision(
+        cls,
+        *,
+        preview: Mapping[str, Any],
+        lead_decision: Mapping[str, Any],
+        config: Mapping[str, Any],
+    ) -> None:
+        system_prompt = preview.get("system_prompt")
+        user_prompt = preview.get("user_prompt")
+        if (
+            not isinstance(system_prompt, str)
+            or not system_prompt
+            or not isinstance(user_prompt, str)
+            or not user_prompt
+        ):
+            raise RunnerContractError("preview system/user prompt is incomplete")
+        expected_prompt_hash = hashlib.sha256(
+            "\n\0\n".join((system_prompt, user_prompt)).encode("utf-8")
+        ).hexdigest()
+        memory_decision = preview.get("memory_decision")
+        if not isinstance(memory_decision, Mapping):
+            raise RunnerContractError("preview memory decision is missing")
+        snapshot = lead_decision.get("snapshot")
+        if not isinstance(snapshot, Mapping) or not isinstance(
+            snapshot.get("available_actions"), list
+        ):
+            raise RunnerContractError("preview lead snapshot is malformed")
+        legal_action_ids = snapshot["available_actions"]
+        prompt_roster = cls._lead_roster_from_preview_prompt(user_prompt)
+        snapshot_roster = snapshot.get("preview_own_species")
+        if (
+            prompt_roster is None
+            or not isinstance(snapshot_roster, list)
+            or prompt_roster
+            != tuple(normalize_species(species) for species in snapshot_roster)
+        ):
+            raise RunnerContractError("preview roster cross-check failed")
+        exact_fields = {
+            "snapshot_id": lead_decision.get("snapshot_id"),
+            "snapshot_fingerprint": lead_decision.get("snapshot_fingerprint"),
+            "decision_type": "lead",
+            "proposed_action_id": lead_decision.get("proposed_action_id"),
+            "actual_action_id": lead_decision.get("actual_action_id"),
+            "legal_action_ids": legal_action_ids,
+        }
+        if any(
+            memory_decision.get(field) != expected
+            for field, expected in exact_fields.items()
+        ):
+            raise RunnerContractError("preview memory decision cross-check failed")
+        if (
+            lead_decision.get("decision_type") != "lead"
+            or lead_decision.get("prompt_hash") != expected_prompt_hash
+            or memory_decision.get("prompt_hash") != expected_prompt_hash
+        ):
+            raise RunnerContractError("preview prompt hash cross-check failed")
+        actual_action = lead_decision.get("actual_action_id")
+        if (
+            not isinstance(actual_action, str)
+            or not actual_action.startswith("lead:")
+            or actual_action != lead_decision.get("proposed_action_id")
+            or actual_action not in legal_action_ids
+            or any(
+                not isinstance(action_id, str) or not action_id.startswith("lead:")
+                for action_id in legal_action_ids
+            )
+        ):
+            raise RunnerContractError("preview lead action cross-check failed")
+        if (
+            cls._lead_action_from_preview_prompt(user_prompt, preview.get("order"))
+            != actual_action
+        ):
+            raise RunnerContractError("preview final order cross-check failed")
+        memory_telemetry = memory_decision.get("memory_telemetry")
+        if not isinstance(memory_telemetry, Mapping):
+            raise RunnerContractError("preview memory context is missing")
+        telemetry_fields = {
+            "snapshot_id": lead_decision.get("snapshot_id"),
+            "decision_type": "lead",
+            "mode": config.get("memory_mode"),
+            "layers": config.get("memory_layers"),
+            "injected": config.get("memory_mode") == "read_only",
+            "estimated_tokens": lead_decision.get("estimated_tokens"),
+            "skill_ids": lead_decision.get("retrieved_skill_ids"),
+            "episode_ids": lead_decision.get("retrieved_episode_ids"),
+            "guide_id": lead_decision.get("guide_id"),
+            "failopen": lead_decision.get("failopen"),
+            "l4_episode_count": len(lead_decision.get("retrieved_episode_ids") or ()),
+            "l5_skill_count": len(lead_decision.get("retrieved_skill_ids") or ()),
+            "guide_hit": lead_decision.get("guide_id") is not None,
+        }
+        if any(
+            memory_telemetry.get(field) != expected
+            for field, expected in telemetry_fields.items()
+        ):
+            raise RunnerContractError("preview memory context cross-check failed")
+        retrieved_tokens = memory_telemetry.get("retrieved_estimated_tokens")
+        estimated_tokens = memory_telemetry.get("estimated_tokens")
+        if (
+            type(retrieved_tokens) is not int
+            or retrieved_tokens < 0
+            or type(estimated_tokens) is not int
+            or estimated_tokens < 0
+            or retrieved_tokens < estimated_tokens
+        ):
+            raise RunnerContractError("preview memory token context is malformed")
+
     @classmethod
     def _validate_prompt_telemetry(
         cls,
@@ -374,6 +523,21 @@ class SubprocessBattleRunner:
             for identity, row in decisions.items()
             if not cls._is_deterministic_decision(row)
         }
+        lead_decisions = {
+            identity: row
+            for identity, row in decisions.items()
+            if row.get("decision_type") == "lead"
+        }
+        in_turn_nondeterministic = {
+            identity: row
+            for identity, row in nondeterministic.items()
+            if row.get("decision_type") != "lead"
+        }
+        preview_memory_enabled = config.get("preview_memory_enabled") is True
+        if len(lead_decisions) != int(preview_memory_enabled):
+            raise RunnerContractError(
+                "preview lead decision telemetry cardinality mismatch"
+            )
 
         in_turn_calls = cls._exact_int(battle.get("llm_calls"), "LLM call count")
         if in_turn_calls < 0:
@@ -394,7 +558,7 @@ class SubprocessBattleRunner:
         seen_tool_call_ids: set[str] = set()
         for row in llm_rows:
             identity = cls._decision_identity(row)
-            if identity is None or identity not in nondeterministic:
+            if identity is None or identity not in in_turn_nondeterministic:
                 raise RunnerContractError("LLM telemetry decision identity mismatch")
             call_index = cls._exact_int(
                 row.get("llm_call_in_turn"), "LLM call-in-turn index"
@@ -439,7 +603,7 @@ class SubprocessBattleRunner:
                 seen_tool_call_ids.add(tool_call_id)
                 expected_tools[(*identity, tool_call_id)] = call
 
-        for identity, decision in nondeterministic.items():
+        for identity, decision in in_turn_nondeterministic.items():
             joined = by_identity.get(identity, ())
             if not joined:
                 raise RunnerContractError("decision has no durable original prompt")
@@ -487,7 +651,7 @@ class SubprocessBattleRunner:
             if row.get("schema") != "pokechamp-langgraph-tool-resolution-v1":
                 raise RunnerContractError("tool resolution schema mismatch")
             identity = cls._decision_identity(row)
-            if identity is None or identity not in nondeterministic:
+            if identity is None or identity not in in_turn_nondeterministic:
                 raise RunnerContractError("tool telemetry decision identity mismatch")
             call = row.get("tool_call")
             if not isinstance(call, Mapping):
@@ -578,6 +742,20 @@ class SubprocessBattleRunner:
                     or attempt.get("endpoint_mode") != REGISTERED_LLM_ENDPOINT_MODE
                 ):
                     raise RunnerContractError("preview provider telemetry mismatch")
+            if preview_memory_enabled:
+                if row.get("status") != "llm_ok":
+                    raise RunnerContractError(
+                        "preview memory decision requires successful lead selection"
+                    )
+                cls._validate_preview_memory_decision(
+                    preview=row,
+                    lead_decision=next(iter(lead_decisions.values())),
+                    config=config,
+                )
+            elif row.get("memory_decision") is not None:
+                raise RunnerContractError(
+                    "preview memory decision present while marker is disabled"
+                )
         if preview_required and (
             battle.get("preview_usage_complete") is not True
             or battle.get("token_accounting_verified") is not True
@@ -606,6 +784,18 @@ class SubprocessBattleRunner:
             raise RunnerContractError("terminal public state was not recorded")
         if config.get("memory_mode") != "read_only":
             raise RunnerContractError("evolution battle did not use read-only memory")
+        if config.get("enable_llm_lead_selection") is not True:
+            raise RunnerContractError("evolution battle disabled LLM lead selection")
+        expected_preview_memory = (
+            config.get("memory_mode") != "off"
+            and config.get("enable_llm_lead_selection") is True
+        )
+        if (
+            type(config.get("preview_memory_enabled")) is not bool
+            or config.get("preview_memory_enabled") is not expected_preview_memory
+            or expected_preview_memory is not True
+        ):
+            raise RunnerContractError("evolution preview-memory marker mismatch")
         if config.get("backend") != REGISTERED_LLM_BACKEND:
             raise RunnerContractError("evolution battle backend mismatch")
         if config.get("llm_endpoint_mode") != REGISTERED_LLM_ENDPOINT_MODE:
@@ -929,6 +1119,9 @@ class SubprocessBattleRunner:
             "--enable_llm_lead_selection"
         ):
             raise RunnerContractError("result gameplay configuration mismatch")
+        expected_preview_memory = self._base_arg_present("--enable_llm_lead_selection")
+        if config.get("preview_memory_enabled") is not expected_preview_memory:
+            raise RunnerContractError("result preview-memory marker mismatch")
         artifact = self._from_envelope(value, path, assignment)
         if artifact.assignment_id != assignment.assignment_id:
             raise RunnerContractError("runner result assignment mismatch")

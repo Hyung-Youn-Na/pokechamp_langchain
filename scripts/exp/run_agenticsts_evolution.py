@@ -165,6 +165,7 @@ def _build_controller(args: argparse.Namespace) -> AgenticSTSProtocolController:
     contract_files = (
         "pokechamp/agents/react_agent.py",
         "pokechamp/agents/common.py",
+        "pokechamp/langchain_player.py",
         "pokechamp/prompts.py",
     )
     author_backend = args.author_backend or args.player_backend

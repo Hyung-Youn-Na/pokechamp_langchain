@@ -556,6 +556,7 @@ class _FakeFrozen:
                     "enable_llm_lead_selection": self.fixture[
                         "runtime"
                     ].enable_llm_lead_selection,
+                    "preview_memory_enabled": True,
                     "battle_format": "gen9ou",
                     "showdown_endpoint": "http://127.0.0.1:8000",
                     "llm_endpoint_mode": "local_client",
@@ -697,6 +698,7 @@ def _normalizer(job: Mapping[str, Any], envelope: Mapping[str, Any]) -> dict[str
     row = dict(job)
     row.update(battle)
     row.update({field: 0 for field in HARD_FAILURE_FIELDS})
+    row["preview_memory_enabled"] = envelope["config"]["preview_memory_enabled"]
     row["store_mutation_count"] = int(
         battle["memory_store_hash_start"] != battle["memory_store_hash_end"]
     )
@@ -752,6 +754,7 @@ def test_complete_protocol_groups_n10_chains_snapshots_and_renders_all_commands(
     summary = controller.run()
 
     assert len(rendered) == 317
+    assert "pokechamp/langchain_player.py" in fixture["runtime"].prompt_contract_files
     assert sum(len(record["job_ids"]) for record in rendered) == 326
     assert rendered[1]["job_ids"] == [f"job-{index:04d}" for index in range(2, 12)]
     assert rendered[1]["command"][rendered[1]["command"].index("--N") + 1] == "10"

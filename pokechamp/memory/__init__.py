@@ -33,6 +33,7 @@ from .config import (
     MEMORY_TOTAL_TOKEN_CEILING,
     MEMORY_FORMAT,
     MemoryLayers,
+    PREVIEW_PUBLIC_INFO_MASK,
     SCHEMA_VERSION,
 )
 from .keys import (
@@ -45,6 +46,7 @@ from .keys import (
     normalize_action_target,
     normalize_species,
     opponent_team_key,
+    preview_matchup_key,
     turn_bucket,
 )
 from .models import (
@@ -69,9 +71,14 @@ from .public_info import (
     PUBLIC_BATTLE_FIELDS,
     FORBIDDEN_BATTLE_FIELDS,
     PublicInfoMask,
+    PREVIEW_OPPONENT_DESCRIPTOR_FIELDS,
+    PREVIEW_OWN_DESCRIPTOR_FIELDS,
     assert_no_oracle_fields,
     pokemon_full_info,
     sanitize_opponent_pokemon,
+    sanitize_preview_opponent_pokemon,
+    sanitize_preview_own_pokemon,
+    validate_preview_descriptor,
 )
 from .retriever import (
     decision_type_to_category,
@@ -87,6 +94,7 @@ from .service import (
     MemoryMode,
     NullBattleMemoryService,
     build_memory_snapshot,
+    build_preview_memory_snapshot,
     build_provenance,
     open_read_only_memory_service,
 )
@@ -136,6 +144,7 @@ __all__ = [
     "SCHEMA_VERSION",
     "MEMORY_FORMAT",
     "MemoryLayers",
+    "PREVIEW_PUBLIC_INFO_MASK",
     # models
     "Provenance",
     "BattleMemorySnapshot",
@@ -157,12 +166,18 @@ __all__ = [
     "PUBLIC_BATTLE_FIELDS",
     "FORBIDDEN_BATTLE_FIELDS",
     "OracleLeakError",
+    "PREVIEW_OWN_DESCRIPTOR_FIELDS",
+    "PREVIEW_OPPONENT_DESCRIPTOR_FIELDS",
     "sanitize_opponent_pokemon",
+    "sanitize_preview_own_pokemon",
+    "sanitize_preview_opponent_pokemon",
+    "validate_preview_descriptor",
     "pokemon_full_info",
     "assert_no_oracle_fields",
     # keys
     "classify_decision_type",
     "matchup_key",
+    "preview_matchup_key",
     "action_to_id",
     "normalize_action_target",
     "opponent_team_key",
@@ -199,6 +214,7 @@ __all__ = [
     "open_read_only_memory_service",
     "build_provenance",
     "build_memory_snapshot",
+    "build_preview_memory_snapshot",
     # validation (Phase B)
     "EXTRACTOR_VERSION",
     "assert_snapshot_no_oracle",

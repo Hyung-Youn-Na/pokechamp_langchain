@@ -19,6 +19,7 @@ from statistics import NormalDist
 from typing import Any, Mapping, Sequence
 
 from .config import MEMORY_TOTAL_TOKEN_CEILING
+from .keys import normalize_species
 from .models import BattleMemorySnapshot
 from .validation import assert_snapshot_no_oracle
 
@@ -75,6 +76,7 @@ REQUIRED_HOLDOUT_FIELDS = {
     "json_parse_failures",
     "action_fallbacks",
     "memory_snapshot_hash",
+    "preview_memory_enabled",
     *HARD_FAILURE_FIELDS,
 }
 
@@ -772,6 +774,157 @@ def _action_target(action_id: Any) -> str:
     return "".join(char for char in parts[1].lower() if char.isalnum())
 
 
+def _lead_roster_from_preview_prompt(user_prompt: str) -> tuple[str, ...] | None:
+    """Recover the ordered canonical own roster from the actual prompt."""
+    own_marker = "Your Team (choose the best lead):"
+    opponent_marker = "Opponent's Team (species/types only - moves/items unknown):"
+    start = user_prompt.rfind(own_marker)
+    if start < 0:
+        return None
+    start += len(own_marker)
+    end = user_prompt.find(opponent_marker, start)
+    if end < 0:
+        return None
+    indexed_species: dict[str, str] = {}
+    for raw_line in user_prompt[start:end].splitlines():
+        line = raw_line.strip()
+        if (
+            len(line) < 4
+            or line[0] not in "123456"
+            or not line.startswith(f"{line[0]}. ")
+        ):
+            continue
+        species, separator, _details = line[3:].partition(" (")
+        canonical = normalize_species(species) if separator else ""
+        if not canonical or line[0] in indexed_species:
+            return None
+        indexed_species[line[0]] = canonical
+    if set(indexed_species) != set("123456"):
+        return None
+    return tuple(indexed_species[str(index)] for index in range(1, 7))
+
+
+def _lead_action_from_preview_prompt(user_prompt: str, order: Any) -> str | None:
+    """Resolve the first order digit against the durable own-roster prompt."""
+    if not isinstance(order, str) or len(order) != 6 or set(order) != set("123456"):
+        return None
+    roster = _lead_roster_from_preview_prompt(user_prompt)
+    if roster is None:
+        return None
+    return f"lead:{roster[int(order[0]) - 1]}"
+
+
+def _preview_memory_crosscheck_failures(
+    preview: Mapping[str, Any],
+    lead_decision: Mapping[str, Any],
+    config: Mapping[str, Any],
+) -> int:
+    """Cross-check the preview request, selected lead, and memory telemetry."""
+    failures = 0
+    system_prompt = preview.get("system_prompt")
+    user_prompt = preview.get("user_prompt")
+    if (
+        not isinstance(system_prompt, str)
+        or not system_prompt
+        or not isinstance(user_prompt, str)
+        or not user_prompt
+    ):
+        return 1
+    expected_prompt_hash = hashlib.sha256(
+        "\n\0\n".join((system_prompt, user_prompt)).encode("utf-8")
+    ).hexdigest()
+    memory_decision = preview.get("memory_decision")
+    if not isinstance(memory_decision, Mapping):
+        return failures + 1
+
+    snapshot = lead_decision.get("snapshot")
+    if not isinstance(snapshot, Mapping):
+        return failures + 1
+    legal_action_ids = snapshot.get("available_actions")
+    if not isinstance(legal_action_ids, list):
+        return failures + 1
+    prompt_roster = _lead_roster_from_preview_prompt(user_prompt)
+    snapshot_roster = snapshot.get("preview_own_species")
+    if (
+        prompt_roster is None
+        or not isinstance(snapshot_roster, list)
+        or prompt_roster
+        != tuple(normalize_species(species) for species in snapshot_roster)
+    ):
+        failures += 1
+
+    exact_fields = {
+        "snapshot_id": lead_decision.get("snapshot_id"),
+        "snapshot_fingerprint": lead_decision.get("snapshot_fingerprint"),
+        "decision_type": "lead",
+        "prompt_hash": lead_decision.get("prompt_hash"),
+        "proposed_action_id": lead_decision.get("proposed_action_id"),
+        "actual_action_id": lead_decision.get("actual_action_id"),
+        "legal_action_ids": legal_action_ids,
+    }
+    failures += sum(
+        memory_decision.get(field) != expected
+        for field, expected in exact_fields.items()
+    )
+    if (
+        lead_decision.get("decision_type") != "lead"
+        or lead_decision.get("prompt_hash") != expected_prompt_hash
+        or memory_decision.get("prompt_hash") != expected_prompt_hash
+    ):
+        failures += 1
+    actual_action = lead_decision.get("actual_action_id")
+    if (
+        not isinstance(actual_action, str)
+        or not actual_action.startswith("lead:")
+        or actual_action != lead_decision.get("proposed_action_id")
+        or actual_action not in legal_action_ids
+        or any(
+            not isinstance(action_id, str) or not action_id.startswith("lead:")
+            for action_id in legal_action_ids
+        )
+    ):
+        failures += 1
+    if (
+        _lead_action_from_preview_prompt(user_prompt, preview.get("order"))
+        != actual_action
+    ):
+        failures += 1
+
+    memory_telemetry = memory_decision.get("memory_telemetry")
+    if not isinstance(memory_telemetry, Mapping):
+        return failures + 1
+    telemetry_fields = {
+        "snapshot_id": lead_decision.get("snapshot_id"),
+        "decision_type": "lead",
+        "mode": config.get("memory_mode"),
+        "layers": config.get("memory_layers"),
+        "injected": config.get("memory_mode") == "read_only",
+        "estimated_tokens": lead_decision.get("estimated_tokens"),
+        "skill_ids": lead_decision.get("retrieved_skill_ids"),
+        "episode_ids": lead_decision.get("retrieved_episode_ids"),
+        "guide_id": lead_decision.get("guide_id"),
+        "failopen": lead_decision.get("failopen"),
+        "l4_episode_count": len(lead_decision.get("retrieved_episode_ids") or ()),
+        "l5_skill_count": len(lead_decision.get("retrieved_skill_ids") or ()),
+        "guide_hit": lead_decision.get("guide_id") is not None,
+    }
+    failures += sum(
+        memory_telemetry.get(field) != expected
+        for field, expected in telemetry_fields.items()
+    )
+    retrieved_tokens = memory_telemetry.get("retrieved_estimated_tokens")
+    estimated_tokens = memory_telemetry.get("estimated_tokens")
+    if (
+        type(retrieved_tokens) is not int
+        or retrieved_tokens < 0
+        or type(estimated_tokens) is not int
+        or estimated_tokens < 0
+        or retrieved_tokens < estimated_tokens
+    ):
+        failures += 1
+    return failures
+
+
 def _prompt_telemetry_audit(
     battle: Mapping[str, Any],
     artifacts: Mapping[str, Any],
@@ -779,6 +932,8 @@ def _prompt_telemetry_audit(
     *,
     provider_model: str,
     endpoint_mode: str,
+    preview_memory_enabled: bool,
+    config: Mapping[str, Any],
 ) -> dict[str, int]:
     """Join durable prompts/responses/tools to every LLM-authored decision."""
     failures = 0
@@ -792,6 +947,18 @@ def _prompt_telemetry_audit(
         for identity, row in identities.items()
         if not _is_deterministic_decision(row)
     }
+    lead_decisions = {
+        identity: row
+        for identity, row in identities.items()
+        if row.get("decision_type") == "lead"
+    }
+    in_turn_nondeterministic = {
+        identity: row
+        for identity, row in nondeterministic.items()
+        if row.get("decision_type") != "lead"
+    }
+    if len(lead_decisions) != int(preview_memory_enabled):
+        failures += 1
     battle_tag = battle.get("battle_tag")
 
     for label in (
@@ -818,7 +985,7 @@ def _prompt_telemetry_audit(
     llm_call_ids: set[tuple[tuple[str, int, int], int]] = set()
     for row in llm_rows:
         identity = _decision_identity(row)
-        if identity is None or identity not in nondeterministic:
+        if identity is None or identity not in in_turn_nondeterministic:
             failures += 1
             continue
         llm_by_identity.setdefault(identity, []).append(row)
@@ -850,7 +1017,7 @@ def _prompt_telemetry_audit(
         ):
             failures += 1
 
-    for identity, decision in nondeterministic.items():
+    for identity, decision in in_turn_nondeterministic.items():
         prompt_hash = decision.get("prompt_hash")
         if (
             not isinstance(prompt_hash, str)
@@ -932,7 +1099,7 @@ def _prompt_telemetry_audit(
             failures += 1
             continue
         identity = _decision_identity(row)
-        if identity is None or identity not in nondeterministic:
+        if identity is None or identity not in in_turn_nondeterministic:
             failures += 1
             continue
         call = row.get("tool_call")
@@ -1051,6 +1218,12 @@ def _prompt_telemetry_audit(
             )
             if not isinstance(order, str) or not order or order not in evidence:
                 failures += 1
+        if preview_memory_enabled and len(lead_decisions) == 1:
+            if row.get("status") != "llm_ok":
+                failures += 1
+            failures += _preview_memory_crosscheck_failures(
+                row, next(iter(lead_decisions.values())), config
+            )
     if battle.get("preview_usage_complete") is not True:
         failures += 1
     if battle.get("preview_prompt_tokens") != preview_prompt_tokens:
@@ -1102,6 +1275,23 @@ def normalize_runner_result(
     if config.get("llm_endpoint_mode") != REGISTERED_LLM_ENDPOINT_MODE:
         raise EvolutionAnalysisError(
             "runner LLM endpoint differs from the registered local-client contract"
+        )
+
+    if config.get("enable_llm_lead_selection") is not True:
+        raise EvolutionAnalysisError(
+            "runner disabled the registered LLM lead-selection contract"
+        )
+    preview_memory_enabled = (
+        config.get("memory_mode") != "off"
+        and config.get("enable_llm_lead_selection") is True
+    )
+    if (
+        type(config.get("preview_memory_enabled")) is not bool
+        or config.get("preview_memory_enabled") is not preview_memory_enabled
+        or preview_memory_enabled is not True
+    ):
+        raise EvolutionAnalysisError(
+            "runner preview-memory marker differs from the registered contract"
         )
 
     for field in ("memory_mode", "memory_layers"):
@@ -1203,6 +1393,8 @@ def normalize_runner_result(
         telemetry_audit["decision_rows"],
         provider_model=REGISTERED_LLM_PROVIDER_MODEL,
         endpoint_mode=REGISTERED_LLM_ENDPOINT_MODE,
+        preview_memory_enabled=preview_memory_enabled,
+        config=config,
     )
 
     explicit_sources = [
@@ -1307,6 +1499,7 @@ def normalize_runner_result(
             "langgraph_prompt_records": prompt_audit["langgraph_prompt_records"],
             "langgraph_tool_records": prompt_audit["langgraph_tool_records"],
             "preview_prompt_records": prompt_audit["preview_prompt_records"],
+            "preview_memory_enabled": preview_memory_enabled,
             "nondeterministic_decisions": prompt_audit["nondeterministic_decisions"],
             "in_turn_llm_calls": in_turn_llm_calls,
             "preview_llm_calls": preview_attempts,
@@ -1364,6 +1557,8 @@ def _validate_holdout_row(row: Mapping[str, Any]) -> None:
         raise EvolutionAnalysisError("primary rows must be HOLDOUT M1/M4")
     if row.get("lineage") not in {1, 2, 3}:
         raise EvolutionAnalysisError("holdout lineage must be 1, 2, or 3")
+    if row.get("preview_memory_enabled") is not True:
+        raise EvolutionAnalysisError("holdout preview-memory contract is disabled")
     if not isinstance(row.get("matchup_id"), str) or not row["matchup_id"]:
         raise EvolutionAnalysisError("holdout matchup_id is missing")
     _outcome(row)
@@ -1412,6 +1607,10 @@ def validate_results_against_schedule(
         raise EvolutionAnalysisError(f"schedule results incomplete: {missing[:5]}")
     for job_id, job in jobs.items():
         row = rows[job_id]
+        if row.get("preview_memory_enabled") is not True:
+            raise EvolutionAnalysisError(
+                f"{job_id} did not record the registered preview-memory contract"
+            )
         for field in ("phase", "arm", "lineage", "matchup_id"):
             if row.get(field) != job.get(field):
                 raise EvolutionAnalysisError(

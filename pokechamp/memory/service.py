@@ -27,6 +27,7 @@ from .config import (
     MEMORY_TOTAL_TOKEN_CEILING,
     MEMORY_FORMAT,
     MemoryLayers,
+    PREVIEW_PUBLIC_INFO_MASK,
     PUBLIC_INFO_MASK_DEFAULT,
     SCHEMA_VERSION,
 )
@@ -38,6 +39,7 @@ from .keys import (
     matchup_key,
     normalize_species,
     opponent_team_key,
+    preview_matchup_key,
     turn_bucket,
 )
 from .models import (
@@ -48,6 +50,10 @@ from .models import (
     LegalAction,
     Provenance,
     WorkingContext,
+)
+from .public_info import (
+    sanitize_preview_opponent_pokemon,
+    sanitize_preview_own_pokemon,
 )
 from .retriever import estimate_tokens, query_for_decision
 from .stores import (
@@ -360,6 +366,88 @@ def build_memory_snapshot(
         experience_index=int(experience_index),
         public_info_mask=PUBLIC_INFO_MASK_DEFAULT,
         provenance=provenance,
+    )
+
+
+def build_preview_memory_snapshot(
+    battle,
+    battle_format: str,
+    provenance: Provenance,
+    *,
+    snapshot_id: Optional[str] = None,
+    timestamp: Optional[float] = None,
+    experience_index: int = 0,
+) -> BattleMemorySnapshot:
+    """Build the fail-closed public snapshot used for lead selection.
+
+    Own descriptors may include the player's known packed set.  Opponent
+    descriptors are deliberately restricted to preview-visible dex facts;
+    their exact item, moves, ability and Tera type are never inspected.
+    """
+
+    own_raw = getattr(battle, "team", None) or {}
+    own_team = list(own_raw.values() if isinstance(own_raw, dict) else own_raw)
+    opponent_team = list(getattr(battle, "_teampreview_opponent_team", None) or ())
+    if not own_team or not opponent_team:
+        raise ValueError("lead snapshot requires both team-preview rosters")
+
+    own_species = tuple(str(getattr(mon, "species", "") or "") for mon in own_team)
+    opponent_species = tuple(
+        str(getattr(mon, "species", "") or "") for mon in opponent_team
+    )
+    if any(not normalize_species(value) for value in own_species + opponent_species):
+        raise ValueError("team-preview roster contains an empty species")
+    normalized_own = tuple(normalize_species(value) for value in own_species)
+    if len(set(normalized_own)) != len(normalized_own):
+        raise ValueError("team-preview own roster has duplicate action IDs")
+
+    own_descriptors = tuple(sanitize_preview_own_pokemon(mon) for mon in own_team)
+    opponent_descriptors = tuple(
+        sanitize_preview_opponent_pokemon(mon) for mon in opponent_team
+    )
+    legal_actions = tuple(
+        LegalAction(f"lead:{species}", "lead", species) for species in normalized_own
+    )
+    fmt = str(battle_format)
+    preview_provenance = replace(provenance, public_info_mask=PREVIEW_PUBLIC_INFO_MASK)
+
+    return BattleMemorySnapshot(
+        snapshot_id=snapshot_id or uuid.uuid4().hex,
+        timestamp=timestamp if timestamp is not None else time.time(),
+        battle_tag=str(getattr(battle, "battle_tag", "")),
+        battle_format=fmt,
+        turn=0,
+        decision_index=0,
+        decision_type="lead",
+        matchup_key=preview_matchup_key(own_species, opponent_species, fmt),
+        opponent_team_key=opponent_team_key(opponent_species, fmt),
+        field_state_key=field_state_key(None, None, (), ()),
+        turn_bucket=turn_bucket(0),
+        hp_bucket=hp_bucket(1.0),
+        active_species="",
+        opponent_active_species="",
+        revealed_opponent_species=opponent_species,
+        revealed_opponent_moves=(),
+        revealed_opponent_abilities=(),
+        weather="none",
+        terrain="none",
+        hazards=(),
+        active_hp_fraction=1.0,
+        available_actions=tuple(action.action_id for action in legal_actions),
+        legal_actions=legal_actions,
+        own_hazards=(),
+        opponent_hazards=(),
+        can_tera=False,
+        tera_used=False,
+        my_plan="",
+        opponent_win_condition="",
+        preview_own_species=own_species,
+        preview_opponent_species=opponent_species,
+        preview_own_team=own_descriptors,
+        preview_opponent_team=opponent_descriptors,
+        experience_index=int(experience_index),
+        public_info_mask=PREVIEW_PUBLIC_INFO_MASK,
+        provenance=preview_provenance,
     )
 
 
@@ -834,4 +922,5 @@ __all__ = [
     "open_read_only_memory_service",
     "build_provenance",
     "build_memory_snapshot",
+    "build_preview_memory_snapshot",
 ]

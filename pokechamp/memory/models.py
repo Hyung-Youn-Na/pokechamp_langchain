@@ -119,7 +119,7 @@ class LegalAction:
     """A legal action with a stable ID independent of object ``repr`` output."""
 
     action_id: str
-    action_type: str  # "move" | "switch"
+    action_type: str  # "move" | "switch" | "lead"
     target_id: str
     use_tera: bool = False
     use_dynamax: bool = False
@@ -142,7 +142,7 @@ class LegalAction:
         """Best-effort parser for v1 bare IDs and v2 typed IDs."""
         raw = str(action_id or "")
         parts = raw.split(":")
-        if len(parts) >= 2 and parts[0] in ("move", "switch"):
+        if len(parts) >= 2 and parts[0] in ("move", "switch", "lead"):
             kind = parts[0]
             target = parts[1]
             return cls(
@@ -199,6 +199,10 @@ class BattleMemorySnapshot:
     tera_used: bool = False
     my_plan: str = ""
     opponent_win_condition: str = ""
+    preview_own_species: Tuple[str, ...] = ()
+    preview_opponent_species: Tuple[str, ...] = ()
+    preview_own_team: Tuple[Dict[str, Any], ...] = ()
+    preview_opponent_team: Tuple[Dict[str, Any], ...] = ()
     experience_index: int = 0
     public_info_mask: str = ""
     provenance: Provenance = field(default_factory=Provenance)
@@ -218,17 +222,49 @@ class BattleMemorySnapshot:
             hp_bucket,
             matchup_key,
             opponent_team_key,
+            preview_matchup_key,
             turn_bucket,
         )
+        from .config import PREVIEW_PUBLIC_INFO_MASK
+        from .public_info import OracleLeakError, validate_preview_descriptor
 
-        expected_keys = {
-            "matchup_key": matchup_key(
+        preview_own_species = tuple(str(value) for value in self.preview_own_species)
+        preview_opponent_species = tuple(
+            str(value) for value in self.preview_opponent_species
+        )
+        preview_own_team = tuple(
+            validate_preview_descriptor(value, opponent=False)
+            for value in self.preview_own_team
+        )
+        preview_opponent_team = tuple(
+            validate_preview_descriptor(value, opponent=True)
+            for value in self.preview_opponent_team
+        )
+        object.__setattr__(self, "preview_own_species", preview_own_species)
+        object.__setattr__(self, "preview_opponent_species", preview_opponent_species)
+        object.__setattr__(self, "preview_own_team", preview_own_team)
+        object.__setattr__(self, "preview_opponent_team", preview_opponent_team)
+
+        is_lead = self.decision_type == "lead"
+        expected_matchup_key = (
+            preview_matchup_key(
+                preview_own_species, preview_opponent_species, self.battle_format
+            )
+            if is_lead
+            else matchup_key(
                 self.active_species,
                 self.opponent_active_species,
                 self.battle_format,
-            ),
+            )
+        )
+        expected_opponent_species = (
+            preview_opponent_species if is_lead else self.revealed_opponent_species
+        )
+
+        expected_keys = {
+            "matchup_key": expected_matchup_key,
             "opponent_team_key": opponent_team_key(
-                self.revealed_opponent_species, self.battle_format
+                expected_opponent_species, self.battle_format
             ),
             "field_state_key": field_state_key(
                 self.weather,
@@ -261,6 +297,76 @@ class BattleMemorySnapshot:
             self, "available_actions", tuple(a.action_id for a in actions)
         )
 
+        if is_lead:
+            from .keys import normalize_species
+
+            if self.turn != 0 or self.decision_index != 0:
+                raise ValueError("lead snapshot must be turn 0, decision index 0")
+            if not preview_own_species or not preview_opponent_species:
+                raise ValueError("lead snapshot requires both public preview rosters")
+            if len(preview_own_team) != len(preview_own_species) or len(
+                preview_opponent_team
+            ) != len(preview_opponent_species):
+                raise ValueError("preview descriptor/roster cardinality mismatch")
+            own_descriptor_species = tuple(
+                normalize_species(str(value["species"])) for value in preview_own_team
+            )
+            opponent_descriptor_species = tuple(
+                normalize_species(str(value["species"]))
+                for value in preview_opponent_team
+            )
+            if own_descriptor_species != tuple(
+                normalize_species(value) for value in preview_own_species
+            ) or opponent_descriptor_species != tuple(
+                normalize_species(value) for value in preview_opponent_species
+            ):
+                raise ValueError("preview descriptor species/order differs from roster")
+            if tuple(self.revealed_opponent_species) != preview_opponent_species:
+                raise ValueError(
+                    "lead snapshot preview/revealed opponent roster must be identical"
+                )
+            forbidden_state = (
+                self.active_species,
+                self.opponent_active_species,
+                self.revealed_opponent_moves,
+                self.revealed_opponent_abilities,
+                own_hazards,
+                self.opponent_hazards,
+                self.my_plan,
+                self.opponent_win_condition,
+            )
+            if any(forbidden_state):
+                raise OracleLeakError("lead snapshot contains non-preview battle state")
+            if (
+                self.weather != "none"
+                or self.terrain != "none"
+                or self.can_tera
+                or self.tera_used
+                or self.active_hp_fraction != 1.0
+            ):
+                raise OracleLeakError("lead snapshot contains field/tera/HP state")
+            if self.public_info_mask != PREVIEW_PUBLIC_INFO_MASK:
+                raise OracleLeakError(
+                    "lead snapshot public-info mask is not preview-only"
+                )
+            expected_actions = {
+                f"lead:{normalize_species(value)}" for value in preview_own_species
+            }
+            actual_actions = {action.action_id for action in actions}
+            if (
+                len(actions) != len(preview_own_species)
+                or actual_actions != expected_actions
+                or any(action.action_type != "lead" for action in actions)
+            ):
+                raise ValueError("lead snapshot legal actions differ from own roster")
+        elif (
+            preview_own_species
+            or preview_opponent_species
+            or preview_own_team
+            or preview_opponent_team
+        ):
+            raise ValueError("preview roster fields are only valid on lead snapshots")
+
     def to_dict(self) -> Dict[str, Any]:
         return _ser(self)
 
@@ -285,6 +391,22 @@ class BattleMemorySnapshot:
         own_hazards = d.get("own_hazards", d.get("hazards", ()))
         opponent_hazards = _as_tuple(d.get("opponent_hazards"))
         revealed_species = _as_tuple(d.get("revealed_opponent_species"))
+        preview_own_species = _as_tuple(d.get("preview_own_species"))
+        preview_opponent_species = _as_tuple(d.get("preview_opponent_species"))
+        raw_preview_own_team = d.get("preview_own_team") or ()
+        raw_preview_opponent_team = d.get("preview_opponent_team") or ()
+        if not isinstance(raw_preview_own_team, (list, tuple)) or any(
+            not isinstance(value, dict) for value in raw_preview_own_team
+        ):
+            raise ValueError("preview own-team descriptors must be objects")
+        if not isinstance(raw_preview_opponent_team, (list, tuple)) or any(
+            not isinstance(value, dict) for value in raw_preview_opponent_team
+        ):
+            raise ValueError("preview opponent-team descriptors must be objects")
+        preview_own_team = tuple(dict(value) for value in raw_preview_own_team)
+        preview_opponent_team = tuple(
+            dict(value) for value in raw_preview_opponent_team
+        )
         battle_format = str(d.get("battle_format", ""))
         active_species = str(d.get("active_species", ""))
         opponent_active_species = str(d.get("opponent_active_species", ""))
@@ -292,19 +414,32 @@ class BattleMemorySnapshot:
         terrain = str(d.get("terrain", "none"))
         turn = int(d.get("turn", 0))
         active_hp_fraction = float(d.get("active_hp_fraction", 1.0))
+        decision_type = str(d.get("decision_type", "normal_move"))
         from .keys import (
             field_state_key,
             hp_bucket,
             matchup_key,
             opponent_team_key,
+            preview_matchup_key,
             turn_bucket,
         )
 
         derived = {
-            "matchup_key": matchup_key(
-                active_species, opponent_active_species, battle_format
+            "matchup_key": (
+                preview_matchup_key(
+                    preview_own_species, preview_opponent_species, battle_format
+                )
+                if decision_type == "lead"
+                else matchup_key(active_species, opponent_active_species, battle_format)
             ),
-            "opponent_team_key": opponent_team_key(revealed_species, battle_format),
+            "opponent_team_key": opponent_team_key(
+                (
+                    preview_opponent_species
+                    if decision_type == "lead"
+                    else revealed_species
+                ),
+                battle_format,
+            ),
             "field_state_key": field_state_key(
                 weather,
                 terrain,
@@ -327,7 +462,7 @@ class BattleMemorySnapshot:
             battle_format=battle_format,
             turn=turn,
             decision_index=int(d.get("decision_index", 0)),
-            decision_type=str(d.get("decision_type", "normal_move")),
+            decision_type=decision_type,
             matchup_key=derived["matchup_key"],
             opponent_team_key=derived["opponent_team_key"],
             field_state_key=derived["field_state_key"],
@@ -350,6 +485,10 @@ class BattleMemorySnapshot:
             tera_used=bool(d.get("tera_used", False)),
             my_plan=str(d.get("my_plan", "")),
             opponent_win_condition=str(d.get("opponent_win_condition", "")),
+            preview_own_species=preview_own_species,
+            preview_opponent_species=preview_opponent_species,
+            preview_own_team=preview_own_team,
+            preview_opponent_team=preview_opponent_team,
             experience_index=int(d.get("experience_index", 0)),
             public_info_mask=str(d.get("public_info_mask", "")),
             provenance=provenance,
@@ -567,6 +706,38 @@ class SkillTrigger:
     requires_win_condition: Optional[bool] = None
     plan_terms: frozenset[str] = field(default_factory=frozenset)
     win_condition_terms: frozenset[str] = field(default_factory=frozenset)
+    requires_own_team_species: frozenset[str] = field(default_factory=frozenset)
+    requires_any_own_team_species: frozenset[str] = field(default_factory=frozenset)
+    requires_opponent_team_species: frozenset[str] = field(default_factory=frozenset)
+    requires_any_opponent_team_species: frozenset[str] = field(
+        default_factory=frozenset
+    )
+
+    def __post_init__(self) -> None:
+        """Canonicalize roster conditions at the model boundary.
+
+        Matching has always used canonical species IDs.  Persisting the same
+        representation keeps exact/Jaccard duplicate gates from treating
+        spelling variants such as ``Great Tusk`` and ``greattusk`` as
+        different triggers.
+        """
+
+        from .keys import normalize_species
+
+        for name in (
+            "requires_own_team_species",
+            "requires_any_own_team_species",
+            "requires_opponent_team_species",
+            "requires_any_opponent_team_species",
+        ):
+            canonical = frozenset(
+                slug
+                for slug in (
+                    normalize_species(str(value)) for value in getattr(self, name)
+                )
+                if slug
+            )
+            object.__setattr__(self, name, canonical)
 
     def to_dict(self) -> Dict[str, Any]:
         return _ser(self)
@@ -597,6 +768,16 @@ class SkillTrigger:
             requires_win_condition=d.get("requires_win_condition"),
             plan_terms=_as_frozenset(d.get("plan_terms")),
             win_condition_terms=_as_frozenset(d.get("win_condition_terms")),
+            requires_own_team_species=_as_frozenset(d.get("requires_own_team_species")),
+            requires_any_own_team_species=_as_frozenset(
+                d.get("requires_any_own_team_species")
+            ),
+            requires_opponent_team_species=_as_frozenset(
+                d.get("requires_opponent_team_species")
+            ),
+            requires_any_opponent_team_species=_as_frozenset(
+                d.get("requires_any_opponent_team_species")
+            ),
         )
 
     def _active_count(self) -> int:
@@ -642,6 +823,14 @@ class SkillTrigger:
         if self.plan_terms:
             n += 1
         if self.win_condition_terms:
+            n += 1
+        if self.requires_own_team_species:
+            n += 1
+        if self.requires_any_own_team_species:
+            n += 1
+        if self.requires_opponent_team_species:
+            n += 1
+        if self.requires_any_opponent_team_species:
             n += 1
         return n
 
@@ -780,6 +969,48 @@ class SkillTrigger:
         win_condition = snapshot.opponent_win_condition.lower()
         if self.win_condition_terms:
             if all(term.lower() in win_condition for term in self.win_condition_terms):
+                satisfied += 1
+            else:
+                return False, 0.0
+        from .keys import normalize_species
+
+        own_preview = {
+            normalize_species(value) for value in snapshot.preview_own_species
+        }
+        opponent_preview = {
+            normalize_species(value) for value in snapshot.preview_opponent_species
+        }
+        if self.requires_own_team_species:
+            required = {
+                normalize_species(value) for value in self.requires_own_team_species
+            }
+            if required.issubset(own_preview):
+                satisfied += 1
+            else:
+                return False, 0.0
+        if self.requires_any_own_team_species:
+            required = {
+                normalize_species(value) for value in self.requires_any_own_team_species
+            }
+            if required & own_preview:
+                satisfied += 1
+            else:
+                return False, 0.0
+        if self.requires_opponent_team_species:
+            required = {
+                normalize_species(value)
+                for value in self.requires_opponent_team_species
+            }
+            if required.issubset(opponent_preview):
+                satisfied += 1
+            else:
+                return False, 0.0
+        if self.requires_any_opponent_team_species:
+            required = {
+                normalize_species(value)
+                for value in self.requires_any_opponent_team_species
+            }
+            if required & opponent_preview:
                 satisfied += 1
             else:
                 return False, 0.0

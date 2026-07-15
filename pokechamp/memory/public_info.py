@@ -14,7 +14,7 @@ opponent uses ``sanitize_opponent_pokemon``.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, NamedTuple
 
 if TYPE_CHECKING:  # duck-typed at runtime; import only for type checkers
     from poke_env.environment.pokemon import Pokemon
@@ -44,6 +44,7 @@ PUBLIC_BATTLE_FIELDS: frozenset[str] = frozenset(
         "opponent_can_dynamax",
         "opponent_can_tera",
         "teampreview",
+        "_teampreview_opponent_team",
         "max_team_size",
         "team_size",
         "reviving",
@@ -52,6 +53,14 @@ PUBLIC_BATTLE_FIELDS: frozenset[str] = frozenset(
         "opponent_username",
     }
 )
+
+PREVIEW_OWN_DESCRIPTOR_FIELDS: frozenset[str] = frozenset(
+    {"species", "types", "ability", "item", "moves", "base_stats"}
+)
+PREVIEW_OPPONENT_DESCRIPTOR_FIELDS: frozenset[str] = frozenset(
+    {"species", "types", "possible_abilities", "base_stats"}
+)
+_BASE_STAT_FIELDS: tuple[str, ...] = ("hp", "atk", "def", "spa", "spd", "spe")
 
 # Battle attributes forbidden at decision time (only valid post-battle, in a
 # ``BattleEpisode``; never in a per-decision ``BattleMemorySnapshot``).
@@ -185,6 +194,156 @@ def sanitize_opponent_pokemon(p: "Pokemon") -> Dict[str, Any]:
     if p.terastallized and getattr(p, "_terastallized_type", None) is not None:
         info["terastallized_type"] = str(p._terastallized_type)
     return info
+
+
+def _preview_base_stats(p: "Pokemon") -> Dict[str, int]:
+    raw = getattr(p, "base_stats", None) or {}
+    if not isinstance(raw, Mapping):
+        return {}
+    return {
+        stat: int(raw.get(stat, 0))
+        for stat in _BASE_STAT_FIELDS
+        if isinstance(raw.get(stat, 0), (int, float))
+        and not isinstance(raw.get(stat, 0), bool)
+    }
+
+
+def _preview_moves(p: "Pokemon", pack: Any) -> List[str]:
+    from .keys import normalize_action_target
+
+    packed = getattr(pack, "moves", None) if pack is not None else None
+    if packed:
+        raw_moves = packed
+    else:
+        moves = getattr(p, "moves", None) or {}
+        raw_moves = moves.values() if isinstance(moves, Mapping) else moves
+    result = []
+    for move in raw_moves or ():
+        value = getattr(move, "id", None) or getattr(move, "name", None) or move
+        slug = normalize_action_target(str(value))
+        if slug:
+            result.append(slug)
+    return sorted(set(result))
+
+
+def sanitize_preview_own_pokemon(p: "Pokemon") -> Dict[str, Any]:
+    """Known own-set descriptor permitted in a preview retrieval snapshot."""
+
+    pack = getattr(p, "_own_pack_set", None)
+    ability = (
+        (getattr(pack, "ability", None) if pack is not None else None)
+        or getattr(p, "ability", None)
+        or None
+    )
+    item = (
+        (getattr(pack, "item", None) if pack is not None else None)
+        or getattr(p, "item", None)
+        or None
+    )
+    if item == UNKNOWN_ITEM_SENTINEL:
+        item = None
+    return {
+        "species": str(getattr(p, "species", "") or ""),
+        "types": _pokemon_types(p),
+        "ability": str(ability) if ability is not None else None,
+        "item": str(item) if item is not None else None,
+        "moves": _preview_moves(p, pack),
+        "base_stats": _preview_base_stats(p),
+    }
+
+
+def sanitize_preview_opponent_pokemon(p: "Pokemon") -> Dict[str, Any]:
+    """Dex-only opponent descriptor safe before either lead is selected.
+
+    Exact item, moves, ability and Tera are intentionally never inspected.
+    """
+
+    possible = getattr(p, "possible_abilities", None)
+    if possible is None:
+        possible = getattr(p, "_possible_abilities", None)
+    return {
+        "species": str(getattr(p, "species", "") or ""),
+        "types": _pokemon_types(p),
+        "possible_abilities": sorted(str(value) for value in (possible or ())),
+        "base_stats": _preview_base_stats(p),
+    }
+
+
+def validate_preview_descriptor(
+    value: Mapping[str, Any], *, opponent: bool
+) -> Dict[str, Any]:
+    """Validate and canonicalize a persisted preview descriptor fail-closed."""
+
+    if not isinstance(value, Mapping):
+        raise OracleLeakError("preview descriptor must be an object")
+    allowed = (
+        PREVIEW_OPPONENT_DESCRIPTOR_FIELDS
+        if opponent
+        else PREVIEW_OWN_DESCRIPTOR_FIELDS
+    )
+    unexpected = set(value) - allowed
+    if unexpected:
+        side = "opponent" if opponent else "own"
+        raise OracleLeakError(
+            f"forbidden {side} preview descriptor fields: {sorted(unexpected)}"
+        )
+    if set(value) != allowed:
+        missing = allowed - set(value)
+        raise OracleLeakError(f"preview descriptor fields missing: {sorted(missing)}")
+    species = value.get("species")
+    types = value.get("types")
+    abilities = value.get("possible_abilities") if opponent else None
+    moves = None if opponent else value.get("moves")
+    stats = value.get("base_stats")
+    if not isinstance(species, str) or not species:
+        raise OracleLeakError("preview descriptor species is missing")
+    if not isinstance(types, (list, tuple)) or any(
+        not isinstance(item, str) for item in types
+    ):
+        raise OracleLeakError("preview descriptor types are malformed")
+    if opponent and (
+        not isinstance(abilities, (list, tuple))
+        or any(not isinstance(item, str) for item in abilities)
+    ):
+        raise OracleLeakError("preview possible abilities are malformed")
+    if not opponent and (
+        not isinstance(moves, (list, tuple))
+        or any(not isinstance(item, str) for item in moves)
+    ):
+        raise OracleLeakError("preview own moves are malformed")
+    if not isinstance(stats, Mapping) or set(stats) - set(_BASE_STAT_FIELDS):
+        raise OracleLeakError("preview base stats are malformed")
+    if any(
+        not isinstance(number, (int, float)) or isinstance(number, bool)
+        for number in stats.values()
+    ):
+        raise OracleLeakError("preview base stats must be numeric")
+    result: Dict[str, Any] = {
+        "species": species,
+        "types": tuple(str(item) for item in types),
+        "base_stats": {
+            key: int(stats[key]) for key in _BASE_STAT_FIELDS if key in stats
+        },
+    }
+    if opponent:
+        result["possible_abilities"] = tuple(
+            sorted(str(item) for item in (abilities or ()))
+        )
+    else:
+        ability = value.get("ability")
+        item = value.get("item")
+        if ability is not None and not isinstance(ability, str):
+            raise OracleLeakError("preview own ability is malformed")
+        if item is not None and not isinstance(item, str):
+            raise OracleLeakError("preview own item is malformed")
+        result.update(
+            {
+                "ability": ability,
+                "item": item,
+                "moves": tuple(sorted(str(move) for move in (moves or ()))),
+            }
+        )
+    return result
 
 
 def assert_no_oracle_fields(d: Dict[str, Any]) -> None:

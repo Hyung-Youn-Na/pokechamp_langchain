@@ -128,8 +128,9 @@ def test_other_decision_budget_is_tighter(tmp_path):
     assert budget < DECISION_TOKEN_BUDGETS["normal_move"]
 
 
-def test_team_preview_is_not_an_evolved_memory_surface():
-    assert "lead" not in DECISION_TOKEN_BUDGETS
+def test_team_preview_has_a_bounded_evolved_memory_budget():
+    assert DECISION_TOKEN_BUDGETS["lead"] == 300
+    assert DECISION_TOKEN_BUDGETS["lead"] <= MEMORY_TOTAL_TOKEN_CEILING
 
 
 def test_empty_store_yields_zero_tokens(tmp_path):

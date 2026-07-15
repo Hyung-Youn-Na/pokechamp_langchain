@@ -37,11 +37,10 @@ class MemoryLayers(str, Enum):
 MEMORY_TOTAL_TOKEN_CEILING: int = 600
 
 # Per-decision-type token budget (estimated tokens via ``len(text) // 4``).
-# The bounded store is consulted only for in-battle decisions. Team preview
-# remains a frozen L2 prompt shared by every arm and is accounted for in cost
-# telemetry, but it is not an L4/L5 retrieval or evolution surface in this
-# pilot.
+# Team preview is a first-class strategic decision.  It receives the same
+# bounded context budget as a normal move while retaining the global ceiling.
 DECISION_TOKEN_BUDGETS: dict[str, int] = {
+    "lead": 300,
     "normal_move": 300,
     "forced_switch": 250,
     "pivot_reselect": 300,
@@ -80,6 +79,14 @@ MEMORY_FORMAT: str = "pokechamp-memory-v2"
 PUBLIC_INFO_MASK_DEFAULT: str = (
     "active,team,opp_revealed,weather,terrain,own_hazards,opponent_hazards,"
     "turn,legal_actions,tera_state,plan_state"
+)
+
+# Team-preview retrieval deliberately uses a narrower contract than an
+# in-battle decision.  Our known set descriptors are safe to show to our own
+# player; the opponent descriptor is dex-derived only (never exact
+# item/moves/ability/Tera).
+PREVIEW_PUBLIC_INFO_MASK: str = (
+    "preview_own_team_known,preview_opponent_dex,legal_leads,turn"
 )
 
 # Trim priority for ``trim_working_context`` — lowest priority listed FIRST
