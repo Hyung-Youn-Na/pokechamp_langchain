@@ -256,9 +256,29 @@ class OllamaChatModel(BaseChatModel):
             chat_kwargs["format"] = ollama_format
 
         with ollama_cloud_semaphore(self.model, label="langchain-sdk"):
-            response = client.chat(
-                **chat_kwargs,
-            )
+            if request_think == "max":
+                # Ollama daemon 0.31 accepts the documented maximum effort,
+                # but Python client 0.6.0's ChatRequest literal predates that
+                # server value and rejects it before transport. Keep the same
+                # localhost ``ollama.Client`` and response model while bypassing
+                # only the stale request-model validation. The mandatory live
+                # author smoke fails closed if this compatibility path drifts.
+                raw_payload = {
+                    key: value
+                    for key, value in chat_kwargs.items()
+                    if value is not None
+                }
+                response = client._request(  # type: ignore[attr-defined]
+                    ollama.ChatResponse,
+                    "POST",
+                    "/api/chat",
+                    json=raw_payload,
+                    stream=False,
+                )
+            else:
+                response = client.chat(
+                    **chat_kwargs,
+                )
 
         # Extract content
         content = ""
@@ -321,6 +341,11 @@ class OllamaChatModel(BaseChatModel):
             "provider_model": str(provider_model),
             "requested_model": self.model,
             "endpoint_mode": ollama_endpoint_mode(),
+            "client_request_path": (
+                "ollama_client_raw_request"
+                if request_think == "max"
+                else "ollama_client_chat"
+            ),
             "content": content,
             "thinking": thinking,
             "request_options": {

@@ -33,8 +33,7 @@ class _CapturingClient:
     def __init__(self) -> None:
         self.request = None
 
-    def chat(self, **kwargs):
-        self.request = kwargs
+    def _response(self):
         return SimpleNamespace(
             model="glm-5.2",
             created_at="2026-07-15T00:00:00Z",
@@ -52,6 +51,15 @@ class _CapturingClient:
                 tool_calls=[],
             ),
         )
+
+    def _request(self, response_type, method, path, **kwargs):
+        assert response_type.__name__ == "ChatResponse"
+        assert (method, path, kwargs["stream"]) == ("POST", "/api/chat", False)
+        self.request = kwargs["json"]
+        return self._response()
+
+    def chat(self, **kwargs):
+        raise AssertionError("think=max must bypass the stale client request model")
 
 
 def test_ollama_high_effort_request_and_telemetry(monkeypatch):
@@ -91,6 +99,7 @@ def test_ollama_high_effort_request_and_telemetry(monkeypatch):
         "provider_model": "glm-5.2",
         "requested_model": "glm-5.2:cloud",
         "endpoint_mode": "local_client",
+        "client_request_path": "ollama_client_raw_request",
         "content": '{"candidate_skill":null}',
         "thinking": "Compare the reusable public-state alternatives.",
         "request_options": {

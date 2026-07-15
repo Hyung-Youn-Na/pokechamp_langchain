@@ -159,6 +159,7 @@ def _run_author_smoke(root: Path, runtime: ProtocolRuntimeConfig) -> dict:
         raise ValueError("strong author smoke request profile differs")
     if (
         metadata.get("endpoint_mode") != "local_client"
+        or metadata.get("client_request_path") != "ollama_client_raw_request"
         or metadata.get("requested_model") != "glm-5.2:cloud"
         or metadata.get("provider_model") != "glm-5.2"
         or not str(metadata.get("thinking", "")).strip()
@@ -169,6 +170,7 @@ def _run_author_smoke(root: Path, runtime: ProtocolRuntimeConfig) -> dict:
         "schema": "pokechamp-strong-author-smoke-v1",
         "status": "ready",
         "endpoint_mode": "local_client",
+        "client_request_path": metadata["client_request_path"],
         "local_client_url": "http://127.0.0.1:11434",
         "direct_ollama_api": False,
         "requested_model": metadata["requested_model"],

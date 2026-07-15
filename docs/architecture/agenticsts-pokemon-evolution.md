@@ -611,6 +611,9 @@ Gameplay는 기존 `ollama/glm-5.1:cloud`를 유지한다. Post-battle author만
 provider model, thinking/content, token count, done reason, duration과 요청 option은 raw response
 옆에 content-addressed audit로 남긴다. 이 cross-backbone 조건은 `forced_diagnostic_v2`에서만
 허용되며 등록 protocol은 계속 동일 backbone/S30만 허용한다.
+현재 Python client 0.6.0의 request type은 daemon이 지원하는 `max` literal을 누락하므로,
+`max`일 때만 동일 localhost `ollama.Client`의 저수준 request transport를 사용한다. Cloud 직접
+API로 전환하지 않으며 `client_request_path=ollama_client_raw_request`를 telemetry에 고정한다.
 
 S50을 freeze한 뒤 frozen FINAL HOLDOUT 30 pairing에서 P0/S50을 paired 비교하므로 총 live
 battle은 `50 + 30×2 = 110`이다. 이 실행은 FINAL HOLDOUT을 소비한다. 첫 HOLDOUT battle 전에
