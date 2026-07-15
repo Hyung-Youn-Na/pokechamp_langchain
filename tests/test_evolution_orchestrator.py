@@ -664,6 +664,7 @@ def test_force_active_author_normalizes_single_fence_and_redundant_aliases(tmp_p
     candidate = author.propose_skill(_artifact(assignment), episode, assignment)
 
     assert candidate is not None
+    assert candidate["skill_id"] == "forced-L1-1"
     assert "content" not in candidate
     assert candidate["evidence_decision_ids"] == ["seg-1"]
     assert candidate["trigger"] == {
@@ -673,6 +674,7 @@ def test_force_active_author_normalizes_single_fence_and_redundant_aliases(tmp_p
     records = author.audit_records()
     assert records[0]["diagnostic_normalizations"] == [
         "single_json_markdown_fence_removed",
+        "skill_id_bound_to_assignment",
         "trigger_alias_type_to_decision_type",
         "scalar_evidence_decision_id_wrapped",
     ]
@@ -758,8 +760,10 @@ def test_fenced_force_active_response_publishes_one_active_skill(tmp_path):
     assert len(draft.skills) == 1
     assert draft.skills[0]["status"] == "active"
     assert draft.skills[0]["content"] == draft.skills[0]["policy"]
+    assert draft.skills[0]["skill_id"] == "forced-L1-1"
     assert draft.audit["author_records"][0]["diagnostic_normalizations"] == [
-        "single_json_markdown_fence_removed"
+        "single_json_markdown_fence_removed",
+        "skill_id_bound_to_assignment",
     ]
 
 

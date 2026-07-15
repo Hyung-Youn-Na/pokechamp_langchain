@@ -579,7 +579,8 @@ Cloud critic이 JSON mode에서도 object 하나를 Markdown fence로 감싸는 
 author의 exact-JSON parser와 prompt bytes는 바뀌지 않는다.
 
 `evidence_decision_ids`가 비어 있지 않은 단일 문자열로 온 경우에만 한 원소 배열로 감싸고
-이 보정도 audit한다. lead lesson은 preview roster species와 표시된 type만 사용하며 source에
+이 보정도 audit한다. diagnostic `skill_id`는 모델 출력을 신뢰하지 않고 assignment ID에
+결정적으로 bind해 battle마다 유일하게 만든다. lead lesson은 preview roster species와 표시된 type만 사용하며 source에
 없는 item/ability/move/stat/speed/grounded 주장을 금지한다. 남은 hard gate 실패 시 gate명과
 detail을 다음 author attempt에 전달해 동일 오류를 반복하지 않게 하지만, gate 자체를
 우회하지는 않는다.

@@ -322,8 +322,8 @@ class DurableModelAuthor:
                 "source. Include the cited segment in segment_annotations with high "
                 "importance so it is retained; when there is no judgeable mistake, "
                 "use empty mistake/correction strings and an empty "
-                "public_evidence_paths array. Make skill_id unique by incorporating "
-                "assignment_id, and set supersedes_skill_ids to an empty array. For "
+                "public_evidence_paths array. Omit skill_id; the system binds it to "
+                "assignment_id. Set supersedes_skill_ids to an empty array. For "
                 "candidate_skill, emit only the fields in response_contract. Never "
                 "wrap JSON in Markdown fences. The trigger field is named "
                 "decision_type, never type or category. Omit content; the system "
@@ -386,6 +386,7 @@ class DurableModelAuthor:
                 "requires_own_team_species and/or requires_opponent_team_species"
             )
             candidate_skill_fields.pop("content")
+            candidate_skill_fields.pop("skill_id")
         request: dict[str, Any] = {
             "assignment": assignment.to_dict(),
             "battle": artifact.to_dict(),
@@ -452,9 +453,11 @@ class DurableModelAuthor:
         self._diagnostic_rejection_feedback = text[:2000]
 
     def _normalize_required_candidate(
-        self, candidate: Mapping[str, Any]
+        self, candidate: Mapping[str, Any], assignment: Assignment
     ) -> dict[str, Any]:
         result = dict(candidate)
+        result["skill_id"] = f"forced-{assignment.assignment_id}"
+        self._record_diagnostic_normalization("skill_id_bound_to_assignment")
         raw_trigger = result.get("trigger")
         if isinstance(raw_trigger, Mapping):
             trigger = dict(raw_trigger)
@@ -584,7 +587,7 @@ class DurableModelAuthor:
         if not isinstance(candidate, Mapping):
             raise AuthoringError("candidate_skill must be an object or null")
         if self.require_skill_candidate:
-            return self._normalize_required_candidate(candidate)
+            return self._normalize_required_candidate(candidate, assignment)
         return dict(candidate)
 
     def consolidate_guide(
