@@ -576,8 +576,10 @@ L4/L5 mechanics를 모두 계속 hard gate로 사용한다.
 
 Cloud critic이 JSON mode에서도 object 하나를 Markdown fence로 감싸는 경우를 위해
 `forced_efficacy` author에만 좁은 transport 정규화를 둔다. 앞뒤에 다른 prose가 전혀 없는
-단일 `json` fence만 제거하며, canonical `decision_type`이 없을 때 단 하나의
-`type` 또는 `category` alias만 `decision_type`으로 바꾼다. forced contract는 `content`를
+단일 `json` fence만 제거하며, canonical `decision_type`이 없을 때 존재하는
+`type`/`category` alias가 모두 같은 유효 값이면 `decision_type`으로 바꾼다. canonical 값과 함께 온
+`type`/`category`가 모두 같은 값이면 의미가 같은 중복 alias로 감사 후 제거하고, 하나라도
+다른 값이면 계속 hard failure로 처리한다. forced contract는 `content`를
 요구하지 않고 누락 시 system이 `policy`와 같은 migration alias를 만들지만, 모델이 서로 다른
 `policy/content`를 보내면 hard schema 실패로 남긴다. 적용 내역은 `author_records`에 남고 이후
 동일한 public/schema/source-trigger hard gate를 다시 통과해야 한다. 등록 gated

@@ -613,15 +613,15 @@ def test_force_active_model_author_requires_one_candidate(tmp_path):
     assert "Emit exactly one candidate_skill object" in model.prompts[0][0]
     assert "required object" in model.prompts[0][1]
     system_prompt, user_prompt = model.prompts[0]
-    contract = json.loads(user_prompt)["response_contract"]["candidate_skill_fields"][
-        "trigger"
+    candidate_fields = json.loads(user_prompt)["response_contract"][
+        "candidate_skill_fields"
     ]
+    contract = candidate_fields["trigger"]
     assert contract["allowed_keys"] == list(SkillTrigger.__dataclass_fields__)
     assert contract["recommended_when_no_additional_public_condition_is_certain"] == {
         "decision_type": "<source decision_type>"
     }
     assert contract["lead_requirement"] == {
-        "category": "lead",
         "decision_type": "lead",
         "requires_at_least_one_nonempty_roster_key": [
             "requires_own_team_species",
@@ -631,6 +631,14 @@ def test_force_active_model_author_requires_one_candidate(tmp_path):
         ],
         "roster_source": "pre-decision preview only",
     }
+    assert (
+        "top-level candidate_skill field outside trigger"
+        in candidate_fields["category"]
+    )
+    assert "category" not in contract["lead_requirement"]
+    assert "top-level candidate_skill.category field (outside the trigger object)" in (
+        system_prompt
+    )
     assert 'exactly {"decision_type":"<source decision_type>"}' in system_prompt
     assert "own_active_species, opponent_active_species" in system_prompt
 
@@ -705,6 +713,106 @@ def test_force_active_author_normalizes_single_fence_and_redundant_aliases(tmp_p
     )
     assert durable["raw_response"] == raw
     assert durable["raw_response_sha256"] == hashlib.sha256(raw.encode()).hexdigest()
+
+
+def test_force_active_author_removes_equal_redundant_trigger_alias(tmp_path):
+    repository = SnapshotRepository(tmp_path / "snapshots")
+    parent = _root(repository)
+    manifest = tmp_path / "train.json"
+    digest = _write_manifest(manifest)
+    assignment = _assignment(parent, manifest, digest)
+    identity = ModelIdentity(
+        backend="ollama:glm-5.1:cloud",
+        model_version="glm-5.1",
+        temperature=0.3,
+        prompt_hash="q" * 64,
+    )
+    response = {
+        "segment_annotations": [],
+        "candidate_skill": {
+            "name": "Preserve the grounded line",
+            "category": "combat",
+            "priority": 1.0,
+            "confidence": 0.8,
+            "status": "candidate",
+            "trigger": {
+                "decision_type": "normal_move",
+                "type": "normal_move",
+                "category": "normal_move",
+                "opponent_species_prefix": ["kingambit"],
+            },
+            "policy": "Prefer the grounded legal action.",
+            "evidence_decision_ids": ["seg-1"],
+            "supersedes_skill_ids": [],
+        },
+    }
+    model = CapturingModel([json.dumps(response)])
+    author = DurableModelAuthor(
+        model=model,
+        identity=identity,
+        response_store=DurableResponseStore(tmp_path / "responses", identity),
+        require_skill_candidate=True,
+    )
+
+    episode = author.build_episode(_artifact(assignment), assignment)
+    candidate = author.propose_skill(_artifact(assignment), episode, assignment)
+
+    assert candidate is not None
+    assert candidate["trigger"] == {
+        "decision_type": "normal_move",
+        "opponent_species_prefix": ["kingambit"],
+    }
+    assert author.audit_records()[0]["diagnostic_normalizations"] == [
+        "skill_id_bound_to_assignment",
+        "trigger_redundant_alias_type_removed",
+        "trigger_redundant_alias_category_removed",
+    ]
+
+
+@pytest.mark.parametrize(
+    "trigger",
+    [
+        {"decision_type": "normal_move", "category": "lead"},
+        {"decision_type": "normal_move", "type": "lead", "category": "normal_move"},
+        {"type": "lead", "category": "normal_move"},
+        {"category": "invalid"},
+        {"category": ["lead"]},
+        {"decision_type": "invalid", "category": "invalid"},
+    ],
+)
+def test_force_active_author_rejects_conflicting_or_invalid_trigger_aliases(
+    tmp_path, trigger
+):
+    identity = ModelIdentity(
+        backend="ollama:glm-5.1:cloud",
+        model_version="glm-5.1",
+        temperature=0.3,
+        prompt_hash="q" * 64,
+    )
+    author = DurableModelAuthor(
+        model=CapturingModel([]),
+        identity=identity,
+        response_store=DurableResponseStore(tmp_path / "responses", identity),
+        require_skill_candidate=True,
+    )
+    assignment = Assignment(
+        assignment_id="L1-1",
+        lineage_id="L1",
+        experience_index=1,
+        pairing_id="pair-1",
+        team_offset=0,
+        seed=42,
+        parent_hash="a" * 64,
+        player_team_fingerprint=PLAYER_FP,
+        opponent_team_fingerprint=OPPONENT_FP,
+        manifest_path="train.json",
+        manifest_hash="b" * 64,
+    )
+
+    with pytest.raises(
+        AuthoringError, match="trigger aliases conflict with decision_type"
+    ):
+        author._normalize_required_candidate({"trigger": trigger}, assignment)
 
 
 @pytest.mark.parametrize(
@@ -850,6 +958,48 @@ def test_force_active_author_feeds_hard_gate_detail_to_next_attempt(tmp_path):
     assert records[1]["diagnostic_retry_feedback"] == (
         "mechanics: Air Balloon does not grant Fighting immunity"
     )
+
+
+def test_force_active_author_feeds_normalization_error_to_next_attempt(tmp_path):
+    repository = SnapshotRepository(tmp_path / "snapshots")
+    parent = _root(repository)
+    manifest = tmp_path / "train.json"
+    digest = _write_manifest(manifest)
+    assignment = _assignment(parent, manifest, digest)
+    identity = ModelIdentity(
+        backend="ollama:glm-5.1:cloud",
+        model_version="glm-5.1",
+        temperature=0.3,
+        prompt_hash="q" * 64,
+    )
+    conflicting = {
+        "segment_annotations": [],
+        "candidate_skill": {
+            "trigger": {"decision_type": "normal_move", "category": "lead"}
+        },
+    }
+    empty = {"segment_annotations": [], "candidate_skill": None}
+    model = CapturingModel([json.dumps(conflicting), json.dumps(empty)])
+    author = DurableModelAuthor(
+        model=model,
+        identity=identity,
+        response_store=DurableResponseStore(tmp_path / "responses", identity),
+        require_skill_candidate=True,
+    )
+
+    episode = author.build_episode(_artifact(assignment), assignment)
+    with pytest.raises(AuthoringError, match="trigger aliases conflict"):
+        author.propose_skill(_artifact(assignment), episode, assignment)
+    author.set_postrun_attempt(2)
+    author.build_episode(_artifact(assignment), assignment)
+
+    expected = (
+        "candidate normalization: diagnostic trigger aliases conflict with "
+        "decision_type"
+    )
+    second_request = json.loads(model.prompts[1][1])
+    assert second_request["previous_attempt_rejection"] == expected
+    assert author.audit_records()[1]["diagnostic_retry_feedback"] == expected
 
 
 def test_default_model_author_keeps_registered_prompt_bytes(tmp_path):

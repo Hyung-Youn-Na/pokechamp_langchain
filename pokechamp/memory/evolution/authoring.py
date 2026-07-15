@@ -376,8 +376,10 @@ class DurableModelAuthor:
                 'exactly {"decision_type":"<source decision_type>"}; never invent '
                 "own_active_species, opponent_active_species, type, category, or "
                 "other trigger keys. A lead candidate is the exception to the "
-                "decision_type-only recommendation: it must set category to lead, "
-                "set decision_type to lead, and include at least one nonempty "
+                "decision_type-only recommendation: it must set the top-level "
+                "candidate_skill.category field (outside the trigger object) to "
+                "lead, set trigger.decision_type to lead, and include at least one "
+                "nonempty "
                 "pre-decision roster array using one of: "
                 + ", ".join(_FORCED_DIAGNOSTIC_LEAD_ROSTER_KEYS)
                 + ". Omit content; the system "
@@ -391,8 +393,9 @@ class DurableModelAuthor:
                 "next_public_snapshot in public_evidence_paths; give that segment "
                 "high importance so it is retained. Never infer hidden item, "
                 "ability, move, or Tera. A team-preview source has decision_type "
-                "lead: its candidate must use category lead and at least one "
-                "pre-decision own/opponent roster trigger. Never put the realized "
+                "lead: its candidate must use top-level candidate_skill.category "
+                "lead and at least one pre-decision own/opponent roster trigger. "
+                "Never put category or the realized "
                 "opponent lead, next state, or battle outcome into a lead trigger or "
                 "policy; those are retrospective evidence only. Do not emit "
                 "counters, gate history, provenance, or experience indices; those "
@@ -434,6 +437,10 @@ class DurableModelAuthor:
             "supersedes_skill_ids": ["optional existing skill IDs"],
         }
         if self.require_skill_candidate:
+            candidate_skill_fields["category"] = (
+                "top-level candidate_skill field outside trigger: combat, general, "
+                "or lead; must be lead when trigger.decision_type is lead"
+            )
             candidate_skill_fields["trigger"] = {
                 "type": "object",
                 "allowed_keys": list(_FORCED_DIAGNOSTIC_TRIGGER_KEYS),
@@ -443,7 +450,6 @@ class DurableModelAuthor:
                     "decision_type": "<source decision_type>"
                 },
                 "lead_requirement": {
-                    "category": "lead",
                     "decision_type": "lead",
                     "requires_at_least_one_nonempty_roster_key": list(
                         _FORCED_DIAGNOSTIC_LEAD_ROSTER_KEYS
@@ -539,19 +545,35 @@ class DurableModelAuthor:
                     "pivot_reselect",
                     "other",
                 }
-                if (
-                    len(aliases) != 1
-                    or declared is not None
-                    or str(next(iter(aliases.values()))) not in valid_decision_types
+                if any(
+                    not isinstance(value, str) or value not in valid_decision_types
+                    for value in aliases.values()
                 ):
                     raise AuthoringError(
                         "diagnostic trigger aliases conflict with decision_type"
                     )
-                trigger["decision_type"] = str(next(iter(aliases.values())))
+                alias_values = set(aliases.values())
+                if len(alias_values) != 1:
+                    raise AuthoringError(
+                        "diagnostic trigger aliases conflict with decision_type"
+                    )
+                alias_value = next(iter(alias_values))
+                if declared is None:
+                    trigger["decision_type"] = alias_value
+                elif declared == alias_value and declared in valid_decision_types:
+                    pass
+                else:
+                    raise AuthoringError(
+                        "diagnostic trigger aliases conflict with decision_type"
+                    )
                 for key in aliases:
                     trigger.pop(key)
                     self._record_diagnostic_normalization(
-                        f"trigger_alias_{key}_to_decision_type"
+                        (
+                            f"trigger_alias_{key}_to_decision_type"
+                            if declared is None
+                            else f"trigger_redundant_alias_{key}_removed"
+                        )
                     )
                 result["trigger"] = trigger
         evidence_ids = result.get("evidence_decision_ids")
@@ -653,7 +675,11 @@ class DurableModelAuthor:
         if not isinstance(candidate, Mapping):
             raise AuthoringError("candidate_skill must be an object or null")
         if self.require_skill_candidate:
-            return self._normalize_required_candidate(candidate, assignment)
+            try:
+                return self._normalize_required_candidate(candidate, assignment)
+            except AuthoringError as exc:
+                self.record_diagnostic_rejection(f"candidate normalization: {exc}")
+                raise
         return dict(candidate)
 
     def consolidate_guide(
