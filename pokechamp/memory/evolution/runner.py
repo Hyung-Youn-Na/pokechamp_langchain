@@ -953,12 +953,14 @@ class SubprocessBattleRunner:
         for row in tool_rows:
             identity = cls._decision_identity(row)
             assert identity is not None
+            trust = cls._classify_tool_resolution(row)
             tools_by_identity.setdefault(identity, []).append(
                 {
                     "tool_call": dict(row["tool_call"]),
                     "tool_result": str(row["tool_result"]),
                     "disposition": str(row["disposition"]),
                     "counts_toward_budget": bool(row["counts_toward_budget"]),
+                    "evidence_trust": trust,
                 }
             )
 
@@ -1063,12 +1065,13 @@ class SubprocessBattleRunner:
             "scope": "public gameplay prompts, model calls, and resolved tools",
             "evidence_policy": {
                 "computed_tools": (
-                    "Prefer exact recorded calculations and matchup results over "
-                    "unaided model memory for their source decision."
+                    "Prefer a calculation over unaided model memory only when its "
+                    "evidence_trust.authority is validated_calculation. Check its "
+                    "attacker/defender direction and scenario assumptions."
                 ),
                 "advisory_tools": (
-                    "Predicted moves and strategy insights are advisory, not "
-                    "observed opponent facts."
+                    "Predicted moves, advisory damage scenarios, and strategy "
+                    "insights are not observed opponent facts."
                 ),
                 "citation": (
                     "Use this packet to interpret a source segment, but cite only "
@@ -1078,6 +1081,87 @@ class SubprocessBattleRunner:
             "preview": preview,
             "decision_traces": decision_traces,
             "source_artifacts": source_artifacts,
+        }
+
+    @staticmethod
+    def _classify_tool_resolution(row: Mapping[str, Any]) -> dict[str, Any]:
+        """Validate calculator direction before the Author may trust it."""
+        call = row.get("tool_call")
+        name = call.get("tool") if isinstance(call, Mapping) else None
+        if row.get("disposition") != "executed":
+            return {"authority": "not_executed"}
+        if name != "calculate_damage":
+            authority = (
+                "advisory"
+                if name in {"predict_opponent_moves", "get_strategy_insight"}
+                else "recorded_tool_result"
+            )
+            return {"authority": authority}
+
+        raw_result = row.get("tool_result")
+        try:
+            result = json.loads(raw_result) if isinstance(raw_result, str) else None
+        except json.JSONDecodeError:
+            return {"authority": "malformed_result"}
+        if not isinstance(result, Mapping):
+            return {"authority": "malformed_result"}
+        if result.get("schema") != "pokechamp-damage-calculation-v2":
+            return {"authority": "legacy_unvalidated_calculation"}
+        if result.get("calculation_status") == "error" or result.get("error"):
+            return {"authority": "tool_error"}
+
+        args = call.get("args") if isinstance(call, Mapping) else None
+        if not isinstance(args, Mapping):
+            raise RunnerContractError("damage calculation arguments are malformed")
+        expected_attacker_side = args.get("attacker_side", "player")
+        expected_defender_side = (
+            "opponent" if expected_attacker_side == "player" else "player"
+        )
+        if (
+            expected_attacker_side not in {"player", "opponent"}
+            or result.get("calculation_status") != "success"
+            or result.get("direction_validated") is not True
+            or result.get("attacker_side") != expected_attacker_side
+            or result.get("defender_side") != expected_defender_side
+        ):
+            raise RunnerContractError("damage calculation direction mismatch")
+
+        for arg_name, result_name in (
+            ("source_species", "attacker"),
+            ("target_species", "defender"),
+            ("move_name", "move"),
+        ):
+            expected_value = args.get(arg_name)
+            actual_value = result.get(result_name)
+            if expected_value is not None and (
+                not isinstance(expected_value, str)
+                or not isinstance(actual_value, str)
+                or normalize_species(expected_value) != normalize_species(actual_value)
+            ):
+                raise RunnerContractError(f"damage calculation {result_name} mismatch")
+
+        move_knowledge = result.get("move_knowledge")
+        evidence_role = result.get("evidence_role")
+        assumptions = result.get("scenario_assumptions")
+        if (
+            move_knowledge
+            not in {
+                "known_player_move",
+                "confirmed_opponent_move",
+                "predicted_opponent_move",
+            }
+            or evidence_role not in {"computed_current_state", "advisory_scenario"}
+            or not isinstance(assumptions, list)
+            or any(not isinstance(value, str) for value in assumptions)
+        ):
+            raise RunnerContractError("damage calculation provenance is malformed")
+        return {
+            "authority": "validated_calculation",
+            "attacker_side": expected_attacker_side,
+            "defender_side": expected_defender_side,
+            "move_knowledge": move_knowledge,
+            "scenario_role": evidence_role,
+            "scenario_assumptions": list(assumptions),
         }
 
     @classmethod

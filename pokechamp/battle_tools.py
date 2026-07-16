@@ -17,8 +17,10 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from langchain_core.tools import tool
 from poke_env.data import to_id_str
@@ -230,6 +232,154 @@ def _find_player_pokemon(
     return None
 
 
+DamageSide = Literal["player", "opponent"]
+
+
+def _damage_error(message: str, *, attacker_side: str | None = None) -> str:
+    """Return a machine-identifiable, non-authoritative damage-tool error."""
+    result: dict[str, Any] = {
+        "schema": "pokechamp-damage-calculation-v2",
+        "calculation_status": "error",
+        "error": message,
+        "evidence_role": "not_evidence",
+    }
+    if attacker_side in {"player", "opponent"}:
+        result["attacker_side"] = attacker_side
+        result["defender_side"] = "opponent" if attacker_side == "player" else "player"
+    return json.dumps(result, ensure_ascii=False)
+
+
+def _find_damage_pokemon(
+    side: DamageSide,
+    species: Optional[str],
+    ctx: BattleContext,
+) -> tuple[Optional[Pokemon], Optional[str], Optional[str]]:
+    """Strictly resolve one damage participant on the requested side.
+
+    Unlike the compatibility lookup helpers used by older tools, an explicit
+    species never falls back to the active Pokemon.  That fail-closed behavior
+    prevents a request for ``opponent -> player`` damage from silently becoming
+    ``player -> opponent`` damage when the caller omits ``attacker_side``.
+    """
+    active = ctx.active_pokemon if side == "player" else ctx.opponent_pokemon
+    team_attr = "team" if side == "player" else "opponent_team"
+    team = getattr(ctx.battle, team_attr, {}) if ctx.battle is not None else {}
+
+    if species is None:
+        if active is None:
+            return None, None, f"No active {side} Pokemon in context"
+        if getattr(active, "fainted", False):
+            return None, None, f"Active {side} Pokemon is fainted"
+        return active, "active", None
+
+    species_id = to_id_str(species)
+    candidates: list[Pokemon] = []
+    if active is not None:
+        candidates.append(active)
+    if isinstance(team, Mapping):
+        candidates.extend(mon for mon in team.values() if mon is not active)
+
+    for mon in candidates:
+        if to_id_str(str(mon.species)) != species_id:
+            continue
+        if getattr(mon, "fainted", False):
+            return None, None, f"{side} Pokemon '{species}' is fainted"
+        location = "active" if mon is active else "bench"
+        return mon, location, None
+
+    return (
+        None,
+        None,
+        f"Pokemon '{species}' was not found on the {side} side; no fallback was used",
+    )
+
+
+def _known_move(mon: Pokemon, move_id: str) -> Optional[Move]:
+    """Return the runtime Move object when it is known on ``mon``."""
+    moves = getattr(mon, "moves", {})
+    if not isinstance(moves, Mapping):
+        return None
+    for key, move in moves.items():
+        candidate_id = to_id_str(str(getattr(move, "id", key)))
+        if candidate_id == move_id:
+            return move
+    return None
+
+
+def _normalise_move_ids(values: Any) -> set[str]:
+    """Normalize predictor output containing either move IDs or Move objects."""
+    if not isinstance(values, (list, tuple, set)):
+        return set()
+    return {
+        to_id_str(str(getattr(value, "id", value)))
+        for value in values
+        if value is not None
+    }
+
+
+def _resolve_damage_move(
+    move_name: str,
+    attacker: Pokemon,
+    attacker_side: DamageSide,
+    ctx: BattleContext,
+) -> tuple[Optional[Move], Optional[str], Optional[str]]:
+    """Resolve a real player move or a confirmed/predicted opponent move."""
+    move_id = to_id_str(move_name)
+    runtime_move = _known_move(attacker, move_id)
+    if runtime_move is not None:
+        knowledge = (
+            "known_player_move"
+            if attacker_side == "player"
+            else "confirmed_opponent_move"
+        )
+        return runtime_move, knowledge, None
+
+    if attacker_side == "player":
+        return (
+            None,
+            None,
+            f"Player Pokemon '{attacker.species}' does not know move '{move_name}'",
+        )
+
+    confirmed_ids: set[str] = set()
+    predicted_ids: set[str] = set()
+    try:
+        predicted = ctx.sim.get_opponent_current_moves(
+            mon=attacker, return_separate=True
+        )
+        if isinstance(predicted, tuple) and len(predicted) == 2:
+            confirmed_ids = _normalise_move_ids(predicted[0])
+            predicted_ids = _normalise_move_ids(predicted[1])
+    except Exception:  # noqa: BLE001 - return a structured tool error below
+        pass
+
+    if move_id in confirmed_ids:
+        try:
+            return (
+                Move(move_id, gen=ctx.sim.gen.gen),
+                "confirmed_opponent_move",
+                None,
+            )
+        except Exception:
+            return None, None, f"Move '{move_name}' could not be constructed"
+    if move_id in predicted_ids:
+        try:
+            return (
+                Move(move_id, gen=ctx.sim.gen.gen),
+                "predicted_opponent_move",
+                None,
+            )
+        except Exception:
+            return None, None, f"Move '{move_name}' could not be constructed"
+
+    return (
+        None,
+        None,
+        f"Opponent move '{move_name}' is neither confirmed nor predicted for "
+        f"'{attacker.species}'; call predict_opponent_moves first",
+    )
+
+
 def _pokemon_to_dict(pokemon: Pokemon) -> dict:
     """Serialise key Pokemon fields for tool output."""
     return {
@@ -366,43 +516,62 @@ def calculate_damage(
     move_name: str,
     target_species: Optional[str] = None,
     source_species: Optional[str] = None,
+    attacker_side: Literal["player", "opponent"] = "player",
 ) -> str:
-    """Calculate estimated damage for a move against the opponent.
+    """Calculate directional damage from either side of the battle.
 
     Uses the battle engine's damage formula to estimate how much HP
-    the target will lose, how many turns to KO, and KO probability.
+    the target will lose and how many turns it takes to KO. Explicit
+    species are resolved strictly on their requested side and never
+    fall back to another Pokemon.
 
     Args:
         move_name: The move to evaluate (e.g. "thunderbolt").
             Only damaging moves (physical/special category) produce
             meaningful results — status moves will be rejected.
-        target_species: Opponent species name. Defaults to current
-            opponent active Pokemon.  When specified, the tool will
-            look up the matching opponent team member.
-        source_species: Attacker species — a SWITCH-IN (bench) Pokemon
-            you are considering. Defaults to your current active
-            Pokemon. Pass a bench Pokemon's species to estimate how
-            much damage it would do if you switched it in. The result
-            carries a switch-cost reminder — switching costs a full turn
-            (free move for the opponent + entry-hazard damage), so weigh
-            the cost before choosing to switch just for a damage edge.
+        target_species: Defender species on the side opposite
+            ``attacker_side``. Defaults to that side's active Pokemon.
+        source_species: Attacker species on ``attacker_side``. Defaults
+            to that side's active Pokemon. A bench source represents a
+            switch-in scenario and is labeled as such.
+        attacker_side: Side using the move: ``"player"`` (default) or
+            ``"opponent"``. Always set this to ``"opponent"`` when
+            estimating an incoming opponent attack. Unrevealed opponent
+            moves are accepted only when the move predictor lists them,
+            and their results are labeled as advisory hypotheses.
 
     Returns:
         JSON string with min/max HP loss, turns to KO, and details.
     """
     ctx = get_battle_context()
-    mon = _find_player_pokemon(source_species, ctx) or ctx.active_pokemon
-    mon_opp = _find_opponent_pokemon(target_species, ctx)
-    is_bench_source = bool(source_species) and mon is not ctx.active_pokemon
+    if attacker_side not in {"player", "opponent"}:
+        return _damage_error("attacker_side must be either 'player' or 'opponent'")
+    defender_side: DamageSide = "opponent" if attacker_side == "player" else "player"
+    mon, attacker_location, source_error = _find_damage_pokemon(
+        attacker_side, source_species, ctx
+    )
+    if source_error is not None or mon is None:
+        return _damage_error(
+            source_error or "Attacker could not be resolved",
+            attacker_side=attacker_side,
+        )
+    mon_opp, defender_location, target_error = _find_damage_pokemon(
+        defender_side, target_species, ctx
+    )
+    if target_error is not None or mon_opp is None:
+        return _damage_error(
+            target_error or "Defender could not be resolved",
+            attacker_side=attacker_side,
+        )
 
-    if mon is None or mon_opp is None:
-        return json.dumps({"error": "No active Pokemon in context"})
-
-    # Find the move (from the actual attacker's moveset for PP/state)
-    try:
-        move = _find_move(move_name, ctx, mon=mon)
-    except Exception:
-        return json.dumps({"error": f"Move '{move_name}' not found"})
+    move, move_knowledge, move_error = _resolve_damage_move(
+        move_name, mon, attacker_side, ctx
+    )
+    if move_error is not None or move is None or move_knowledge is None:
+        return _damage_error(
+            move_error or f"Move '{move_name}' not found",
+            attacker_side=attacker_side,
+        )
 
     # Dynamic moves (weather ball / tera blast / ivy cudgel / facade /
     # knockoff / hex etc.): resolve the real type AND power via the Showdown
@@ -419,30 +588,33 @@ def calculate_damage(
     # damage numbers and would return absurd turns_to_ko values.
     move_cat = str(move.category).upper() if move.category else ""
     if "STATUS" in move_cat or move.base_power == 0:
-        return json.dumps(
-            {
-                "error": (
-                    f"'{move_name}' is a status move (category: {move_cat}), "
-                    "not a damaging move. Use get_move_details for status move info."
-                ),
-            }
+        return _damage_error(
+            f"'{move_name}' is a status move (category: {move_cat}), not a "
+            "damaging move. Use get_move_details for status move info.",
+            attacker_side=attacker_side,
         )
 
     try:
         # Use LocalSim for damage calculation via calculate_remaining_hp
-        hp1, hp2, m1_ok, m2_ok = ctx.sim.calculate_remaining_hp(
+        attacking_team = (
+            ctx.battle.team if attacker_side == "player" else ctx.battle.opponent_team
+        )
+        defending_team = (
+            ctx.battle.opponent_team if attacker_side == "player" else ctx.battle.team
+        )
+        _hp1, hp2, _m1_ok, _m2_ok, raw_turns = ctx.sim.calculate_remaining_hp(
             p1=mon,
             p2=mon_opp,
             m1=move,
-            m2=Move("splash", gen=ctx.sim.gen.gen),  # placeholder for opponent
+            # Damage is conditional only on the selected attack.  Passing a
+            # status placeholder here incorrectly makes Sucker Punch fail.
+            m2=None,
+            return_turns=True,
+            team=attacking_team,
+            opp_team=defending_team,
         )
-
-        # Estimate turns to faint
-        from pokechamp.prompts import get_number_turns_faint
-
-        turns, remaining_hp = get_number_turns_faint(
-            mon, move, mon_opp, ctx.sim, return_hp=True
-        )
+        turns = int(math.ceil(raw_turns))
+        remaining_hp = hp2
 
         # Oracle damage correction: replace the LocalSim HP/turns estimate with
         # the oracle's Showdown-accurate damage. Every damaging move is now
@@ -458,7 +630,11 @@ def calculate_damage(
         # replace the sim value — it would report hp_lost 0% while leaving the
         # sim-derived turns_to_ko, yielding a self-contradictory observation.
         dmg_median = outcome.get("damage_pct_median") if outcome else None
-        if outcome and (dmg_median or 0) > 0:
+        if (
+            outcome is not None
+            and isinstance(dmg_median, (int, float))
+            and dmg_median > 0
+        ):
             hp2 = max(0, round(100 - dmg_median))
             ko = outcome.get("ko") or {}
             if ko.get("ohko_chance") is not None and ko["ohko_chance"] >= 0.5:
@@ -467,19 +643,36 @@ def calculate_damage(
                 turns = 2
 
         result = {
+            "schema": "pokechamp-damage-calculation-v2",
+            "calculation_status": "success",
+            "direction_validated": True,
             "move": move_name,
             "attacker": str(mon.species),
             "defender": str(mon_opp.species),
+            "attacker_side": attacker_side,
+            "defender_side": defender_side,
+            "attacker_location": attacker_location,
+            "defender_location": defender_location,
+            "move_knowledge": move_knowledge,
             "defender_hp_after": f"{hp2}%",
             "hp_lost": f"{100 - hp2}%",
             "turns_to_ko": turns,
-            "estimated_remaining_hp": round(remaining_hp, 3) if remaining_hp else None,
+            "estimated_remaining_hp": round(remaining_hp, 3),
         }
+        assumptions: list[str] = []
+        if attacker_location == "bench":
+            assumptions.append(f"{attacker_side}_switch_required")
+        if move_knowledge == "predicted_opponent_move":
+            assumptions.append("opponent_move_unrevealed")
+        result["scenario_assumptions"] = assumptions
+        result["evidence_role"] = (
+            "computed_current_state" if not assumptions else "advisory_scenario"
+        )
         # Source attribution + switch-cost guard (EXP-071): when the attacker
         # is a bench/switch-in candidate, flag both the source (for observation)
         # and the switch cost so the agent weighs the tempo/hazard loss, not
         # just the raw damage edge — preventing reckless hard-switching.
-        if is_bench_source:
+        if attacker_side == "player" and attacker_location == "bench":
             result["attacker_source"] = f"bench:{mon.species}"
             result["switch_cost_note"] = (
                 f"Switching to {mon.species} costs a full turn: the opponent "
@@ -487,6 +680,17 @@ def calculate_damage(
                 "damage (Stealth Rock/Spikes) on entry. Only switch if your "
                 "active is KO'd next turn / fully walled / the opponent is "
                 "setting up — not just because this damage is higher."
+            )
+        elif attacker_side == "opponent" and attacker_location == "bench":
+            result["opponent_switch_note"] = (
+                f"{mon.species} is not currently active; this damage requires the "
+                "opponent to switch first and cannot occur as an immediate attack."
+            )
+        if move_knowledge == "predicted_opponent_move":
+            result["prediction_note"] = (
+                f"{move_name} is predicted but not revealed for {mon.species}; "
+                "the damage mechanics are computed, but move availability is an "
+                "advisory hypothesis rather than an observed fact."
             )
         # N-roll damage range (난수 분산 반영). median 단일 값에 min/max 부가.
         if outcome:
@@ -504,7 +708,7 @@ def calculate_damage(
             result["type_source"] = "showdown_oracle"
         return json.dumps(result, ensure_ascii=False)
     except Exception as e:
-        return json.dumps({"error": str(e)})
+        return _damage_error(str(e), attacker_side=attacker_side)
 
 
 @tool(parse_docstring=True)
@@ -828,9 +1032,9 @@ def simulate_turn(player_move: str, estimated_opponent_move: str) -> str:
         # Guard: only apply a real (>0) median; zero keeps the sim value.
         pmed = player_outcome.get("damage_pct_median") if player_outcome else None
         omed = opp_outcome.get("damage_pct_median") if opp_outcome else None
-        if player_outcome and (pmed or 0) > 0:
+        if isinstance(pmed, (int, float)) and pmed > 0:
             hp2 = max(0, round(100 - pmed))
-        if opp_outcome and (omed or 0) > 0:
+        if isinstance(omed, (int, float)) and omed > 0:
             hp1 = max(0, round(100 - omed))
 
         result = {

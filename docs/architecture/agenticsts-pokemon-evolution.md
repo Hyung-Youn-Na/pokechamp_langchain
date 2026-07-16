@@ -618,8 +618,18 @@ segment에 근거한 보완적이고 전이 가능한 정책을 쓰게 하는 �
 
 반복되는 중간 prompt는 최초/최종 checkpoint로 줄이되 모든 모델 응답과 tool resolution은
 보존한다. provider-private thinking metadata는 gameplay 모델이 제공받은 지식이 아니므로
-제외한다. 계산·상성 결과는 해당 source state에서 Author의 비근거 내부 기억보다 우선하고,
-move prediction과 strategy insight는 관측 사실이 아닌 advisory로 표시한다. 이 패킷은
+제외한다. `calculate_damage`는 `attacker_side=player|opponent`를 갖는 대칭형 계약이다. 기본은
+player→opponent이고, 상대의 예상 공격은 반드시 `attacker_side=opponent`로 호출해
+opponent→player로 계산한다. `source_species`와 `target_species`는 각 진영에서 strict lookup하며,
+찾지 못한 종이나 플레이어가 실제로 보유하지 않은 기술은 active/move fallback 없이 오류로
+종료한다. 상대의 미공개 기술은 predictor가 반환한 경우에만 계산하고
+`predicted_opponent_move`/`advisory_scenario`로 표시한다.
+
+damage result는 attacker/defender side·species, move knowledge, switch/prediction assumption을
+함께 기록한다. Runner는 이 방향성과 호출 인자를 다시 대조해 통과한 결과에만
+`evidence_trust.authority=validated_calculation`을 부여한다. Author는 이 값이 있는 계산의 수치
+mechanics만 내부 기억보다 우선하며, predicted move와 switch 전제는 계속 가정으로 취급한다.
+move prediction과 strategy insight도 관측 사실이 아닌 advisory다. 이 패킷은
 해석용 보조 지식이며 L4/L5의 `public_evidence_paths`로 직접 인용할 수 없다. 강제 진단에서
 패킷이 없거나 schema/decision trace가 비어 있으면 Author 호출 전에 fail-closed한다.
 등록 gated Author의 prompt bytes와 입력 계약은 그대로 유지한다.
@@ -628,6 +638,10 @@ move prediction과 strategy insight는 관측 사실이 아닌 advisory로 표�
 `.temp/experiments/agenticsts-forced-diagnostic/s50-glm52-seed42-c6baabd-r1`은 S32까지의
 방향 탐색 산물로만 보존하고 resume하지 않는다. 지식 패킷은 Author 입력과 artifact hash를
 바꾸는 실험 변수이므로, 새 commit·빈 immutable root에서 P0부터 다시 시작한다.
+지식 패킷을 처음 적용한 `s50-glm52-seed42-a737029-r1`과 `-r2`도 구형 단방향 damage 도구가
+상대 공격 요청을 player→opponent 계산으로 뒤집은 결과를 Author에게 전달했으므로 해석하거나
+resume하지 않는다. 실제 FINAL HOLDOUT tombstone은 생성되지 않았으며, 대칭형 계약 commit의
+새 immutable root에서 다시 시작한다.
 
 Gameplay는 기존 `ollama/glm-5.1:cloud`를 유지한다. Post-battle author만
 `ollama/glm-5.2:cloud`로 분리하고 Ollama native `think=max`, `num_ctx=1,000,000`,

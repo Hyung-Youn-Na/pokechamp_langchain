@@ -202,8 +202,9 @@ class TestSharedOracleSingleton:
     def test_singleton_returns_same_instance(self) -> None:
         from pokechamp import showdown_oracle as mod
 
-        with patch.object(ShowdownOracle, "_verify_dist"), patch.object(
-            ShowdownOracle, "_spawn"
+        with (
+            patch.object(ShowdownOracle, "_verify_dist"),
+            patch.object(ShowdownOracle, "_spawn"),
         ):
             mod._shared_oracle = None
             a = get_shared_oracle()
@@ -267,7 +268,10 @@ class TestResolveMoveOutcomeViaOracle:
         ctx = _make_ctx(enable_oracle=False)
         assert (
             _resolve_move_outcome_via_oracle(
-                ctx, Move("weatherball", gen=9), ctx.active_pokemon, ctx.opponent_pokemon
+                ctx,
+                Move("weatherball", gen=9),
+                ctx.active_pokemon,
+                ctx.opponent_pokemon,
             )
             is None
         )
@@ -275,14 +279,14 @@ class TestResolveMoveOutcomeViaOracle:
     def test_dynamic_type_move_returns_outcome(self) -> None:
         ctx = _make_ctx()
         move = Move("weatherball", gen=9)
-        with patch(
-            "pokechamp.battle_state_mapper.battle_to_oracle_payload",
-            return_value=_payload("weatherball", "raindance"),
-        ), patch(
-            "pokechamp.showdown_oracle.get_shared_oracle"
-        ) as gso, patch(
-            "pokechamp.showdown_oracle.get_oracle_cache"
-        ) as gc:
+        with (
+            patch(
+                "pokechamp.battle_state_mapper.battle_to_oracle_payload",
+                return_value=_payload("weatherball", "raindance"),
+            ),
+            patch("pokechamp.oracle_backend.get_oracle") as gso,
+            patch("pokechamp.oracle_backend.get_cache") as gc,
+        ):
             oracle = MagicMock()
             oracle.query.return_value = {
                 "ok": True,
@@ -313,14 +317,14 @@ class TestResolveMoveOutcomeViaOracle:
         # (140 under status) + damage so the tool can correct the estimate.
         ctx = _make_ctx()
         move = Move("facade", gen=9)
-        with patch(
-            "pokechamp.battle_state_mapper.battle_to_oracle_payload",
-            return_value=_payload("facade"),
-        ), patch(
-            "pokechamp.showdown_oracle.get_shared_oracle"
-        ) as gso, patch(
-            "pokechamp.showdown_oracle.get_oracle_cache"
-        ) as gc:
+        with (
+            patch(
+                "pokechamp.battle_state_mapper.battle_to_oracle_payload",
+                return_value=_payload("facade"),
+            ),
+            patch("pokechamp.oracle_backend.get_oracle") as gso,
+            patch("pokechamp.oracle_backend.get_cache") as gc,
+        ):
             oracle = MagicMock()
             oracle.query.return_value = {
                 "ok": True,
@@ -344,14 +348,14 @@ class TestResolveMoveOutcomeViaOracle:
         # (이전엔 is_dynamic_move 게이트로 None.) 전 무브 동일 척도 보장.
         ctx = _make_ctx()
         move = Move("thunderbolt", gen=9)
-        with patch(
-            "pokechamp.battle_state_mapper.battle_to_oracle_payload",
-            return_value=_payload("thunderbolt"),
-        ), patch(
-            "pokechamp.showdown_oracle.get_shared_oracle"
-        ) as gso, patch(
-            "pokechamp.showdown_oracle.get_oracle_cache"
-        ) as gc:
+        with (
+            patch(
+                "pokechamp.battle_state_mapper.battle_to_oracle_payload",
+                return_value=_payload("thunderbolt"),
+            ),
+            patch("pokechamp.oracle_backend.get_oracle") as gso,
+            patch("pokechamp.oracle_backend.get_cache") as gc,
+        ):
             oracle = MagicMock()
             oracle.query.return_value = {
                 "ok": True,
@@ -374,14 +378,14 @@ class TestResolveMoveOutcomeViaOracle:
     def test_oracle_unavailable_falls_back(self) -> None:
         ctx = _make_ctx()
         move = Move("weatherball", gen=9)
-        with patch(
-            "pokechamp.battle_state_mapper.battle_to_oracle_payload",
-            return_value=_payload("weatherball"),
-        ), patch(
-            "pokechamp.showdown_oracle.get_shared_oracle", return_value=None
-        ), patch(
-            "pokechamp.showdown_oracle.get_oracle_cache"
-        ) as gc:
+        with (
+            patch(
+                "pokechamp.battle_state_mapper.battle_to_oracle_payload",
+                return_value=_payload("weatherball"),
+            ),
+            patch("pokechamp.oracle_backend.get_oracle", return_value=None),
+            patch("pokechamp.oracle_backend.get_cache") as gc,
+        ):
             cache = MagicMock()
             cache.get.return_value = _CACHE_MISS
             gc.return_value = cache
@@ -401,14 +405,14 @@ class TestResolveMoveOutcomeViaOracle:
             "damage_pct_max": None,
             "ko": None,
         }
-        with patch(
-            "pokechamp.battle_state_mapper.battle_to_oracle_payload",
-            return_value=_payload("weatherball"),
-        ), patch(
-            "pokechamp.showdown_oracle.get_shared_oracle"
-        ) as gso, patch(
-            "pokechamp.showdown_oracle.get_oracle_cache"
-        ) as gc:
+        with (
+            patch(
+                "pokechamp.battle_state_mapper.battle_to_oracle_payload",
+                return_value=_payload("weatherball"),
+            ),
+            patch("pokechamp.oracle_backend.get_oracle") as gso,
+            patch("pokechamp.oracle_backend.get_cache") as gc,
+        ):
             cache = MagicMock()
             cache.get.return_value = cached_outcome
             gc.return_value = cache

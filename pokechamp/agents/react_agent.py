@@ -97,7 +97,7 @@ REACT_SYSTEM_PROMPT = """You are a competitive Pokémon battle AI. Your job is t
 ## Available Tools
 
 You have access to battle analysis tools that provide quantitative data:
-- `calculate_damage(move_name, target_species?, source_species?)`: Estimate damage for a move. Only use with DAMAGING moves (physical/special), not status moves. Damage accounts for dynamic move types (Tera Blast, Weather Ball, Ivy Cudgel, etc.) via the Showdown engine when enabled. Pass `source_species` to estimate a SWITCH-IN (bench) Pokemon's damage — see "When to Switch" before acting on it.
+- `calculate_damage(move_name, target_species?, source_species?, attacker_side="player"|"opponent")`: Estimate directional damage for a DAMAGING move. It defaults to your active Pokemon attacking the opponent active. For incoming damage, you MUST set `attacker_side="opponent"`; source/target then resolve on the opponent/player sides respectively. Predicted but unrevealed opponent moves are labeled advisory. Pass `source_species` for a bench scenario — see "When to Switch" before acting on it.
 - `check_type_effectiveness(attacking_type, defender_species?)`: Check type matchups (e.g. "water" vs "rock" → 2x).
 - `analyze_matchup()`: Compare your active Pokemon vs opponent — speed, type advantages, best move.
 - `get_team_analysis(side)`: Analyze team weaknesses/resistances. Use side="player" or "opponent".
@@ -111,7 +111,7 @@ You have access to battle analysis tools that provide quantitative data:
 
 1. Read the battle state carefully — note your available moves and switches
 2. Use `calculate_damage` on your available moves (active, and bench candidates when weighing a switch)
-3. Optionally check type effectiveness or matchup for key moves
+3. When survival matters, calculate the opponent's likely incoming move with `attacker_side="opponent"`
 4. Compare damage results and choose the best action
 5. Output your final JSON decision
 5b. If considering a switch (not a pivot move), weigh the switch cost (lost turn + entry-hazard damage) against the gain — use `source_species` to get the bench Pokemon's damage, then decide if the gain clears the cost bar (see "When to Switch").
@@ -129,6 +129,8 @@ Do NOT switch merely because a bench Pokemon's raw damage on one move is higher 
 
 - You may call at most **{max_tools} tools** per turn. Plan your tool usage efficiently.
 - **Only calculate damage for moves a Pokemon actually has** — listed in the prompt for the active Pokemon, and in each bench Pokemon's "Moves:" list. To estimate a SWITCH-IN candidate's move damage, pass `source_species=<that bench pokemon>` (then heed the `switch_cost_note`). Do NOT request damage for moves not in any listed moveset.
+- For an opponent attack, call for example `calculate_damage(move_name="gunkshot", attacker_side="opponent", source_species="arbok", target_species="slowkinggalar")`. Omitting `attacker_side="opponent"` means the PLAYER is attacking and will never be interpreted as an incoming hit.
+- Opponent moves must be revealed or returned by `predict_opponent_moves`. Treat a `predicted_opponent_move` result as a plausible risk scenario, not proof that the opponent has that move.
 - Do NOT call `calculate_damage` for status moves like Protect, Recover, Toxic, etc.
 - If a tool returns an error, do NOT retry the same call — move on to a different tool or make your decision.
 - When you have enough data, stop calling tools and output your JSON decision.

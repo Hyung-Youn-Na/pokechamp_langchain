@@ -434,6 +434,50 @@ class TestBattleStateMapper:
         for key in required_keys:
             assert key in payload, f"Missing key: {key}"
 
+    def test_opponent_attack_maps_actor_to_opponent_side(self) -> None:
+        """Incoming damage keeps opponent as actor and player as target."""
+        player = _make_pokemon(species="slowkinggalar")
+        opponent = _make_pokemon(species="arbok")
+        battle = _make_battle(
+            team={"p1": player},
+            opponent_team={"p2": opponent},
+            player_role="p1",
+        )
+
+        payload = battle_to_oracle_payload(
+            battle,
+            opponent,
+            player,
+            _make_move("gunkshot"),
+            request_id="incoming-damage",
+        )
+
+        assert payload["actor_side"] == "p2"
+        assert payload["target_side"] == "p1"
+        assert payload["active_state"]["p2"][0]["species_id"] == "arbok"
+        assert payload["active_state"]["p1"][0]["species_id"] == "slowkinggalar"
+
+    def test_opponent_attack_uses_identity_in_mirror_match(self) -> None:
+        """Same-species teams do not obscure the opponent attacker's side."""
+        player = _make_pokemon(species="ditto")
+        opponent = _make_pokemon(species="ditto")
+        battle = _make_battle(
+            team={"p1": player},
+            opponent_team={"p2": opponent},
+            player_role="p1",
+        )
+
+        payload = battle_to_oracle_payload(
+            battle,
+            opponent,
+            player,
+            _make_move("tackle"),
+            request_id="incoming-mirror-damage",
+        )
+
+        assert payload["actor_side"] == "p2"
+        assert payload["target_side"] == "p1"
+
     def test_full_payload_immutability(self) -> None:
         """Source objects are not mutated by battle_to_oracle_payload."""
         user = _make_pokemon(species="charizard", boosts={"atk": 2})
@@ -1306,9 +1350,7 @@ def test_lightscreen_halves_special_damage(real_oracle: Any) -> None:
     The Showdown side-condition event doesn't fire in the hand-built Battle,
     so the worker applies the screen multiplier directly (oracle-worker.js).
     """
-    base = _make_oracle_payload(
-        "surf", team_p1=_SQUIRTLE_TEAM, team_p2=_BLASTOISE_TEAM
-    )
+    base = _make_oracle_payload("surf", team_p1=_SQUIRTLE_TEAM, team_p2=_BLASTOISE_TEAM)
     screened = _make_oracle_payload(
         "surf",
         team_p1=_SQUIRTLE_TEAM,
@@ -1320,9 +1362,9 @@ def test_lightscreen_halves_special_damage(real_oracle: Any) -> None:
     assert r_base["ok"] and r_screened["ok"]
     d_base = r_base["damage"]["max_pct"]
     d_screened = r_screened["damage"]["max_pct"]
-    assert d_screened <= d_base * 0.55, (
-        f"lightscreen did not halve special damage: {d_screened} vs {d_base}"
-    )
+    assert (
+        d_screened <= d_base * 0.55
+    ), f"lightscreen did not halve special damage: {d_screened} vs {d_base}"
 
 
 @pytest.mark.oracle
@@ -1340,9 +1382,7 @@ def test_generic_move_returns_damage(real_oracle: Any) -> None:
 def test_nroll_damage_range(real_oracle: Any) -> None:
     """roll_count=N samples the 0.85–1.0 damage spread → min ≤ median ≤ max.
     roll_count=1 collapses to a single sample (min == max, legacy compat)."""
-    base = _make_oracle_payload(
-        "surf", team_p1=_SQUIRTLE_TEAM, team_p2=_BLASTOISE_TEAM
-    )
+    base = _make_oracle_payload("surf", team_p1=_SQUIRTLE_TEAM, team_p2=_BLASTOISE_TEAM)
     payload_n = dict(base)
     payload_n["roll_count"] = 8
     r_n = real_oracle.query(payload_n)

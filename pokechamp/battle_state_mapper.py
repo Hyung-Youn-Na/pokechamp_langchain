@@ -392,6 +392,7 @@ def _determine_sides(
     # for both active and bench attackers (EXP-071).
     user_side = player_role  # default: user is on player's side
     player_team = getattr(battle, "team", {})
+    opp_team = getattr(battle, "opponent_team", {})
 
     def _team_has_identity(team: Any, obj: Any) -> bool:
         if isinstance(team, dict):
@@ -409,12 +410,13 @@ def _determine_sides(
     if user is not None:
         if _team_has_identity(player_team, user):
             user_side = player_role
+        elif _team_has_identity(opp_team, user):
+            user_side = "p2" if player_role == "p1" else "p1"
         else:
             # Not a player-team object by identity (e.g. an opponent mon
             # passed as the user to estimate incoming damage). Fall back to
             # a species match across both teams to place it correctly.
             user_species = _normalize_id(getattr(user, "species", ""))
-            opp_team = getattr(battle, "opponent_team", {})
             if _team_has_species(opp_team, user_species) and not _team_has_species(
                 player_team, user_species
             ):

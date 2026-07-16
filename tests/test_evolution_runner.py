@@ -796,6 +796,9 @@ def test_hydrator_joins_canonical_tool_resolution_by_call_id(tmp_path):
     assert trace["prompt_checkpoints"][0]["user_prompt"] == "Public battle state."
     assert trace["model_calls"][0]["tool_calls"][0]["name"] == "calculate_damage"
     assert trace["tool_resolutions"][0]["tool_result"] == '{"damage": 42}'
+    assert trace["tool_resolutions"][0]["evidence_trust"] == {
+        "authority": "legacy_unvalidated_calculation"
+    }
 
     tool_row["tool_call"]["id"] = "call-swapped"
     _write_jsonl(tool_path, [tool_row])
@@ -803,6 +806,78 @@ def test_hydrator_joins_canonical_tool_resolution_by_call_id(tmp_path):
     paths.result_path.write_text(json.dumps(envelope), encoding="utf-8")
     with pytest.raises(RunnerContractError, match="differs from LLM call"):
         runner.read_result(paths.result_path, assignment)
+
+
+def test_damage_tool_trust_validates_opponent_to_player_direction():
+    result = {
+        "schema": "pokechamp-damage-calculation-v2",
+        "calculation_status": "success",
+        "direction_validated": True,
+        "move": "gunkshot",
+        "attacker": "Arbok",
+        "defender": "Slowking-Galar",
+        "attacker_side": "opponent",
+        "defender_side": "player",
+        "move_knowledge": "predicted_opponent_move",
+        "evidence_role": "advisory_scenario",
+        "scenario_assumptions": ["opponent_move_unrevealed"],
+    }
+    row = {
+        "disposition": "executed",
+        "tool_call": {
+            "tool": "calculate_damage",
+            "args": {
+                "move_name": "gunkshot",
+                "attacker_side": "opponent",
+                "source_species": "arbok",
+                "target_species": "slowkinggalar",
+            },
+        },
+        "tool_result": json.dumps(result),
+    }
+
+    trust = SubprocessBattleRunner._classify_tool_resolution(row)
+
+    assert trust == {
+        "authority": "validated_calculation",
+        "attacker_side": "opponent",
+        "defender_side": "player",
+        "move_knowledge": "predicted_opponent_move",
+        "scenario_role": "advisory_scenario",
+        "scenario_assumptions": ["opponent_move_unrevealed"],
+    }
+
+
+def test_damage_tool_trust_rejects_inverted_result():
+    result = {
+        "schema": "pokechamp-damage-calculation-v2",
+        "calculation_status": "success",
+        "direction_validated": True,
+        "move": "gunkshot",
+        "attacker": "Slowking-Galar",
+        "defender": "Arbok",
+        "attacker_side": "player",
+        "defender_side": "opponent",
+        "move_knowledge": "known_player_move",
+        "evidence_role": "computed_current_state",
+        "scenario_assumptions": [],
+    }
+    row = {
+        "disposition": "executed",
+        "tool_call": {
+            "tool": "calculate_damage",
+            "args": {
+                "move_name": "gunkshot",
+                "attacker_side": "opponent",
+                "source_species": "arbok",
+                "target_species": "slowkinggalar",
+            },
+        },
+        "tool_result": json.dumps(result),
+    }
+
+    with pytest.raises(RunnerContractError, match="direction mismatch"):
+        SubprocessBattleRunner._classify_tool_resolution(row)
 
 
 @pytest.mark.parametrize(

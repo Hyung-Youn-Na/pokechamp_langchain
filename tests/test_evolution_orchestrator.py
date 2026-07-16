@@ -735,6 +735,8 @@ def test_force_active_author_receives_gameplay_prompt_and_tool_knowledge(tmp_pat
     )
     assert trace["tool_resolutions"][0]["tool_result"] == '{"damage":42}'
     assert "switching cost" in system
+    assert "validated_calculation" in system
+    assert "attacker_side" in system
     assert "gameplay_knowledge_context" not in request["battle"]
 
 
