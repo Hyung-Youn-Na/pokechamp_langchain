@@ -626,7 +626,10 @@ opponent→player로 계산한다. `source_species`와 `target_species`는 각 �
 `predicted_opponent_move`/`advisory_scenario`로 표시한다.
 
 damage result는 attacker/defender side·species, move knowledge, switch/prediction assumption을
-함께 기록한다. Runner는 이 방향성과 호출 인자를 다시 대조해 통과한 결과에만
+함께 기록한다. `defender_hp_before/after`를 모두 남기고 `hp_lost`는 full HP 기준이 아니라
+현재 HP의 실제 delta로 계산한다. Showdown effectiveness 또는 live type chart가 면역을
+확정하면 LocalSim의 minimum-one fallback을 사용하지 않고 0%/`turns_to_ko=null`로 기록한다.
+Runner는 이 방향성과 호출 인자를 다시 대조해 통과한 결과에만
 `evidence_trust.authority=validated_calculation`을 부여한다. Author는 이 값이 있는 계산의 수치
 mechanics만 내부 기억보다 우선하며, predicted move와 switch 전제는 계속 가정으로 취급한다.
 move prediction과 strategy insight도 관측 사실이 아닌 advisory다. 이 패킷은

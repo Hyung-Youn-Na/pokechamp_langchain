@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
+from poke_env.data import GenData
 from poke_env.environment.move import Move
+from poke_env.environment.pokemon_type import PokemonType
 
 from pokechamp.battle_tools import (
     BattleContext,
@@ -15,11 +17,24 @@ from pokechamp.battle_tools import (
 
 
 def _pokemon(species: str, moves: tuple[str, ...], *, active: bool) -> MagicMock:
+    types = {
+        "Slowking-Galar": (PokemonType.POISON, PokemonType.PSYCHIC),
+        "Arbok": (PokemonType.POISON, None),
+        "Raging-Bolt": (PokemonType.ELECTRIC, PokemonType.DRAGON),
+        "Landorus-Therian": (PokemonType.GROUND, PokemonType.FLYING),
+        "Gholdengo": (PokemonType.STEEL, PokemonType.GHOST),
+        "Zamazenta": (PokemonType.FIGHTING, None),
+    }
     mon = MagicMock()
     mon.species = species
     mon.moves = {move: Move(move, gen=9) for move in moves}
     mon.active = active
     mon.fainted = False
+    mon.current_hp_fraction = 1.0
+    mon.type_1, mon.type_2 = types[species]
+    mon.terastallized = False
+    mon.item = None
+    mon.ability = None
     return mon
 
 
@@ -36,7 +51,7 @@ def _context(
     battle.team = {"p1a": player, "p1b": player_bench}
     battle.opponent_team = {"p2a": opponent, "p2b": opponent_bench}
     sim = MagicMock()
-    sim.gen.gen = 9
+    sim.gen = GenData.from_gen(9)
     sim.enable_showdown_oracle = False
     sim.calculate_remaining_hp.return_value = (100, 55, True, True, 1.8)
     sim.get_opponent_current_moves.return_value = ([], [])
@@ -171,3 +186,87 @@ def test_explicit_species_on_wrong_side_never_falls_back() -> None:
     assert result["calculation_status"] == "error"
     assert "not found on the opponent side" in result["error"]
     ctx.sim.calculate_remaining_hp.assert_not_called()
+
+
+def test_type_immunity_is_zero_damage_not_local_sim_minimum_one() -> None:
+    ctx, _player, _opponent = _context()
+    gholdengo = _pokemon("Gholdengo", ("shadowball",), active=False)
+    zamazenta = _pokemon("Zamazenta", ("closecombat",), active=True)
+    ctx.battle.team["p1b"] = gholdengo
+    ctx.battle.opponent_team["p2a"] = zamazenta
+    ctx.opponent_pokemon = zamazenta
+    ctx.sim.calculate_remaining_hp.return_value = (100, 99, True, True, 315.0)
+
+    result = _invoke(
+        move_name="closecombat",
+        attacker_side="opponent",
+        source_species="zamazenta",
+        target_species="gholdengo",
+    )
+
+    assert result["calculation_status"] == "success"
+    assert result["hp_lost"] == "0%"
+    assert result["defender_hp_after"] == "100%"
+    assert result["turns_to_ko"] is None
+    assert result["immunity"] is True
+    assert result["immunity_source"] == "local_type_chart"
+
+
+def test_terastallized_defender_uses_live_defensive_type() -> None:
+    ctx, _player, _opponent = _context()
+    gholdengo = _pokemon("Gholdengo", ("shadowball",), active=False)
+    gholdengo.terastallized = True
+    gholdengo._terastallized_type = PokemonType.NORMAL
+    zamazenta = _pokemon("Zamazenta", ("closecombat",), active=True)
+    ctx.battle.team["p1b"] = gholdengo
+    ctx.battle.opponent_team["p2a"] = zamazenta
+    ctx.opponent_pokemon = zamazenta
+    ctx.sim.calculate_remaining_hp.return_value = (100, 40, True, True, 2.0)
+
+    result = _invoke(
+        move_name="closecombat",
+        attacker_side="opponent",
+        source_species="zamazenta",
+        target_species="gholdengo",
+    )
+
+    assert result["hp_lost"] == "60%"
+    assert "immunity" not in result
+
+
+def test_hp_lost_is_delta_from_current_hp_not_from_full_hp() -> None:
+    ctx, _player, opponent = _context()
+    opponent.current_hp_fraction = 0.5
+    ctx.sim.calculate_remaining_hp.return_value = (100, 20, True, True, 1.0)
+
+    result = _invoke(move_name="psychic")
+
+    assert result["defender_hp_before"] == "50%"
+    assert result["defender_hp_after"] == "20%"
+    assert result["hp_lost"] == "30%"
+
+
+def test_oracle_damage_is_subtracted_from_current_hp() -> None:
+    ctx, _player, opponent = _context()
+    opponent.current_hp_fraction = 0.5
+    ctx.sim.enable_showdown_oracle = True
+    ctx.sim.calculate_remaining_hp.return_value = (100, 25, True, True, 1.0)
+    outcome = {
+        "type": "psychic",
+        "base_power": 90,
+        "effectiveness_multiplier": 1.0,
+        "damage_pct_median": 30.0,
+        "damage_pct_min": 28.0,
+        "damage_pct_max": 32.0,
+        "ko": {"ohko_chance": 0.0, "twohko_chance": 1.0},
+    }
+
+    with patch(
+        "pokechamp.battle_tools._resolve_move_outcome_via_oracle",
+        return_value=outcome,
+    ):
+        result = _invoke(move_name="psychic")
+
+    assert result["defender_hp_before"] == "50%"
+    assert result["defender_hp_after"] == "20%"
+    assert result["hp_lost"] == "30%"

@@ -304,6 +304,7 @@ class TestResolveMoveOutcomeViaOracle:
         assert outcome == {
             "type": "water",
             "base_power": 50,
+            "effectiveness_multiplier": None,
             "damage_pct_median": 35.0,
             "damage_pct_min": 33.0,
             "damage_pct_max": 37.0,

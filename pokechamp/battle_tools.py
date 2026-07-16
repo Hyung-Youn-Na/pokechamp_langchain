@@ -114,9 +114,16 @@ def _get_type_multiplier(
     """
     from poke_env.player.local_simulation import calculate_move_type_damage_multipier
 
-    # Extract defender types as .name strings
-    def_type_1 = defender.type_1.name if defender.type_1 else None
-    def_type_2 = defender.type_2.name if defender.type_2 else None
+    # A terastallized Pokemon is defensively mono-type.  Falling back to its
+    # original typing would manufacture immunities/resistances that no longer
+    # exist in the live state.
+    tera_type = getattr(defender, "_terastallized_type", None)
+    if getattr(defender, "terastallized", False) is True and tera_type is not None:
+        def_type_1 = getattr(tera_type, "name", str(tera_type))
+        def_type_2 = None
+    else:
+        def_type_1 = defender.type_1.name if defender.type_1 else None
+        def_type_2 = defender.type_2.name if defender.type_2 else None
 
     if not def_type_1:
         return 1.0
@@ -486,6 +493,7 @@ def _resolve_move_outcome_via_oracle(
             outcome = {
                 "type": rtype,
                 "base_power": resolved.get("base_power"),
+                "effectiveness_multiplier": resolved.get("effectiveness_multiplier"),
                 "damage_pct_median": (
                     damage.get("median_pct")
                     if damage.get("median_pct") is not None
@@ -613,8 +621,9 @@ def calculate_damage(
             team=attacking_team,
             opp_team=defending_team,
         )
-        turns = int(math.ceil(raw_turns))
+        turns: int | None = int(math.ceil(raw_turns))
         remaining_hp = hp2
+        defender_hp_before = round(float(mon_opp.current_hp_fraction) * 100)
 
         # Oracle damage correction: replace the LocalSim HP/turns estimate with
         # the oracle's Showdown-accurate damage. Every damaging move is now
@@ -626,16 +635,43 @@ def calculate_damage(
         # EXP-035 double-correction with sim.modify_base_power and the need for
         # a separate base_power provenance field.
         # Only overwrite the sim estimate when the oracle produced a real
-        # damage number. A zero (|cant|nopp| / invalid matchup) must NOT
-        # replace the sim value — it would report hp_lost 0% while leaving the
-        # sim-derived turns_to_ko, yielding a self-contradictory observation.
+        # positive damage number. A generic zero (|cant|nopp| / invalid state)
+        # is not enough by itself; zero is authoritative only when Showdown's
+        # effectiveness field or the local live type chart proves immunity.
         dmg_median = outcome.get("damage_pct_median") if outcome else None
-        if (
+        oracle_effectiveness = (
+            outcome.get("effectiveness_multiplier") if outcome is not None else None
+        )
+        immunity_source: str | None = None
+        if oracle_effectiveness == 0:
+            immunity_source = "showdown_oracle"
+        elif outcome is None:
+            move_type = move.type.name if move.type else None
+            if move_type is not None:
+                multiplier = _get_type_multiplier(
+                    move_type, mon_opp, ctx.sim.gen.type_chart
+                )
+                bypasses_type_immunity = (
+                    to_id_str(str(move.id)) == "thousandarrows"
+                    or to_id_str(str(getattr(mon_opp, "item", ""))) == "ringtarget"
+                    or (
+                        to_id_str(str(getattr(mon, "ability", ""))) == "scrappy"
+                        and move_type.upper() in {"NORMAL", "FIGHTING"}
+                    )
+                )
+                if multiplier == 0 and not bypasses_type_immunity:
+                    immunity_source = "local_type_chart"
+
+        if immunity_source is not None:
+            hp2 = defender_hp_before
+            turns = None
+            remaining_hp = hp2
+        elif (
             outcome is not None
             and isinstance(dmg_median, (int, float))
             and dmg_median > 0
         ):
-            hp2 = max(0, round(100 - dmg_median))
+            hp2 = max(0, round(defender_hp_before - dmg_median))
             ko = outcome.get("ko") or {}
             if ko.get("ohko_chance") is not None and ko["ohko_chance"] >= 0.5:
                 turns = 1
@@ -654,11 +690,15 @@ def calculate_damage(
             "attacker_location": attacker_location,
             "defender_location": defender_location,
             "move_knowledge": move_knowledge,
+            "defender_hp_before": f"{defender_hp_before}%",
             "defender_hp_after": f"{hp2}%",
-            "hp_lost": f"{100 - hp2}%",
+            "hp_lost": f"{max(0, defender_hp_before - hp2)}%",
             "turns_to_ko": turns,
             "estimated_remaining_hp": round(remaining_hp, 3),
         }
+        if immunity_source is not None:
+            result["immunity"] = True
+            result["immunity_source"] = immunity_source
         assumptions: list[str] = []
         if attacker_location == "bench":
             assumptions.append(f"{attacker_side}_switch_required")
