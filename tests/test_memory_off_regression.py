@@ -242,6 +242,64 @@ class _DeterministicGraph:
         }
 
 
+class _FailingGraph:
+    """Emit two completed calls and one provider error before graph failure."""
+
+    def invoke(self, state, config=None):
+        from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+        from langchain_core.outputs import ChatGeneration, LLMResult
+
+        callbacks = list((config or {}).get("callbacks", ()))
+        messages = [
+            SystemMessage(content="Choose one legal action."),
+            HumanMessage(content="Public state and legal actions."),
+        ]
+        for call_index in (1, 2):
+            run_id = f"completed-{call_index}"
+            for callback in callbacks:
+                callback.on_llm_start(
+                    {},
+                    [messages[1].content],
+                    run_id=run_id,
+                    messages=messages,
+                )
+                callback.on_llm_end(
+                    LLMResult(
+                        generations=[
+                            [
+                                ChatGeneration(
+                                    message=AIMessage(
+                                        content="analysis",
+                                        response_metadata={
+                                            "provider_model": "glm-5.1",
+                                            "endpoint_mode": "local_client",
+                                        },
+                                    )
+                                )
+                            ]
+                        ],
+                        llm_output={
+                            "token_usage": {
+                                "prompt_tokens": 17,
+                                "completion_tokens": 4,
+                                "total_tokens": 21,
+                            }
+                        },
+                    ),
+                    run_id=run_id,
+                )
+        error = RuntimeError("provider status 500")
+        for callback in callbacks:
+            callback.on_llm_start(
+                {},
+                [messages[1].content],
+                run_id="failed-3",
+                messages=messages,
+            )
+            callback.on_llm_error(error, run_id="failed-3")
+        raise error
+
+
 def _semantic_prompt_log(path):
     rows = [json.loads(line) for line in path.read_text().splitlines() if line]
     for row in rows:
@@ -371,6 +429,50 @@ def test_explicit_off_matches_default_full_react_execution(
     assert baseline["selected_action"]["id"] == expected_action
     assert baseline["counters"]["json_parse_failures"] == expected_failures
     assert baseline["counters"]["action_fallbacks"] == expected_failures
+
+
+def test_graph_failure_counts_completed_and_failed_provider_attempts(
+    tmp_path, monkeypatch
+):
+    from poke_env.player.battle_order import BattleOrder
+    from pokechamp.langchain_player import LangChainPlayer
+
+    _patch_langchain_runtime(monkeypatch)
+    log_dir = tmp_path / "failed-graph"
+    player = LangChainPlayer(
+        llm_backend=_FakeBackend(),
+        prompt_algo="react",
+        battle_format="gen9ou",
+        log_dir=str(log_dir),
+    )
+    player._get_graph = lambda algorithm: _FailingGraph()
+    player.choose_max_damage_move = lambda battle: BattleOrder(
+        battle.available_moves[1]
+    )
+
+    order = player._run_langgraph_agent(_FakeBattle(), "react")
+
+    assert order.order.id == "closecombat"
+    assert player.llm_call_count == 3
+    assert player.in_turn_prompt_tokens == 34
+    assert player.in_turn_completion_tokens == 8
+    assert player.llm.prompt_tokens == 34
+    assert player.llm.completion_tokens == 8
+    assert player.graph_invocation_errors == 1
+    assert player.json_parse_failures == 1
+    assert player.action_fallbacks == 1
+    rows = [
+        json.loads(line)
+        for line in (log_dir / "langgraph_llm_log.jsonl").read_text().splitlines()
+    ]
+    assert [row["llm_call_in_turn"] for row in rows] == [1, 2, 3]
+    assert [row["llm_call_status"] for row in rows] == [
+        "success",
+        "success",
+        "error",
+    ]
+    assert rows[-1]["error_type"] == "RuntimeError"
+    assert rows[-1]["user_prompt"] == "Public state and legal actions."
 
 
 def test_prose_action_executes_and_records_one_explicit_fallback(tmp_path, monkeypatch):

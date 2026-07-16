@@ -991,6 +991,25 @@ def _prompt_telemetry_audit(
         failures += 1
     elif fallback_counters != (expected_fallbacks, expected_fallbacks):
         failures += 1
+    call_semantics = battle.get("llm_call_count_semantics")
+    config_call_semantics = config.get("llm_call_count_semantics")
+    if call_semantics not in (None, "provider_attempts_v2"):
+        failures += 1
+    if config_call_semantics != call_semantics:
+        failures += 1
+    provider_attempts_v2 = call_semantics == "provider_attempts_v2"
+    graph_fallbacks = {
+        identity
+        for identity, decision in in_turn_nondeterministic.items()
+        if decision.get("fallback_reason") == "graph_invocation_error"
+    }
+    graph_error_count = battle.get("graph_invocation_errors", 0)
+    if (
+        type(graph_error_count) is not int
+        or graph_error_count < 0
+        or graph_error_count != len(graph_fallbacks)
+    ):
+        failures += 1
     if len(lead_decisions) != int(preview_memory_enabled):
         failures += 1
     battle_tag = battle.get("battle_tag")
@@ -1012,19 +1031,40 @@ def _prompt_telemetry_audit(
     in_turn_calls = _counter(battle, "llm_calls")
     if in_turn_calls > 0 and llm_path is None:
         failures += 1
-    if len(llm_rows) != in_turn_calls:
-        failures += 1
 
     llm_by_identity: dict[tuple[str, int, int], list[Mapping[str, Any]]] = {}
+    successful_by_identity: dict[tuple[str, int, int], list[Mapping[str, Any]]] = {}
     llm_call_ids: set[tuple[tuple[str, int, int], int]] = set()
+    legacy_unindexed_error_identities: set[tuple[str, int, int]] = set()
     for row in llm_rows:
         identity = _decision_identity(row)
         if identity is None or identity not in in_turn_nondeterministic:
             failures += 1
             continue
         llm_by_identity.setdefault(identity, []).append(row)
+
+        status = row.get("llm_call_status")
+        if status is None and not provider_attempts_v2:
+            status = "error" if "error" in row else "success"
+        if status not in {"success", "error"}:
+            failures += 1
+            continue
+        has_error = isinstance(row.get("error"), str) and bool(row.get("error"))
+        has_error_type = isinstance(row.get("error_type"), str) and bool(
+            row.get("error_type")
+        )
+        if status == "error" and (not has_error or not has_error_type):
+            failures += 1
+        if status == "success" and (has_error or has_error_type):
+            failures += 1
+
         call_index = row.get("llm_call_in_turn")
-        if (
+        if status == "error" and call_index is None:
+            if provider_attempts_v2 or identity in legacy_unindexed_error_identities:
+                failures += 1
+            else:
+                legacy_unindexed_error_identities.add(identity)
+        elif (
             not isinstance(call_index, int)
             or isinstance(call_index, bool)
             or call_index <= 0
@@ -1033,16 +1073,41 @@ def _prompt_telemetry_audit(
             failures += 1
         else:
             llm_call_ids.add((identity, call_index))
+
         system_prompt = row.get("system_prompt")
         user_prompt = row.get("user_prompt")
-        response = row.get("llm_response")
-        if (
-            not isinstance(system_prompt, str)
-            or not isinstance(user_prompt, str)
-            or not (system_prompt or user_prompt)
-            or not isinstance(response, str)
-        ):
+        prompt_is_durable = (
+            isinstance(system_prompt, str)
+            and isinstance(user_prompt, str)
+            and bool(system_prompt or user_prompt)
+        )
+        if not prompt_is_durable:
+            prompts_text = row.get("prompts_text")
+            messages_full = row.get("messages_full")
+            prompt_is_durable = (
+                isinstance(prompts_text, list)
+                and any(isinstance(prompt, str) and prompt for prompt in prompts_text)
+            ) or (
+                isinstance(messages_full, list)
+                and any(
+                    isinstance(message, Mapping)
+                    and isinstance(message.get("content"), str)
+                    and bool(message.get("content"))
+                    for message in messages_full
+                )
+            )
+        if not prompt_is_durable:
             failures += 1
+
+        if status == "error":
+            if identity not in graph_fallbacks:
+                failures += 1
+            continue
+
+        response = row.get("llm_response")
+        if not isinstance(response, str):
+            failures += 1
+        successful_by_identity.setdefault(identity, []).append(row)
         provider = row.get("provider_metadata")
         if (
             not isinstance(provider, Mapping)
@@ -1050,6 +1115,17 @@ def _prompt_telemetry_audit(
             or provider.get("endpoint_mode") != endpoint_mode
         ):
             failures += 1
+
+    if provider_attempts_v2:
+        observed_calls = len(llm_rows)
+    else:
+        observed_calls = sum(
+            len(rows)
+            for identity, rows in successful_by_identity.items()
+            if identity not in graph_fallbacks
+        )
+    if observed_calls != in_turn_calls:
+        failures += 1
 
     for identity, decision in in_turn_nondeterministic.items():
         prompt_hash = decision.get("prompt_hash")
@@ -1073,7 +1149,10 @@ def _prompt_telemetry_audit(
         if not isinstance(source_response, str) or not isinstance(parse_mode, str):
             failures += 1
             continue
-        durable_responses = {str(row.get("llm_response", "")) for row in joined}
+        durable_responses = {
+            str(row.get("llm_response", ""))
+            for row in successful_by_identity.get(identity, ())
+        }
         if parse_mode in {"json", "prose"}:
             if not source_response or source_response not in durable_responses:
                 failures += 1
@@ -1118,7 +1197,7 @@ def _prompt_telemetry_audit(
 
     expected_tool_calls: dict[tuple[str, int, int, str], Mapping[str, Any]] = {}
     seen_tool_call_ids: set[str] = set()
-    for identity, rows in llm_by_identity.items():
+    for identity, rows in successful_by_identity.items():
         for row in rows:
             tool_calls = row.get("tool_calls")
             if tool_calls is not None and not isinstance(tool_calls, list):
@@ -1573,6 +1652,10 @@ def normalize_runner_result(
             "preview_prompt_records": prompt_audit["preview_prompt_records"],
             "preview_memory_enabled": preview_memory_enabled,
             "nondeterministic_decisions": prompt_audit["nondeterministic_decisions"],
+            "llm_call_count_semantics": (
+                battle.get("llm_call_count_semantics")
+                or "legacy_graph_state_successes_v1"
+            ),
             "in_turn_llm_calls": in_turn_llm_calls,
             "preview_llm_calls": preview_attempts,
             "llm_calls_total": llm_calls_total,

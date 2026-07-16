@@ -31,8 +31,6 @@ from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import (
     AIMessage,
     BaseMessage,
-    HumanMessage,
-    SystemMessage,
     ToolMessage,
 )
 from langchain_core.outputs import LLMResult
@@ -104,17 +102,96 @@ class LLMLoggingCallback(BaseCallbackHandler):
         self.decision_index = decision_index
         self.log_file_name = log_file_name
         self._lock = threading.Lock()
+        self._state_lock = threading.Lock()
         self._call_counter = 0
+        self._error_counter = 0
+        self._prompt_tokens = 0
+        self._completion_tokens = 0
         # These logs are part of the experiment's audit boundary.  LangChain
         # callback errors are fail-open by default, which could let gameplay
         # continue after a canonical tool resolution failed to reach disk.
         self.raise_error = True
 
         # Stash prompts from on_llm_start so on_llm_end can pair them
-        self._pending_prompts: Dict[str, List[str]] = {}
+        self._pending_prompts: Dict[str, Dict[str, Any]] = {}
 
         # Ensure log directory exists
         os.makedirs(self.log_dir, exist_ok=True)
+
+    @property
+    def call_count(self) -> int:
+        """Return terminal provider attempts observed by this callback."""
+
+        with self._state_lock:
+            return self._call_counter
+
+    @property
+    def error_count(self) -> int:
+        """Return provider attempts that terminated with an error."""
+
+        with self._state_lock:
+            return self._error_counter
+
+    @property
+    def prompt_tokens(self) -> int:
+        """Return prompt tokens reported by completed provider attempts."""
+
+        with self._state_lock:
+            return self._prompt_tokens
+
+    @property
+    def completion_tokens(self) -> int:
+        """Return completion tokens reported by completed provider attempts."""
+
+        with self._state_lock:
+            return self._completion_tokens
+
+    def _next_call_index(self, *, failed: bool) -> int:
+        with self._state_lock:
+            self._call_counter += 1
+            if failed:
+                self._error_counter += 1
+            return self._call_counter
+
+    @staticmethod
+    def _run_key(run_id: Any) -> str:
+        return str(run_id) if run_id is not None else "anonymous"
+
+    def _take_pending(self, run_id: Any) -> Dict[str, Any]:
+        run_key = self._run_key(run_id)
+        with self._state_lock:
+            return self._pending_prompts.pop(run_key, None) or {}
+
+    @staticmethod
+    def _prompt_fields(
+        pending: Mapping[str, Any],
+    ) -> tuple[str, str, Any, str]:
+        """Extract the common prompt fields used by success and error rows."""
+
+        system_prompt = ""
+        user_prompt = ""
+        messages_log = pending.get("messages")
+        start_time = str(pending.get("start_time", ""))
+        if messages_log:
+            for message in messages_log:
+                if not isinstance(message, Mapping):
+                    continue
+                content = message.get("content", "")
+                if not isinstance(content, str):
+                    content = json.dumps(
+                        content,
+                        ensure_ascii=False,
+                        default=_json_fallback,
+                    )
+                if message.get("role") == "system":
+                    system_prompt += content
+                elif message.get("role") == "human":
+                    user_prompt += content
+        if not system_prompt and not user_prompt:
+            prompts_text = pending.get("prompts_text", [])
+            if isinstance(prompts_text, list) and prompts_text:
+                user_prompt = "\n---\n".join(str(prompt) for prompt in prompts_text)
+        return system_prompt, user_prompt, messages_log, start_time
 
     # ------------------------------------------------------------------
     # Callback interface
@@ -129,16 +206,17 @@ class LLMLoggingCallback(BaseCallbackHandler):
         **kwargs: Any,
     ) -> None:
         """Called when an LLM invocation starts. Store the prompts."""
-        run_key = str(run_id) if run_id else str(len(self._pending_prompts))
+        run_key = self._run_key(run_id)
 
         # Also grab messages if available (from invoke with message objects)
         messages = kwargs.get("messages", None)
-        self._pending_prompts[run_key] = {
-            "prompts_text": prompts,
-            "messages": _messages_to_dict(messages) if messages else None,
-            "invocation_params": kwargs.get("invocation_params", {}),
-            "start_time": datetime.datetime.now().isoformat(),
-        }
+        with self._state_lock:
+            self._pending_prompts[run_key] = {
+                "prompts_text": prompts,
+                "messages": _messages_to_dict(messages) if messages else None,
+                "invocation_params": kwargs.get("invocation_params", {}),
+                "start_time": datetime.datetime.now().isoformat(),
+            }
 
     def on_llm_end(
         self,
@@ -148,34 +226,11 @@ class LLMLoggingCallback(BaseCallbackHandler):
         **kwargs: Any,
     ) -> None:
         """Called when an LLM invocation finishes. Log everything."""
-        run_key = str(run_id) if run_id else ""
-        pending = self._pending_prompts.pop(run_key, None)
-
-        self._call_counter += 1
-
-        # Extract prompt information
-        system_prompt = ""
-        user_prompt = ""
-        messages_log = None
-
-        if pending:
-            messages_log = pending.get("messages")
-            start_time = pending.get("start_time", "")
-
-            # Try to extract system/user from messages
-            if messages_log:
-                for msg in messages_log:
-                    if msg.get("role") == "system":
-                        system_prompt += msg.get("content", "")
-                    elif msg.get("role") == "human":
-                        user_prompt += msg.get("content", "")
-                # If no messages structure, fall back to prompts_text
-            if not system_prompt and not user_prompt:
-                prompts_text = pending.get("prompts_text", [])
-                if prompts_text:
-                    user_prompt = "\n---\n".join(prompts_text)
-        else:
-            start_time = ""
+        pending = self._take_pending(run_id)
+        call_index = self._next_call_index(failed=False)
+        system_prompt, user_prompt, messages_log, start_time = self._prompt_fields(
+            pending
+        )
 
         # Extract LLM response
         llm_response = ""
@@ -204,9 +259,11 @@ class LLMLoggingCallback(BaseCallbackHandler):
                             )
 
         # Extract token usage
-        token_usage = {}
+        token_usage: Dict[str, Any] = {}
         if response.llm_output and "token_usage" in response.llm_output:
-            token_usage = response.llm_output["token_usage"]
+            reported_usage = response.llm_output["token_usage"]
+            if isinstance(reported_usage, Mapping):
+                token_usage = dict(reported_usage)
         elif response.generations:
             for gen_list in response.generations:
                 for gen in gen_list:
@@ -220,6 +277,18 @@ class LLMLoggingCallback(BaseCallbackHandler):
                             "total_tokens": msg.usage_metadata.get("total_tokens", 0),
                         }
 
+        prompt_tokens = token_usage.get(
+            "prompt_tokens", token_usage.get("input_tokens", 0)
+        )
+        completion_tokens = token_usage.get(
+            "completion_tokens", token_usage.get("output_tokens", 0)
+        )
+        with self._state_lock:
+            if type(prompt_tokens) is int and prompt_tokens >= 0:
+                self._prompt_tokens += prompt_tokens
+            if type(completion_tokens) is int and completion_tokens >= 0:
+                self._completion_tokens += completion_tokens
+
         # Build the log entry — compatible with LLMPlayer._log_llm_call format
         log_entry = {
             "timestamp": datetime.datetime.now().isoformat(),
@@ -227,7 +296,8 @@ class LLMLoggingCallback(BaseCallbackHandler):
             "battle_tag": self.battle_tag,
             "turn": self.turn,
             "decision_index": self.decision_index,
-            "llm_call_in_turn": self._call_counter,
+            "llm_call_in_turn": call_index,
+            "llm_call_status": "success",
             "system_prompt": system_prompt,
             "user_prompt": user_prompt,
             "llm_response": llm_response,
@@ -247,20 +317,27 @@ class LLMLoggingCallback(BaseCallbackHandler):
         **kwargs: Any,
     ) -> None:
         """Log LLM errors."""
-        run_key = str(run_id) if run_id else ""
-        pending = self._pending_prompts.pop(run_key, None) or {}
+        pending = self._take_pending(run_id)
+        call_index = self._next_call_index(failed=True)
+        system_prompt, user_prompt, messages_log, start_time = self._prompt_fields(
+            pending
+        )
 
         log_entry = {
             "timestamp": datetime.datetime.now().isoformat(),
             "battle_tag": self.battle_tag,
             "turn": self.turn,
             "decision_index": self.decision_index,
+            "llm_call_in_turn": call_index,
+            "llm_call_status": "error",
+            "system_prompt": system_prompt,
+            "user_prompt": user_prompt,
             "error": str(error),
             "error_type": type(error).__name__,
             "prompts_text": pending.get("prompts_text"),
-            "messages_full": pending.get("messages"),
+            "messages_full": messages_log,
             "invocation_params": pending.get("invocation_params"),
-            "start_time": pending.get("start_time", ""),
+            "start_time": start_time,
         }
         self._write_log(log_entry)
 

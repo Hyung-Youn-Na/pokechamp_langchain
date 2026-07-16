@@ -60,6 +60,7 @@ from pokechamp.ollama_cloud_gate import ollama_endpoint_mode  # noqa: E402
 
 # LangChain-specific prompt algorithms
 LANGCHAIN_PROMPT_ALGOS = ["react", "io_langchain", "cot_langchain"]
+LLM_CALL_COUNT_SEMANTICS = "provider_attempts_v2"
 
 # Extended prompt algo list: original + new
 all_prompt_algos = prompt_algos + LANGCHAIN_PROMPT_ALGOS
@@ -1026,6 +1027,7 @@ async def main():
                 ),
                 "llm_calls": getattr(player, "llm_call_count", 0),
                 "in_turn_graph_calls": getattr(player, "llm_call_count", 0),
+                "llm_call_count_semantics": LLM_CALL_COUNT_SEMANTICS,
                 "json_parse_failures": getattr(player, "json_parse_failures", 0),
                 "action_fallbacks": getattr(player, "action_fallbacks", 0),
                 "graph_invocation_errors": getattr(
@@ -1135,6 +1137,7 @@ async def main():
                         f"http://127.0.0.1:{effective_showdown_port}"
                     ),
                     "llm_endpoint_mode": llm_endpoint_mode,
+                    "llm_call_count_semantics": LLM_CALL_COUNT_SEMANTICS,
                     "seed": args.seed,
                     "team_manifest": args.team_manifest,
                     "team_manifest_hash": (
@@ -1415,6 +1418,7 @@ async def main():
                 "pokechamp/prompts.py",
             ),
             "llm_call_metric": "in_turn_graph_only_excludes_preview",
+            "llm_call_count_semantics": LLM_CALL_COUNT_SEMANTICS,
         },
         "summary": {
             "win_rate": round(win_rate, 1),

@@ -551,6 +551,26 @@ class SubprocessBattleRunner:
             raise RunnerContractError(
                 "battle fallback counters differ from decision telemetry"
             )
+        call_semantics = battle.get("llm_call_count_semantics")
+        config_call_semantics = config.get("llm_call_count_semantics")
+        if call_semantics not in (None, "provider_attempts_v2"):
+            raise RunnerContractError("unknown LLM call count semantics")
+        if config_call_semantics != call_semantics:
+            raise RunnerContractError("LLM call count semantics mismatch")
+        provider_attempts_v2 = call_semantics == "provider_attempts_v2"
+        graph_fallbacks = {
+            identity
+            for identity, decision in in_turn_nondeterministic.items()
+            if decision.get("fallback_reason") == "graph_invocation_error"
+        }
+        graph_error_value = battle.get("graph_invocation_errors", 0)
+        graph_error_count = cls._exact_int(
+            graph_error_value, "battle graph_invocation_errors"
+        )
+        if graph_error_count < 0 or graph_error_count != len(graph_fallbacks):
+            raise RunnerContractError(
+                "battle graph invocation counter differs from decision telemetry"
+            )
         preview_memory_enabled = config.get("preview_memory_enabled") is True
         if len(lead_decisions) != int(preview_memory_enabled):
             raise RunnerContractError(
@@ -567,35 +587,86 @@ class SubprocessBattleRunner:
             required=in_turn_calls > 0,
         )
         llm_rows = cls._read_jsonl_strict(llm_path) if llm_path is not None else []
-        if len(llm_rows) != in_turn_calls:
-            raise RunnerContractError("LangGraph prompt telemetry cardinality mismatch")
 
         by_identity: dict[tuple[str, int, int], list[dict[str, Any]]] = {}
+        successful_by_identity: dict[tuple[str, int, int], list[dict[str, Any]]] = {}
         call_ids: set[tuple[tuple[str, int, int], int]] = set()
+        legacy_unindexed_error_identities: set[tuple[str, int, int]] = set()
         expected_tools: dict[tuple[str, int, int, str], Mapping[str, Any]] = {}
         seen_tool_call_ids: set[str] = set()
         for row in llm_rows:
             identity = cls._decision_identity(row)
             if identity is None or identity not in in_turn_nondeterministic:
                 raise RunnerContractError("LLM telemetry decision identity mismatch")
-            call_index = cls._exact_int(
-                row.get("llm_call_in_turn"), "LLM call-in-turn index"
+
+            status = row.get("llm_call_status")
+            if status is None and not provider_attempts_v2:
+                status = "error" if "error" in row else "success"
+            if status not in {"success", "error"}:
+                raise RunnerContractError("LLM call status is malformed")
+            has_error = isinstance(row.get("error"), str) and bool(row.get("error"))
+            has_error_type = isinstance(row.get("error_type"), str) and bool(
+                row.get("error_type")
             )
-            llm_call_key = (identity, call_index)
-            if call_index <= 0 or llm_call_key in call_ids:
-                raise RunnerContractError("duplicate/invalid LLM call identity")
-            call_ids.add(llm_call_key)
+            if status == "error" and (not has_error or not has_error_type):
+                raise RunnerContractError("LLM error telemetry is incomplete")
+            if status == "success" and (has_error or has_error_type):
+                raise RunnerContractError("LLM success telemetry contains an error")
+
+            call_index_value = row.get("llm_call_in_turn")
+            if status == "error" and call_index_value is None:
+                if (
+                    provider_attempts_v2
+                    or identity in legacy_unindexed_error_identities
+                ):
+                    raise RunnerContractError("LLM error call identity is missing")
+                legacy_unindexed_error_identities.add(identity)
+            else:
+                call_index = cls._exact_int(call_index_value, "LLM call-in-turn index")
+                llm_call_key = (identity, call_index)
+                if call_index <= 0 or llm_call_key in call_ids:
+                    raise RunnerContractError("duplicate/invalid LLM call identity")
+                call_ids.add(llm_call_key)
+
             by_identity.setdefault(identity, []).append(row)
             system_prompt = row.get("system_prompt")
             user_prompt = row.get("user_prompt")
+            prompt_is_durable = (
+                isinstance(system_prompt, str)
+                and isinstance(user_prompt, str)
+                and bool(system_prompt or user_prompt)
+            )
+            if not prompt_is_durable:
+                prompts_text = row.get("prompts_text")
+                messages_full = row.get("messages_full")
+                prompt_is_durable = (
+                    isinstance(prompts_text, list)
+                    and any(
+                        isinstance(prompt, str) and prompt for prompt in prompts_text
+                    )
+                ) or (
+                    isinstance(messages_full, list)
+                    and any(
+                        isinstance(message, Mapping)
+                        and isinstance(message.get("content"), str)
+                        and bool(message.get("content"))
+                        for message in messages_full
+                    )
+                )
+            if not prompt_is_durable:
+                raise RunnerContractError("LLM prompt telemetry is incomplete")
+
+            if status == "error":
+                if identity not in graph_fallbacks:
+                    raise RunnerContractError(
+                        "LLM error telemetry has no graph fallback decision"
+                    )
+                continue
+
             response = row.get("llm_response")
-            if (
-                not isinstance(system_prompt, str)
-                or not isinstance(user_prompt, str)
-                or not (system_prompt or user_prompt)
-                or not isinstance(response, str)
-            ):
-                raise RunnerContractError("LLM prompt/response telemetry is incomplete")
+            if not isinstance(response, str):
+                raise RunnerContractError("LLM response telemetry is incomplete")
+            successful_by_identity.setdefault(identity, []).append(row)
             provider = row.get("provider_metadata")
             if (
                 not isinstance(provider, Mapping)
@@ -620,6 +691,22 @@ class SubprocessBattleRunner:
                 tool_call_id = str(call["id"])
                 seen_tool_call_ids.add(tool_call_id)
                 expected_tools[(*identity, tool_call_id)] = call
+
+        if provider_attempts_v2:
+            observed_calls = len(llm_rows)
+        else:
+            # Historical callbacks did not index provider errors, while the
+            # player counted only graph states that returned successfully.
+            # This narrowly supports immutable pre-v2 artifacts such as A33:
+            # completed calls inside a failed graph were logged but omitted
+            # from the battle counter.
+            observed_calls = sum(
+                len(rows)
+                for identity, rows in successful_by_identity.items()
+                if identity not in graph_fallbacks
+            )
+        if observed_calls != in_turn_calls:
+            raise RunnerContractError("LangGraph prompt telemetry cardinality mismatch")
 
         for identity, decision in in_turn_nondeterministic.items():
             joined = by_identity.get(identity, ())
@@ -646,7 +733,10 @@ class SubprocessBattleRunner:
                 raise RunnerContractError(
                     "decision action source telemetry is malformed"
                 )
-            durable_responses = {str(row.get("llm_response", "")) for row in joined}
+            durable_responses = {
+                str(row.get("llm_response", ""))
+                for row in successful_by_identity.get(identity, ())
+            }
             if parse_mode in {"json", "prose"}:
                 if not source_response or source_response not in durable_responses:
                     raise RunnerContractError(

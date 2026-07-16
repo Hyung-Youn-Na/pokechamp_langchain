@@ -26,10 +26,17 @@ def test_llm_error_logging_serializes_callback_tool_objects(tmp_path):
         for line in (tmp_path / "langgraph_llm_log.jsonl").read_text().splitlines()
     ]
     assert len(rows) == 1
+    assert rows[0]["llm_call_in_turn"] == 1
+    assert rows[0]["llm_call_status"] == "error"
+    assert rows[0]["user_prompt"] == "prompt"
     assert rows[0]["error_type"] == "RuntimeError"
     encoded = rows[0]["invocation_params"]["tools"][0]
     assert encoded["python_type"].endswith("._NonJsonTool")
     assert "_NonJsonTool" in encoded["repr"]
+    assert callback.call_count == 1
+    assert callback.error_count == 1
+    assert callback.prompt_tokens == 0
+    assert callback.completion_tokens == 0
 
 
 def test_new_log_directory_fsync_failure_preserves_cause(tmp_path, monkeypatch):

@@ -18,7 +18,11 @@ from pokechamp.memory.forced_diagnostic import (
     _pairing_id,
     analyze_forced_evaluation,
 )
-from pokechamp.memory.protocol import OrchestratedTrainingExecutor
+from pokechamp.memory.evolution.runner import RunnerContractError
+from pokechamp.memory.protocol import (
+    OrchestratedTrainingExecutor,
+    _run_orchestrator_assignment,
+)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -199,6 +203,62 @@ def test_registered_training_executor_cannot_force_candidates_in_gated_mode(
             evolution_policy="gated",
             require_skill_candidate=True,
         )
+
+
+class _FakePostrunJournal:
+    def __init__(self):
+        self.events = []
+
+    def for_assignment(self, assignment_id):
+        return [
+            event for event in self.events if event["assignment_id"] == assignment_id
+        ]
+
+
+def test_executor_does_not_reclassify_runner_contract_error_as_postrun():
+    assignment = SimpleNamespace(assignment_id="A33")
+
+    class Orchestrator:
+        def __init__(self):
+            self.journal = _FakePostrunJournal()
+            self.calls = 0
+
+        def run_assignment(self, value):
+            self.calls += 1
+            raise RunnerContractError("prompt telemetry cardinality mismatch")
+
+    orchestrator = Orchestrator()
+
+    with pytest.raises(RunnerContractError, match="cardinality mismatch"):
+        _run_orchestrator_assignment(orchestrator, assignment)
+
+    assert orchestrator.calls == 1
+
+
+def test_executor_retries_only_after_durable_postrun_failure_event():
+    assignment = SimpleNamespace(assignment_id="A12")
+
+    class Orchestrator:
+        def __init__(self):
+            self.journal = _FakePostrunJournal()
+            self.calls = 0
+
+        def run_assignment(self, value):
+            self.calls += 1
+            if self.calls == 1:
+                self.journal.events.append(
+                    {
+                        "assignment_id": value.assignment_id,
+                        "event_type": "postrun_attempt_failed",
+                    }
+                )
+                raise RuntimeError("author response was empty")
+            return "published"
+
+    orchestrator = Orchestrator()
+
+    assert _run_orchestrator_assignment(orchestrator, assignment) == "published"
+    assert orchestrator.calls == 2
 
 
 def test_diagnostic_plan_declares_local_client_and_exact_battle_budget(tmp_path):

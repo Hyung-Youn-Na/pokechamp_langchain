@@ -494,6 +494,76 @@ def _rewrite_turn_prose_action_evidence(paths, envelope, *, llm_response):
     paths.result_path.write_text(json.dumps(envelope), encoding="utf-8")
 
 
+def _rewrite_graph_invocation_failure(paths, envelope):
+    decisions_path = paths.log_dir / "memory/decisions.jsonl"
+    decision_rows = [
+        json.loads(line) for line in decisions_path.read_text().splitlines()
+    ]
+    decision = next(row for row in decision_rows if row["turn"] == 5)
+    decision.update(
+        {
+            "proposed_action_id": None,
+            "parse_valid": False,
+            "legal": False,
+            "fallback_used": True,
+            "fallback_reason": "graph_invocation_error",
+            "raw_action": None,
+            "action_chosen": None,
+            "action_source_response": "",
+            "action_parse_mode": "",
+        }
+    )
+    _write_jsonl(decisions_path, decision_rows)
+    envelope["artifacts"]["decisions_jsonl"] = _descriptor(decisions_path)
+
+    common = {
+        "battle_tag": "battle-1",
+        "turn": 5,
+        "decision_index": 0,
+        "system_prompt": "Choose one legal action.",
+        "user_prompt": "Public battle state.",
+    }
+    llm_rows = [
+        {
+            **common,
+            "llm_call_in_turn": index,
+            "llm_call_status": "success",
+            "llm_response": "analysis",
+            "tool_calls": None,
+            "provider_metadata": {
+                "provider_model": "glm-5.1",
+                "endpoint_mode": "local_client",
+            },
+        }
+        for index in (1, 2)
+    ]
+    llm_rows.append(
+        {
+            **common,
+            "llm_call_in_turn": 3,
+            "llm_call_status": "error",
+            "error": "provider status 500",
+            "error_type": "ResponseError",
+            "prompts_text": ["Public battle state."],
+            "messages_full": None,
+        }
+    )
+    llm_path = paths.log_dir / "langgraph_llm_log.jsonl"
+    _write_jsonl(llm_path, llm_rows)
+    envelope["artifacts"]["langgraph_llm_log"] = _descriptor(llm_path)
+    envelope["config"]["llm_call_count_semantics"] = "provider_attempts_v2"
+    envelope["battle"].update(
+        {
+            "llm_calls": 3,
+            "llm_call_count_semantics": "provider_attempts_v2",
+            "json_parse_failures": 1,
+            "action_fallbacks": 1,
+            "graph_invocation_errors": 1,
+        }
+    )
+    paths.result_path.write_text(json.dumps(envelope), encoding="utf-8")
+
+
 def test_nested_result_hydrates_rich_transitions_and_command_contract(tmp_path):
     parent, assignment, paths, runner = _fixture(tmp_path)
     _envelope(tmp_path, parent, assignment, paths)
@@ -559,6 +629,53 @@ def test_hydrator_accepts_exact_prose_action_fallback(tmp_path):
     assert decision["actual_action_id"] == "move:earthquake"
     assert decision["proposed_action_id"] is None
     assert decision["importance"] == 4.0
+
+
+def test_hydrator_accepts_indexed_provider_error_after_completed_graph_calls(
+    tmp_path,
+):
+    parent, assignment, paths, runner = _fixture(tmp_path)
+    envelope, _rows, _terminals = _envelope(tmp_path, parent, assignment, paths)
+    _rewrite_graph_invocation_failure(paths, envelope)
+
+    artifact = runner.read_result(paths.result_path, assignment)
+
+    decision = artifact.decision_segments[1]
+    assert decision["actual_action_id"] == "move:earthquake"
+    assert decision["importance"] == 4.0
+
+
+def test_hydrator_rejects_v2_provider_attempt_cardinality_mismatch(tmp_path):
+    parent, assignment, paths, runner = _fixture(tmp_path)
+    envelope, _rows, _terminals = _envelope(tmp_path, parent, assignment, paths)
+    _rewrite_graph_invocation_failure(paths, envelope)
+    envelope["battle"]["llm_calls"] = 2
+    paths.result_path.write_text(json.dumps(envelope), encoding="utf-8")
+
+    with pytest.raises(RunnerContractError, match="cardinality mismatch"):
+        runner.read_result(paths.result_path, assignment)
+
+
+def test_hydrator_accepts_narrow_legacy_failed_graph_counter_semantics(tmp_path):
+    parent, assignment, paths, runner = _fixture(tmp_path)
+    envelope, _rows, _terminals = _envelope(tmp_path, parent, assignment, paths)
+    _rewrite_graph_invocation_failure(paths, envelope)
+    envelope["config"].pop("llm_call_count_semantics")
+    envelope["battle"].pop("llm_call_count_semantics")
+    envelope["battle"]["llm_calls"] = 0
+    llm_path = paths.log_dir / "langgraph_llm_log.jsonl"
+    llm_rows = [json.loads(line) for line in llm_path.read_text().splitlines()]
+    for row in llm_rows:
+        row.pop("llm_call_status")
+    llm_rows[-1].pop("llm_call_in_turn")
+    _write_jsonl(llm_path, llm_rows)
+    envelope["artifacts"]["langgraph_llm_log"] = _descriptor(llm_path)
+    paths.result_path.write_text(json.dumps(envelope), encoding="utf-8")
+
+    artifact = runner.read_result(paths.result_path, assignment)
+
+    assert artifact.decision_segments[1]["actual_action_id"] == "move:earthquake"
+    assert artifact.decision_segments[1]["importance"] == 4.0
 
 
 @pytest.mark.parametrize(

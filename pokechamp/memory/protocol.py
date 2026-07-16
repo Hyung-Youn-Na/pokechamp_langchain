@@ -1527,6 +1527,34 @@ def _postrun_audit(
     }
 
 
+def _postrun_failure_count(orchestrator: Any, assignment_id: str) -> int:
+    """Count durable postrun failures for one assignment."""
+
+    return sum(
+        event.get("event_type") == "postrun_attempt_failed"
+        for event in orchestrator.journal.for_assignment(assignment_id)
+    )
+
+
+def _run_orchestrator_assignment(orchestrator: Any, assignment: Assignment) -> Any:
+    """Retry only failures that the orchestrator durably classified as postrun."""
+
+    while True:
+        failures_before = _postrun_failure_count(orchestrator, assignment.assignment_id)
+        try:
+            return orchestrator.run_assignment(assignment)
+        except (FatalAssignmentError, PostrunExhaustedError):
+            raise
+        except Exception:
+            failures_after = _postrun_failure_count(
+                orchestrator, assignment.assignment_id
+            )
+            if failures_after <= failures_before:
+                raise
+            # The committed battle result makes the next call postrun-only;
+            # EvolutionOrchestrator owns and enforces the retry budget.
+
+
 class OrchestratedTrainingExecutor:
     """Adapter that runs the existing immutable post-battle orchestrator."""
 
@@ -1701,19 +1729,7 @@ class OrchestratedTrainingExecutor:
             max_experience_index=self.max_experience_index,
             checkpoints=self.checkpoints,
         )
-        last_error: Exception | None = None
-        for _ in range(4):
-            try:
-                outcome = orchestrator.run_assignment(assignment)
-                break
-            except (FatalAssignmentError, PostrunExhaustedError):
-                raise
-            except Exception as exc:
-                # The orchestrator journals each postrun failure.  Calling it
-                # again cannot replay gameplay because the result is committed.
-                last_error = exc
-        else:
-            raise JobExecutionError("postrun retries exhausted") from last_error
+        outcome = _run_orchestrator_assignment(orchestrator, assignment)
         envelope = _mapping(paths.result_path)
         child = SnapshotRepository(self.snapshot_root).open(outcome.child_hash)
         return JobExecution(

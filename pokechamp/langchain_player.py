@@ -1632,6 +1632,7 @@ class LangChainPlayer(LLMPlayer):
 
         # Set up LLM logging callback if log_dir is configured
         callbacks = []
+        log_callback = None
         if self.log_dir:
             log_callback = LLMLoggingCallback(
                 log_dir=self.log_dir,
@@ -1641,12 +1642,37 @@ class LangChainPlayer(LLMPlayer):
             )
             callbacks.append(log_callback)
 
+        def _accumulate_graph_usage(
+            llm_calls: int,
+            prompt_tokens: int,
+            completion_tokens: int,
+        ) -> None:
+            """Commit one graph invocation's observed usage exactly once."""
+
+            self.llm_call_count += llm_calls
+            self.in_turn_prompt_tokens += prompt_tokens
+            self.in_turn_completion_tokens += completion_tokens
+            if hasattr(self.llm, "prompt_tokens"):
+                self.llm.prompt_tokens += prompt_tokens
+            if hasattr(self.llm, "completion_tokens"):
+                self.llm.completion_tokens += completion_tokens
+
         # Run the graph
         graph = self._get_graph(algo)
         config = {"callbacks": callbacks} if callbacks else {}
         try:
             result = graph.invoke(state, config=config)
         except Exception as e:
+            # A graph can fail after one or more provider responses have
+            # already completed (for example, on a later tool/reasoning call).
+            # Its result state is then discarded, so the durable callback is
+            # the only authoritative account of those attempts and tokens.
+            if log_callback is not None:
+                _accumulate_graph_usage(
+                    log_callback.call_count,
+                    log_callback.prompt_tokens,
+                    log_callback.completion_tokens,
+                )
             print(f"LangGraph agent error: {e}. Falling back to max damage.")
             traceback.print_exc()
             self.graph_invocation_errors += 1
@@ -1665,16 +1691,18 @@ class LangChainPlayer(LLMPlayer):
         # Accumulate LLM usage metrics from the graph result
         graph_prompt_tokens = result.get("total_prompt_tokens", 0)
         graph_completion_tokens = result.get("total_completion_tokens", 0)
-        graph_llm_calls = result.get("llm_call_count", 0)
+        graph_llm_calls = (
+            log_callback.call_count
+            if log_callback is not None
+            else result.get("llm_call_count", 0)
+        )
 
         # Update player-level counters so the experiment script can read them
-        self.llm_call_count += graph_llm_calls
-        self.in_turn_prompt_tokens += graph_prompt_tokens
-        self.in_turn_completion_tokens += graph_completion_tokens
-        if hasattr(self.llm, "prompt_tokens"):
-            self.llm.prompt_tokens += graph_prompt_tokens
-        if hasattr(self.llm, "completion_tokens"):
-            self.llm.completion_tokens += graph_completion_tokens
+        _accumulate_graph_usage(
+            graph_llm_calls,
+            graph_prompt_tokens,
+            graph_completion_tokens,
+        )
 
         # Persist LLM-authored strategy state to battle memory (design D).
         # parse_action writes these from the agent JSON output; keep the

@@ -611,6 +611,65 @@ def _rewrite_normalizer_prose_action_evidence(tmp_path, envelope, *, llm_respons
     envelope["battle"]["action_fallbacks"] = 1
 
 
+def _rewrite_normalizer_graph_failure(tmp_path, envelope):
+    decisions_path = tmp_path / "battle" / "memory" / "decisions.jsonl"
+    decision_rows = [
+        json.loads(line) for line in decisions_path.read_text().splitlines()
+    ]
+    decision = next(row for row in decision_rows if row["turn"] == 1)
+    decision.update(
+        {
+            "proposed_action_id": None,
+            "parse_valid": False,
+            "legal": False,
+            "fallback_used": True,
+            "fallback_reason": "graph_invocation_error",
+            "raw_action": None,
+            "action_chosen": None,
+            "action_source_response": "",
+            "action_parse_mode": "",
+        }
+    )
+    decisions_path.write_text(
+        "".join(json.dumps(row) + "\n" for row in decision_rows),
+        encoding="utf-8",
+    )
+    envelope["artifacts"]["decisions_jsonl"] = _descriptor(decisions_path)
+
+    llm_path = tmp_path / "battle" / "langgraph_llm_log.jsonl"
+    llm_rows = [json.loads(line) for line in llm_path.read_text().splitlines()]
+    for row in llm_rows:
+        row["llm_call_status"] = "success"
+    llm_rows.append(
+        {
+            "battle_tag": decision["battle_tag"],
+            "turn": decision["turn"],
+            "decision_index": decision["decision_index"],
+            "llm_call_in_turn": 9,
+            "llm_call_status": "error",
+            "system_prompt": "choose a legal action",
+            "user_prompt": "public battle state",
+            "error": "provider status 500",
+            "error_type": "ResponseError",
+        }
+    )
+    llm_path.write_text(
+        "".join(json.dumps(row) + "\n" for row in llm_rows),
+        encoding="utf-8",
+    )
+    envelope["artifacts"]["langgraph_llm_log"] = _descriptor(llm_path)
+    envelope["config"]["llm_call_count_semantics"] = "provider_attempts_v2"
+    envelope["battle"].update(
+        {
+            "llm_calls": 9,
+            "llm_call_count_semantics": "provider_attempts_v2",
+            "json_parse_failures": 1,
+            "action_fallbacks": 1,
+            "graph_invocation_errors": 1,
+        }
+    )
+
+
 def test_schedule_has_exact_budget_rotations_and_no_eval_writes():
     schedule = _schedule()
     validate_schedule(schedule)
@@ -725,6 +784,7 @@ def test_normalize_runner_result_joins_envelope_and_derives_hard_failures(tmp_pa
     assert row["preview_llm_calls"] == 2
     assert row["llm_calls_total"] == 10
     assert row["llm_calls"] == 10
+    assert row["llm_call_count_semantics"] == "legacy_graph_state_successes_v1"
     assert row["langgraph_prompt_records"] == 8
     assert row["langgraph_tool_records"] == 0
     assert row["preview_prompt_records"] == 1
@@ -858,6 +918,20 @@ def test_normalizer_accepts_exact_prose_action_fallback(tmp_path):
     row = normalize_runner_result(job, envelope)
 
     assert row["prompt_telemetry_failures"] == 0
+
+
+def test_normalizer_accepts_provider_error_bound_to_graph_fallback(tmp_path):
+    schedule = _schedule()
+    job = next(job for job in schedule["jobs"] if job["phase"] == "holdout")
+    envelope = _runner_envelope(job, tmp_path)
+    _rewrite_normalizer_graph_failure(tmp_path, envelope)
+
+    row = normalize_runner_result(job, envelope)
+
+    assert row["prompt_telemetry_failures"] == 0
+    assert row["in_turn_llm_calls"] == 9
+    assert row["langgraph_prompt_records"] == 9
+    assert row["llm_call_count_semantics"] == "provider_attempts_v2"
 
 
 def test_normalizer_requires_exact_prose_source_match(tmp_path):
