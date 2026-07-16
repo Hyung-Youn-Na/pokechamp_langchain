@@ -732,6 +732,22 @@ def test_force_active_cited_late_segment_is_persisted_with_preview(tmp_path):
                 _segment(2, experience_index=1),
                 _segment(10, experience_index=1),
             ],
+            "gameplay_knowledge_context": {
+                "schema": "pokechamp-author-gameplay-knowledge-v1",
+                "battle_tag": "battle-1",
+                "decision_traces": [
+                    {
+                        "segment_id": "seg-10",
+                        "prompt_checkpoints": [
+                            {
+                                "position": "first",
+                                "user_prompt": "Public battle state and tools.",
+                            }
+                        ],
+                        "tool_resolutions": [],
+                    }
+                ],
+            },
         }
     )
     response = {

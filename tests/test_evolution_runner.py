@@ -783,7 +783,19 @@ def test_hydrator_joins_canonical_tool_resolution_by_call_id(tmp_path):
     envelope["artifacts"]["langgraph_tool_log"] = _descriptor(tool_path)
     paths.result_path.write_text(json.dumps(envelope), encoding="utf-8")
 
-    assert runner.read_result(paths.result_path, assignment).battle_tag == "battle-1"
+    artifact = runner.read_result(paths.result_path, assignment)
+    assert artifact.battle_tag == "battle-1"
+    knowledge = artifact.gameplay_knowledge_context
+    assert knowledge["schema"] == "pokechamp-author-gameplay-knowledge-v1"
+    assert knowledge["preview"]["user_prompt"].startswith("Your Team")
+    trace = next(
+        row
+        for row in knowledge["decision_traces"]
+        if row["segment_id"] == "battle-1:5:0"
+    )
+    assert trace["prompt_checkpoints"][0]["user_prompt"] == "Public battle state."
+    assert trace["model_calls"][0]["tool_calls"][0]["name"] == "calculate_damage"
+    assert trace["tool_resolutions"][0]["tool_result"] == '{"damage": 42}'
 
     tool_row["tool_call"]["id"] = "call-swapped"
     _write_jsonl(tool_path, [tool_row])

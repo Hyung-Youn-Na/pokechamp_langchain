@@ -322,6 +322,7 @@ class BattleArtifact:
     skill_exposures: tuple[dict[str, Any], ...] = ()
     candidate_skill: Mapping[str, Any] | None = None
     guide_candidate: Mapping[str, Any] | None = None
+    gameplay_knowledge_context: Mapping[str, Any] = field(default_factory=dict)
     provenance: Mapping[str, Any] = field(default_factory=dict)
     raw: Mapping[str, Any] = field(default_factory=dict)
 
@@ -364,6 +365,11 @@ class BattleArtifact:
                 if isinstance(value.get("guide_candidate"), Mapping)
                 else None
             ),
+            gameplay_knowledge_context=(
+                dict(value["gameplay_knowledge_context"])
+                if isinstance(value.get("gameplay_knowledge_context"), Mapping)
+                else {}
+            ),
             provenance=dict(value.get("provenance", {})),
             raw=dict(value),
         )
@@ -373,7 +379,7 @@ class BattleArtifact:
         return sha256_bytes(canonical_json_bytes(dict(self.raw) or self.to_dict()))
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        result = {
             "assignment_id": self.assignment_id,
             "battle_tag": self.battle_tag,
             "battle_format": self.battle_format,
@@ -388,6 +394,9 @@ class BattleArtifact:
             "guide_candidate": dict(self.guide_candidate or {}),
             "provenance": dict(self.provenance),
         }
+        if self.gameplay_knowledge_context:
+            result["gameplay_knowledge_context"] = dict(self.gameplay_knowledge_context)
+        return result
 
 
 @dataclass(frozen=True, slots=True)

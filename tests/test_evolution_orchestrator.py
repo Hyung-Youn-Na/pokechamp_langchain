@@ -137,6 +137,33 @@ def _artifact(assignment):
                     "importance": 1,
                 }
             ],
+            "gameplay_knowledge_context": {
+                "schema": "pokechamp-author-gameplay-knowledge-v1",
+                "battle_tag": "battle-1",
+                "decision_traces": [
+                    {
+                        "segment_id": "seg-1",
+                        "prompt_checkpoints": [
+                            {
+                                "position": "first",
+                                "user_prompt": "Public battle state and tools.",
+                            }
+                        ],
+                        "tool_resolutions": [
+                            {
+                                "tool_call": {
+                                    "id": "tool-1",
+                                    "tool": "calculate_damage",
+                                    "args": {"move_name": "earthquake"},
+                                },
+                                "tool_result": '{"damage":42}',
+                                "disposition": "executed",
+                                "counts_toward_budget": True,
+                            }
+                        ],
+                    }
+                ],
+            },
             "provenance": {
                 "model": "ollama/glm-5.1:cloud",
                 "model_version": "glm-5.1",
@@ -674,6 +701,65 @@ def test_force_active_author_receives_compact_prior_memory_context(tmp_path):
     ] == ["existing"]
     assert context["existing_matchup_guides"][0]["guide_id"] == "guide-1"
     assert "not evidence" in context["usage_note"]
+
+
+def test_force_active_author_receives_gameplay_prompt_and_tool_knowledge(tmp_path):
+    repository = SnapshotRepository(tmp_path / "snapshots")
+    parent = _root(repository)
+    manifest = tmp_path / "train.json"
+    digest = _write_manifest(manifest)
+    assignment = _assignment(parent, manifest, digest)
+    identity = ModelIdentity(
+        backend="ollama:glm-5.2:cloud",
+        model_version="glm-5.2",
+        temperature=0.3,
+        prompt_hash="q" * 64,
+    )
+    model = CapturingModel(['{"segment_annotations":[],"candidate_skill":{}}'])
+    author = DurableModelAuthor(
+        model=model,
+        identity=identity,
+        response_store=DurableResponseStore(tmp_path / "responses", identity),
+        require_skill_candidate=True,
+    )
+
+    author._invoke_battle(_artifact(assignment), assignment)
+
+    system, user = model.prompts[0]
+    request = json.loads(user)
+    knowledge = request["gameplay_knowledge_context"]
+    assert knowledge["schema"] == "pokechamp-author-gameplay-knowledge-v1"
+    trace = knowledge["decision_traces"][0]
+    assert trace["prompt_checkpoints"][0]["user_prompt"] == (
+        "Public battle state and tools."
+    )
+    assert trace["tool_resolutions"][0]["tool_result"] == '{"damage":42}'
+    assert "switching cost" in system
+    assert "gameplay_knowledge_context" not in request["battle"]
+
+
+def test_force_active_author_fails_closed_without_gameplay_knowledge(tmp_path):
+    repository = SnapshotRepository(tmp_path / "snapshots")
+    parent = _root(repository)
+    manifest = tmp_path / "train.json"
+    digest = _write_manifest(manifest)
+    assignment = _assignment(parent, manifest, digest)
+    artifact = replace(_artifact(assignment), gameplay_knowledge_context={})
+    identity = ModelIdentity(
+        backend="ollama:glm-5.2:cloud",
+        model_version="glm-5.2",
+        temperature=0.3,
+        prompt_hash="q" * 64,
+    )
+    author = DurableModelAuthor(
+        model=CapturingModel([]),
+        identity=identity,
+        response_store=DurableResponseStore(tmp_path / "responses", identity),
+        require_skill_candidate=True,
+    )
+
+    with pytest.raises(AuthoringError, match="requires gameplay knowledge"):
+        author._invoke_battle(artifact, assignment)
 
 
 def test_failed_author_response_uses_new_durable_attempt_key(tmp_path):

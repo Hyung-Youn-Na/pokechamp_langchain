@@ -604,6 +604,31 @@ author는 prior parent의 active/probation skill과 guide를 압축해서 함께
 근거로 인용할 수는 없다. 목적은 기존 교훈을 좁게 재진술하지 않고 현재 battle의 public
 segment에 근거한 보완적이고 전이 가능한 정책을 쓰게 하는 것이다.
 
+강제 진단 Author의 Pokémon 지식은 gameplay 모델과 같은 근거면을 사용한다. Battle runner는
+이미 Gate 0에서 검증한 `preview_llm_log.jsonl`, `langgraph_llm_log.jsonl`,
+`langgraph_tool_log.jsonl`을 버리지 않고
+`pokechamp-author-gameplay-knowledge-v1` 패킷으로 조립한다. 패킷에는 다음이 들어간다.
+
+- 팀 프리뷰의 실제 system/user prompt와 최종 response: 공개 roster/type/base stat 및
+  gameplay 모델에 제공된 Smogon 전략 정보
+- 각 decision segment의 최초/최종 실제 prompt: 당시 team state, move effect, legal action,
+  tool catalog, 장기 plan
+- gameplay 모델의 응답·tool call과 call ID로 결합해 검증한 damage/type/matchup/prediction/
+  simulation 결과, 그리고 최종 선택 응답
+
+반복되는 중간 prompt는 최초/최종 checkpoint로 줄이되 모든 모델 응답과 tool resolution은
+보존한다. provider-private thinking metadata는 gameplay 모델이 제공받은 지식이 아니므로
+제외한다. 계산·상성 결과는 해당 source state에서 Author의 비근거 내부 기억보다 우선하고,
+move prediction과 strategy insight는 관측 사실이 아닌 advisory로 표시한다. 이 패킷은
+해석용 보조 지식이며 L4/L5의 `public_evidence_paths`로 직접 인용할 수 없다. 강제 진단에서
+패킷이 없거나 schema/decision trace가 비어 있으면 Author 호출 전에 fail-closed한다.
+등록 gated Author의 prompt bytes와 입력 계약은 그대로 유지한다.
+
+이 재설계 전 실행
+`.temp/experiments/agenticsts-forced-diagnostic/s50-glm52-seed42-c6baabd-r1`은 S32까지의
+방향 탐색 산물로만 보존하고 resume하지 않는다. 지식 패킷은 Author 입력과 artifact hash를
+바꾸는 실험 변수이므로, 새 commit·빈 immutable root에서 P0부터 다시 시작한다.
+
 Gameplay는 기존 `ollama/glm-5.1:cloud`를 유지한다. Post-battle author만
 `ollama/glm-5.2:cloud`로 분리하고 Ollama native `think=max`, `num_ctx=1,000,000`,
 `num_predict=131,072`, `format=json`을 고정한다. thinking과 최종 content가 같은 출력 예산을

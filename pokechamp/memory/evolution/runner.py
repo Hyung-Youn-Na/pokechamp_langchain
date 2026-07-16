@@ -503,7 +503,7 @@ class SubprocessBattleRunner:
         battle_tag: str,
         decision_rows: list[dict[str, Any]],
         log_dir: Path,
-    ) -> None:
+    ) -> dict[str, Any]:
         claimed_log_dir = artifacts.get("log_dir")
         if not isinstance(claimed_log_dir, str) or Path(claimed_log_dir).resolve(
             strict=False
@@ -918,6 +918,168 @@ class SubprocessBattleRunner:
         ):
             raise RunnerContractError("preview/token telemetry is incomplete")
 
+        return cls._build_gameplay_knowledge_context(
+            artifacts=artifacts,
+            battle_tag=battle_tag,
+            decisions=decisions,
+            llm_rows_by_identity=by_identity,
+            tool_rows=tool_rows,
+            preview_rows=preview_rows,
+            provider_attempts_v2=provider_attempts_v2,
+        )
+
+    @classmethod
+    def _build_gameplay_knowledge_context(
+        cls,
+        *,
+        artifacts: Mapping[str, Any],
+        battle_tag: str,
+        decisions: Mapping[tuple[str, int, int], Mapping[str, Any]],
+        llm_rows_by_identity: Mapping[tuple[str, int, int], list[dict[str, Any]]],
+        tool_rows: list[dict[str, Any]],
+        preview_rows: list[dict[str, Any]],
+        provider_attempts_v2: bool,
+    ) -> dict[str, Any]:
+        """Build the public knowledge packet supplied to the offline author.
+
+        Prompt/tool telemetry used to be validated and then discarded.  The
+        force-active author consequently had less Pokemon knowledge than the
+        gameplay model whose decisions it judged.  This packet preserves the
+        exact public prompts and resolved tool evidence without exposing
+        provider-private thinking metadata.
+        """
+
+        tools_by_identity: dict[tuple[str, int, int], list[dict[str, Any]]] = {}
+        for row in tool_rows:
+            identity = cls._decision_identity(row)
+            assert identity is not None
+            tools_by_identity.setdefault(identity, []).append(
+                {
+                    "tool_call": dict(row["tool_call"]),
+                    "tool_result": str(row["tool_result"]),
+                    "disposition": str(row["disposition"]),
+                    "counts_toward_budget": bool(row["counts_toward_budget"]),
+                }
+            )
+
+        decision_traces: list[dict[str, Any]] = []
+        for identity, decision in sorted(decisions.items()):
+            rows = llm_rows_by_identity.get(identity, [])
+            prompt_checkpoints: list[dict[str, Any]] = []
+            checkpoint_rows = rows[:1]
+            if len(rows) > 1:
+                checkpoint_rows += rows[-1:]
+            seen_prompts: set[str] = set()
+            for position, row in zip(("first", "final"), checkpoint_rows):
+                checkpoint: dict[str, Any] = {
+                    "position": position,
+                    "llm_call_in_turn": row.get("llm_call_in_turn"),
+                }
+                for key in (
+                    "system_prompt",
+                    "user_prompt",
+                    "prompts_text",
+                    "messages_full",
+                ):
+                    if row.get(key) not in (None, "", []):
+                        checkpoint[key] = row[key]
+                digest = hashlib.sha256(
+                    json.dumps(
+                        checkpoint,
+                        ensure_ascii=False,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    ).encode("utf-8")
+                ).hexdigest()
+                if digest not in seen_prompts:
+                    seen_prompts.add(digest)
+                    prompt_checkpoints.append(checkpoint)
+
+            model_calls: list[dict[str, Any]] = []
+            for row in rows:
+                status = row.get("llm_call_status")
+                if status is None and not provider_attempts_v2:
+                    status = "error" if "error" in row else "success"
+                call: dict[str, Any] = {
+                    "llm_call_in_turn": row.get("llm_call_in_turn"),
+                    "status": status,
+                }
+                for key in ("llm_response", "tool_calls", "error", "error_type"):
+                    if key in row and row.get(key) is not None:
+                        call[key] = row[key]
+                model_calls.append(call)
+
+            turn, decision_index = identity[1], identity[2]
+            trace: dict[str, Any] = {
+                "segment_id": f"{battle_tag}:{turn}:{decision_index}",
+                "turn": turn,
+                "decision_index": decision_index,
+                "decision_type": str(decision.get("decision_type", "other")),
+                "selected_action": {
+                    "proposed_action_id": decision.get("proposed_action_id"),
+                    "actual_action_id": decision.get("actual_action_id"),
+                    "parse_mode": str(decision.get("action_parse_mode", "")),
+                    "source_response": str(decision.get("action_source_response", "")),
+                },
+                "prompt_checkpoints": prompt_checkpoints,
+                "model_calls": model_calls,
+                "tool_resolutions": tools_by_identity.get(identity, []),
+            }
+            decision_traces.append(trace)
+
+        preview: dict[str, Any] | None = None
+        if preview_rows:
+            row = preview_rows[0]
+            preview = {
+                key: row[key]
+                for key in (
+                    "status",
+                    "order",
+                    "system_prompt",
+                    "user_prompt",
+                    "response",
+                    "seed",
+                    "critic",
+                )
+                if key in row and row.get(key) is not None
+            }
+
+        source_artifacts: dict[str, Any] = {}
+        for key in (
+            "langgraph_llm_log",
+            "langgraph_tool_log",
+            "preview_llm_log",
+        ):
+            descriptor = artifacts.get(key)
+            if isinstance(descriptor, Mapping):
+                source_artifacts[key] = {
+                    field: descriptor.get(field)
+                    for field in ("exists", "sha256", "bytes")
+                }
+
+        return {
+            "schema": "pokechamp-author-gameplay-knowledge-v1",
+            "battle_tag": battle_tag,
+            "scope": "public gameplay prompts, model calls, and resolved tools",
+            "evidence_policy": {
+                "computed_tools": (
+                    "Prefer exact recorded calculations and matchup results over "
+                    "unaided model memory for their source decision."
+                ),
+                "advisory_tools": (
+                    "Predicted moves and strategy insights are advisory, not "
+                    "observed opponent facts."
+                ),
+                "citation": (
+                    "Use this packet to interpret a source segment, but cite only "
+                    "the segment's public evidence paths."
+                ),
+            },
+            "preview": preview,
+            "decision_traces": decision_traces,
+            "source_artifacts": source_artifacts,
+        }
+
     @classmethod
     def _validate_envelope_contract(
         cls, value: Mapping[str, Any], assignment: Assignment
@@ -1076,7 +1238,7 @@ class SubprocessBattleRunner:
             for row in rows + terminal_rows
         ):
             raise RunnerContractError("telemetry experience index mismatch")
-        cls._validate_prompt_telemetry(
+        gameplay_knowledge_context = cls._validate_prompt_telemetry(
             artifacts=artifacts,
             config=config,
             battle=battle,
@@ -1226,6 +1388,7 @@ class SubprocessBattleRunner:
             "retrieved_skill_ids": retrieved_skills,
             "retrieved_episode_ids": retrieved_episodes,
             "skill_exposures": skill_exposures,
+            "gameplay_knowledge_context": gameplay_knowledge_context,
             "provenance": provenance,
             "raw_envelope": dict(value),
         }

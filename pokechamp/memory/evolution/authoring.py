@@ -531,6 +531,15 @@ class DurableModelAuthor:
                 "conditions to compare, what action principle follows, and why. Avoid "
                 "one-off species trivia, unsupported mechanics, hidden information, "
                 "and details narrower than the typed public trigger. "
+                "gameplay_knowledge_context contains the exact public prompts, "
+                "team-preview strategy material, model tool requests, and resolved "
+                "tool results that were available to the gameplay model. Use it to "
+                "check move effects, type matchups, damage, speed, switching cost, "
+                "and strategic roles before writing a lesson. Prefer exact recorded "
+                "calculator/matchup results over unaided internal recollection for "
+                "that source state. Treat predicted moves and strategy insights as "
+                "advisory rather than observed facts. Do not cite this context as a "
+                "public_evidence_path; cite the linked battle segment instead. "
                 "prior_memory_context is supplied only to identify coverage "
                 "and duplication: never cite it as evidence, and prefer a complementary "
                 "or more transferable policy over a paraphrase of an existing skill. "
@@ -634,9 +643,22 @@ class DurableModelAuthor:
             }
             candidate_skill_fields.pop("content")
             candidate_skill_fields.pop("skill_id")
+        battle_payload = artifact.to_dict()
+        gameplay_knowledge_context = battle_payload.pop(
+            "gameplay_knowledge_context", {}
+        )
+        if self.require_skill_candidate and (
+            not isinstance(gameplay_knowledge_context, Mapping)
+            or gameplay_knowledge_context.get("schema")
+            != "pokechamp-author-gameplay-knowledge-v1"
+            or not gameplay_knowledge_context.get("decision_traces")
+        ):
+            raise AuthoringError(
+                "forced diagnostic author requires gameplay knowledge context"
+            )
         request: dict[str, Any] = {
             "assignment": assignment.to_dict(),
-            "battle": artifact.to_dict(),
+            "battle": battle_payload,
             "response_contract": {
                 "segment_annotations": [
                     {
@@ -659,6 +681,7 @@ class DurableModelAuthor:
             },
         }
         if self.require_skill_candidate:
+            request["gameplay_knowledge_context"] = dict(gameplay_knowledge_context)
             request["prior_memory_context"] = dict(self._parent_context)
         if self.require_skill_candidate and self._diagnostic_rejection_feedback:
             request["previous_attempt_rejection"] = self._diagnostic_rejection_feedback
@@ -993,6 +1016,7 @@ class DurableModelAuthor:
             request = {
                 "assignment": assignment.to_dict(),
                 "eligible_directional_matchups": response_eligible,
+                "gameplay_knowledge_context": dict(artifact.gameplay_knowledge_context),
                 "response_contract": {
                     "top_level_keys": ["guide_candidate"],
                     "guide_candidate": {
@@ -1031,7 +1055,10 @@ class DurableModelAuthor:
             }
             system = (
                 "Consolidate exactly one Pokemon directional matchup guide using "
-                "only the one supplied public episode group. Return exact JSON with "
+                "only the one supplied public episode group as battle evidence. Use "
+                "gameplay_knowledge_context to verify public mechanics, move effects, "
+                "type matchups, calculations, and strategic roles; treat predictions "
+                "as advisory, not observations. Return exact JSON with "
                 "exactly one top-level key, guide_candidate. guide_candidate must "
                 "be null or one object with exactly these MatchupGuide fields: "
                 "guide_id, matchup_key, battle_format, mechanic_summary, confidence, "
