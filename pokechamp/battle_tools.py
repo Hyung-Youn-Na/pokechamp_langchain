@@ -387,6 +387,60 @@ def _resolve_damage_move(
     )
 
 
+def _fixed_damage_estimate(
+    move: Move,
+    attacker: Pokemon,
+    defender: Pokemon,
+    defender_hp_before: int,
+    ctx: BattleContext,
+) -> Optional[dict[str, Any]]:
+    """Return an exact percent-HP estimate for supported zero-power attacks.
+
+    ``Move.base_power == 0`` does not mean that a move is a status move.
+    Ruination and Super Fang, for example, halve the defender's *current* HP.
+    LocalSim's usual base-power formula cannot represent that mechanic, so
+    routing those moves through it produces a spurious minimum-damage result.
+
+    The helper is intentionally narrow and fail-closed: other callback moves
+    (Counter, Endeavor, Final Gambit, OHKO moves, ... ) need information that
+    a single isolated damage query may not contain.  Callers get a structured
+    limitation instead of invented damage for those moves.
+    """
+    move_id = to_id_str(str(move.id))
+    if move_id not in {"ruination", "superfang"}:
+        return None
+
+    move_type = move.type.name if move.type else None
+    if move_type is None:
+        return None
+    multiplier = _get_type_multiplier(move_type, defender, ctx.sim.gen.type_chart)
+    bypasses_type_immunity = to_id_str(
+        str(getattr(defender, "item", ""))
+    ) == "ringtarget" or (
+        to_id_str(str(getattr(attacker, "ability", ""))) == "scrappy"
+        and move_type.upper() in {"NORMAL", "FIGHTING"}
+    )
+    if multiplier == 0 and not bypasses_type_immunity:
+        return {
+            "defender_hp_after": defender_hp_before,
+            "turns_to_ko": None,
+            "estimated_remaining_hp": defender_hp_before,
+            "immunity_source": "local_type_chart",
+            "damage_mechanic": "fixed_current_hp_fraction",
+        }
+
+    # Showdown rounds the target's remaining HP up after halving it.  This
+    # percentage-level representation matches the public battle state (and
+    # importantly retains 1% rather than pretending the move can directly KO).
+    defender_hp_after = math.ceil(defender_hp_before / 2)
+    return {
+        "defender_hp_after": defender_hp_after,
+        "turns_to_ko": None,
+        "estimated_remaining_hp": defender_hp_after,
+        "damage_mechanic": "halves_defender_current_hp",
+    }
+
+
 def _pokemon_to_dict(pokemon: Pokemon) -> dict:
     """Serialise key Pokemon fields for tool output."""
     return {
@@ -592,38 +646,56 @@ def calculate_damage(
     if resolved_type:
         move = _clone_move_with_type(move, resolved_type)
 
-    # Reject status / non-damaging moves — they don't produce meaningful
-    # damage numbers and would return absurd turns_to_ko values.
+    # Reject status moves.  Do not use ``base_power == 0`` as a proxy here:
+    # several genuine attacks use a callback-based fixed-damage mechanic.
     move_cat = str(move.category).upper() if move.category else ""
-    if "STATUS" in move_cat or move.base_power == 0:
+    if "STATUS" in move_cat:
         return _damage_error(
             f"'{move_name}' is a status move (category: {move_cat}), not a "
             "damaging move. Use get_move_details for status move info.",
             attacker_side=attacker_side,
         )
 
+    defender_hp_before = round(float(mon_opp.current_hp_fraction) * 100)
+    fixed_damage = _fixed_damage_estimate(move, mon, mon_opp, defender_hp_before, ctx)
+    if move.base_power == 0 and fixed_damage is None:
+        return _damage_error(
+            f"'{move_name}' uses a context-dependent zero-power damage mechanic "
+            "that this single-state calculation cannot determine safely. "
+            "Use get_move_details and the relevant prior-turn state instead.",
+            attacker_side=attacker_side,
+        )
+
     try:
-        # Use LocalSim for damage calculation via calculate_remaining_hp
-        attacking_team = (
-            ctx.battle.team if attacker_side == "player" else ctx.battle.opponent_team
-        )
-        defending_team = (
-            ctx.battle.opponent_team if attacker_side == "player" else ctx.battle.team
-        )
-        _hp1, hp2, _m1_ok, _m2_ok, raw_turns = ctx.sim.calculate_remaining_hp(
-            p1=mon,
-            p2=mon_opp,
-            m1=move,
-            # Damage is conditional only on the selected attack.  Passing a
-            # status placeholder here incorrectly makes Sucker Punch fail.
-            m2=None,
-            return_turns=True,
-            team=attacking_team,
-            opp_team=defending_team,
-        )
-        turns: int | None = int(math.ceil(raw_turns))
-        remaining_hp = hp2
-        defender_hp_before = round(float(mon_opp.current_hp_fraction) * 100)
+        if fixed_damage is not None:
+            hp2 = fixed_damage["defender_hp_after"]
+            turns = fixed_damage["turns_to_ko"]
+            remaining_hp = fixed_damage["estimated_remaining_hp"]
+        else:
+            # Use LocalSim for damage calculation via calculate_remaining_hp
+            attacking_team = (
+                ctx.battle.team
+                if attacker_side == "player"
+                else ctx.battle.opponent_team
+            )
+            defending_team = (
+                ctx.battle.opponent_team
+                if attacker_side == "player"
+                else ctx.battle.team
+            )
+            _hp1, hp2, _m1_ok, _m2_ok, raw_turns = ctx.sim.calculate_remaining_hp(
+                p1=mon,
+                p2=mon_opp,
+                m1=move,
+                # Damage is conditional only on the selected attack.  Passing a
+                # status placeholder here incorrectly makes Sucker Punch fail.
+                m2=None,
+                return_turns=True,
+                team=attacking_team,
+                opp_team=defending_team,
+            )
+            turns = int(math.ceil(raw_turns))
+            remaining_hp = hp2
 
         # Oracle damage correction: replace the LocalSim HP/turns estimate with
         # the oracle's Showdown-accurate damage. Every damaging move is now
@@ -642,10 +714,12 @@ def calculate_damage(
         oracle_effectiveness = (
             outcome.get("effectiveness_multiplier") if outcome is not None else None
         )
-        immunity_source: str | None = None
-        if oracle_effectiveness == 0:
+        immunity_source: str | None = (
+            fixed_damage.get("immunity_source") if fixed_damage else None
+        )
+        if fixed_damage is None and oracle_effectiveness == 0:
             immunity_source = "showdown_oracle"
-        elif outcome is None:
+        elif fixed_damage is None and outcome is None:
             move_type = move.type.name if move.type else None
             if move_type is not None:
                 multiplier = _get_type_multiplier(
@@ -667,7 +741,8 @@ def calculate_damage(
             turns = None
             remaining_hp = hp2
         elif (
-            outcome is not None
+            fixed_damage is None
+            and outcome is not None
             and isinstance(dmg_median, (int, float))
             and dmg_median > 0
         ):
@@ -699,6 +774,8 @@ def calculate_damage(
         if immunity_source is not None:
             result["immunity"] = True
             result["immunity_source"] = immunity_source
+        if fixed_damage is not None:
+            result["damage_mechanic"] = fixed_damage["damage_mechanic"]
         assumptions: list[str] = []
         if attacker_location == "bench":
             assumptions.append(f"{attacker_side}_switch_required")

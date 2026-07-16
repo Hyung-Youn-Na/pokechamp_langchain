@@ -147,6 +147,52 @@ def test_unconfirmed_and_unpredicted_opponent_move_is_rejected() -> None:
     ctx.sim.calculate_remaining_hp.assert_not_called()
 
 
+def test_ruination_is_a_supported_fixed_damage_attack_not_a_status_move() -> None:
+    ctx, player, _opponent = _context(opponent_moves=("ruination",))
+    player.current_hp_fraction = 0.56
+
+    result = _invoke(move_name="ruination", attacker_side="opponent")
+
+    assert result["calculation_status"] == "success"
+    assert result["attacker_side"] == "opponent"
+    assert result["defender_side"] == "player"
+    assert result["defender_hp_before"] == "56%"
+    assert result["defender_hp_after"] == "28%"
+    assert result["hp_lost"] == "28%"
+    assert result["turns_to_ko"] is None
+    assert result["damage_mechanic"] == "halves_defender_current_hp"
+    ctx.sim.calculate_remaining_hp.assert_not_called()
+
+
+def test_super_fang_still_respects_type_immunity() -> None:
+    ctx, _player, opponent = _context(opponent_moves=("superfang",))
+    gholdengo = _pokemon("Gholdengo", ("shadowball",), active=True)
+    ctx.active_pokemon = gholdengo
+    ctx.battle.team["p1a"] = gholdengo
+
+    result = _invoke(move_name="superfang", attacker_side="opponent")
+
+    assert result["calculation_status"] == "success"
+    assert result["defender_hp_before"] == "100%"
+    assert result["defender_hp_after"] == "100%"
+    assert result["hp_lost"] == "0%"
+    assert result["turns_to_ko"] is None
+    assert result["immunity"] is True
+    assert result["immunity_source"] == "local_type_chart"
+    assert opponent.species == "Arbok"
+    ctx.sim.calculate_remaining_hp.assert_not_called()
+
+
+def test_status_move_remains_rejected_even_when_its_base_power_is_zero() -> None:
+    ctx, _player, _opponent = _context(player_moves=("stealthrock",))
+
+    result = _invoke(move_name="stealthrock")
+
+    assert result["calculation_status"] == "error"
+    assert "status move" in result["error"]
+    ctx.sim.calculate_remaining_hp.assert_not_called()
+
+
 def test_player_move_must_exist_on_selected_attacker() -> None:
     ctx, _player, _opponent = _context()
 
