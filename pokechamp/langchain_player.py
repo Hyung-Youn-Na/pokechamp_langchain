@@ -192,7 +192,8 @@ class LangChainPlayer(LLMPlayer):
                 self.preview_llm = LangChainBackend(
                     spec,
                     temperature=getattr(self.llm, "temperature", 0.3),
-                    max_tokens=min(self._max_tokens, 8192),
+                    max_tokens=self._max_tokens,
+                    num_ctx=getattr(self.llm, "num_ctx", self._max_tokens),
                     think=True,
                 )
         except Exception as e:

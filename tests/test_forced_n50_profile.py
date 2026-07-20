@@ -138,6 +138,8 @@ def test_forced_runtime_accepts_only_the_pinned_glm52_author_profile() -> None:
         author_num_ctx=1_000_000,
         author_thinking="max",
         ollama_request_timeout_seconds=3600,
+        player_max_tokens=131_072,
+        player_num_ctx=202_752,
     )
 
     assert runtime.player_backend == "ollama/glm-5.1:cloud"
@@ -146,6 +148,8 @@ def test_forced_runtime_accepts_only_the_pinned_glm52_author_profile() -> None:
     assert runtime.to_dict()["author_max_tokens"] == 131_072
     assert runtime.to_dict()["author_num_ctx"] == 1_000_000
     assert runtime.to_dict()["author_thinking"] == "max"
+    assert runtime.to_dict()["player_max_tokens"] == 131_072
+    assert runtime.to_dict()["player_num_ctx"] == 202_752
 
 
 @pytest.mark.parametrize(
@@ -157,6 +161,8 @@ def test_forced_runtime_accepts_only_the_pinned_glm52_author_profile() -> None:
         ("author_num_ctx", 999_999),
         ("author_thinking", "high"),
         ("ollama_request_timeout_seconds", 600),
+        ("player_max_tokens", 131_071),
+        ("player_num_ctx", 202_751),
     ],
 )
 def test_forced_runtime_rejects_any_author_profile_drift(
@@ -171,8 +177,10 @@ def test_forced_runtime_rejects_any_author_profile_drift(
         "author_num_ctx": 1_000_000,
         "author_thinking": "max",
         "ollama_request_timeout_seconds": 3600,
+        "player_max_tokens": 131_072,
+        "player_num_ctx": 202_752,
     }
     settings[field] = value
 
-    with pytest.raises(ValueError, match="forced diagnostic requires glm-5.2"):
+    with pytest.raises(ValueError, match=r"forced diagnostic requires glm-5\.[12]"):
         _runtime(**settings)

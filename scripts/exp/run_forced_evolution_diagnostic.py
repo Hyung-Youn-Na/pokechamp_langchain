@@ -54,7 +54,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--author-backend", default="ollama/glm-5.2:cloud")
     parser.add_argument("--temperature", type=float, default=0.3)
     parser.add_argument("--author-temperature", type=float, default=0.3)
-    parser.add_argument("--player-max-tokens", type=int, default=8192)
+    parser.add_argument("--player-max-tokens", type=int, default=131_072)
+    parser.add_argument("--player-num-ctx", type=int, default=202_752)
     parser.add_argument("--author-max-tokens", type=int, default=131_072)
     parser.add_argument("--author-num-ctx", type=int, default=1_000_000)
     parser.add_argument("--author-thinking", default="max")
@@ -100,6 +101,7 @@ def _runtime(args: argparse.Namespace) -> ProtocolRuntimeConfig:
         battle_format="gen9ou",
         temperature=args.temperature,
         player_max_tokens=args.player_max_tokens,
+        player_num_ctx=args.player_num_ctx,
         max_tool_calls=args.max_tool_calls,
         enable_llm_lead_selection=True,
         runner_args=(),
@@ -218,6 +220,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "endpoint_mode": "local_client",
                         "local_client_url": "http://127.0.0.1:11434",
                         "gameplay_model": runtime.player_backend,
+                        "gameplay_num_ctx": runtime.player_num_ctx,
+                        "gameplay_num_predict": runtime.player_max_tokens,
                         "author_model": runtime.author_backend,
                         "author_thinking": runtime.author_thinking,
                         "author_num_ctx": runtime.author_num_ctx,

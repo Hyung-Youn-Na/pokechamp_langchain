@@ -1509,6 +1509,7 @@ class SubprocessBattleRunner:
             "opponent_name": self._base_arg_value("--opponent_name"),
             "temperature": self._base_arg_value("--temperature"),
             "max_tokens": self._base_arg_value("--max_tokens"),
+            "num_ctx": self._base_arg_value("--num_ctx"),
             "max_tool_calls": self._base_arg_value("--max_tool_calls"),
             "battle_format": self._base_arg_value("--battle_format"),
             "memory_layers": self.config.memory_layers,

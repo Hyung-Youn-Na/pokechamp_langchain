@@ -571,6 +571,7 @@ class ProtocolRuntimeConfig:
     battle_format: str = "gen9ou"
     temperature: float = 0.3
     player_max_tokens: int = 8192
+    player_num_ctx: int = 8192
     max_tool_calls: int = 5
     enable_llm_lead_selection: bool = True
     runner_args: tuple[str, ...] = ()
@@ -653,7 +654,22 @@ class ProtocolRuntimeConfig:
                 )
         if self.temperature != 0.3 or self.author_temperature != 0.3:
             raise ValueError("registered pilot temperatures must both equal 0.3")
-        if self.player_max_tokens != 8192 or self.max_tool_calls != 5:
+        expected_player_max_tokens = (
+            131_072 if self.runtime_profile == "forced_diagnostic_v2" else 8192
+        )
+        expected_player_num_ctx = (
+            202_752 if self.runtime_profile == "forced_diagnostic_v2" else 8192
+        )
+        if (
+            self.player_max_tokens != expected_player_max_tokens
+            or self.player_num_ctx != expected_player_num_ctx
+            or self.max_tool_calls != 5
+        ):
+            if self.runtime_profile == "forced_diagnostic_v2":
+                raise ValueError(
+                    "forced diagnostic requires glm-5.1:cloud gameplay "
+                    "num_ctx=202752, num_predict=131072, and max_tool_calls=5"
+                )
             raise ValueError("registered pilot token/tool limits differ")
         if self.player_prompt_algo != "react":
             raise ValueError("the registered memory protocol requires react")
@@ -735,6 +751,7 @@ class ProtocolRuntimeConfig:
             "battle_format": self.battle_format,
             "temperature": self.temperature,
             "player_max_tokens": self.player_max_tokens,
+            "player_num_ctx": self.player_num_ctx,
             "max_tool_calls": self.max_tool_calls,
             "enable_llm_lead_selection": self.enable_llm_lead_selection,
             "runner_args": list(self.runner_args),
@@ -768,6 +785,8 @@ class ProtocolRuntimeConfig:
             str(self.temperature),
             "--max_tokens",
             str(self.player_max_tokens),
+            "--num_ctx",
+            str(self.player_num_ctx),
             "--max_tool_calls",
             str(self.max_tool_calls),
         ]

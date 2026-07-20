@@ -300,6 +300,8 @@ def test_diagnostic_plan_declares_local_client_and_exact_battle_budget(tmp_path)
         "endpoint_mode": "local_client",
         "local_client_url": "http://127.0.0.1:11434",
         "gameplay_model": "ollama/glm-5.1:cloud",
+        "gameplay_num_ctx": 202_752,
+        "gameplay_num_predict": 131_072,
         "author_model": "ollama/glm-5.2:cloud",
         "author_thinking": "max",
         "author_num_ctx": 1_000_000,

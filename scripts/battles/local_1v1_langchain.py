@@ -111,6 +111,12 @@ parser.add_argument(
     help="Max tokens for LLM generation (default: 8192)",
 )
 parser.add_argument(
+    "--num_ctx",
+    type=int,
+    default=8192,
+    help="Ollama context window in tokens (default: 8192)",
+)
+parser.add_argument(
     "--max_tool_calls",
     type=int,
     default=5,
@@ -632,6 +638,7 @@ def _get_langchain_player(
         model_spec,
         temperature=args.temperature,
         max_tokens=args.max_tokens,
+        num_ctx=args.num_ctx,
     )
 
     # EXP-060 feedback A2: critic as a SEPARATE LangChainBackend instance.
@@ -1127,6 +1134,7 @@ async def main():
                     "opponent_name": args.opponent_name,
                     "temperature": args.temperature,
                     "max_tokens": args.max_tokens,
+                    "num_ctx": args.num_ctx,
                     "max_tool_calls": args.max_tool_calls,
                     "enable_llm_lead_selection": args.enable_llm_lead_selection,
                     "preview_memory_enabled": (
@@ -1381,6 +1389,7 @@ async def main():
             "seed": args.seed,
             "temperature": args.temperature,
             "max_tokens": args.max_tokens,
+            "num_ctx": args.num_ctx,
             "max_tool_calls": args.max_tool_calls,
             "enable_dynamic_flags": args.enable_dynamic_flags,
             "enable_dynamic_calcs": args.enable_dynamic_calcs,
